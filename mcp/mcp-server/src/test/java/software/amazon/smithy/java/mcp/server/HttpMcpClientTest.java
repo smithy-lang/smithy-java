@@ -10,15 +10,18 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -27,6 +30,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.GZIPOutputStream;
+import java.util.zip.ZipException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,10 +40,23 @@ import software.amazon.smithy.java.auth.api.Signer;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.auth.api.identity.IdentityResolver;
 import software.amazon.smithy.java.auth.api.identity.IdentityResult;
+import software.amazon.smithy.java.client.core.ClientConfig;
+import software.amazon.smithy.java.client.core.ClientPlugin;
+import software.amazon.smithy.java.client.core.ClientTransport;
+import software.amazon.smithy.java.client.core.MessageExchange;
 import software.amazon.smithy.java.client.core.auth.scheme.AuthScheme;
+import software.amazon.smithy.java.client.core.interceptors.ClientInterceptor;
+import software.amazon.smithy.java.client.core.interceptors.InputHook;
+import software.amazon.smithy.java.client.core.interceptors.OutputHook;
+import software.amazon.smithy.java.client.core.interceptors.RequestHook;
+import software.amazon.smithy.java.client.core.interceptors.ResponseHook;
+import software.amazon.smithy.java.client.http.HttpMessageExchange;
+import software.amazon.smithy.java.client.http.plugins.ResponseDecompressionPlugin;
 import software.amazon.smithy.java.context.Context;
+import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.json.JsonCodec;
 import software.amazon.smithy.java.mcp.model.JsonRpcRequest;
 import software.amazon.smithy.java.mcp.model.JsonRpcResponse;
@@ -721,6 +739,593 @@ class HttpMcpClientTest {
         assertDoesNotThrow(() -> {
             proxy.start();
             proxy.close();
+        });
+    }
+
+    @Test
+    void testRequestsGzipAndDecodesGzipJsonResponse() {
+        var acceptEncoding = new AtomicReference<String>();
+        useGzipHandler(acceptEncoding, "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"gzipped\"}");
+
+        JsonRpcResponse response = proxy.exchange(JsonRpcRequest.builder()
+                .method("test/method")
+                .id(Document.of(1))
+                .jsonrpc("2.0")
+                .build());
+
+        assertEquals("gzip", acceptEncoding.get());
+        assertEquals("gzipped", response.getResult().asString());
+    }
+
+    @Test
+    void testDecodesGzipSseResponse() {
+        useGzipHandler(
+                new AtomicReference<>(),
+                "text/event-stream",
+                "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"gzipped stream\"}\n\n");
+
+        JsonRpcResponse response = proxy.exchange(JsonRpcRequest.builder()
+                .method("test/streaming")
+                .id(Document.of(1))
+                .jsonrpc("2.0")
+                .build());
+
+        assertEquals("gzipped stream", response.getResult().asString());
+    }
+
+    @Test
+    void testCorruptGzipResponseFailsTheExchange() {
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            byte[] body = "not gzip".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+
+        var e = assertThrows(McpRemoteException.class,
+                () -> proxy.exchange(JsonRpcRequest.builder()
+                        .method("test/method")
+                        .id(Document.of(1))
+                        .jsonrpc("2.0")
+                        .build()));
+
+        assertInstanceOf(ZipException.class, e.getCause());
+    }
+
+    @Test
+    void testDecodesGzipErrorResponse() {
+        useGzipHandler(
+                new AtomicReference<>(),
+                400,
+                "application/json",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad params\"}}");
+
+        JsonRpcResponse response = proxy.exchange(JsonRpcRequest.builder()
+                .method("test/method")
+                .id(Document.of(1))
+                .jsonrpc("2.0")
+                .build());
+
+        assertEquals(-32602, response.getError().getCode());
+        assertEquals("bad params", response.getError().getMessage());
+    }
+
+    @Test
+    void testNotificationAcceptsEmptyGzipEncodedResponse() {
+        useEmptyGzipEncodedHandler(202);
+
+        var notification = JsonRpcRequest.builder()
+                .method(McpMethod.Standard.NOTIFICATIONS_INITIALIZED.wireName())
+                .jsonrpc("2.0")
+                .build();
+
+        assertNull(proxy.exchange(notification));
+    }
+
+    @Test
+    void testRpcAcceptsEmptyGzipEncodedResponse() {
+        useEmptyGzipEncodedHandler(200);
+
+        assertNull(proxy.exchange(JsonRpcRequest.builder()
+                .method("test/method")
+                .id(Document.of(1))
+                .jsonrpc("2.0")
+                .build()));
+    }
+
+    @Test
+    void testDecodesStackedEncodingsInOneHeader() {
+        useStackedGzipHandler(List.of("gzip, identity, gzip"), 2);
+
+        assertEquals("stacked", exchangeForResult());
+    }
+
+    @Test
+    void testDecodesStackedEncodingsInRepeatedHeaders() {
+        useStackedGzipHandler(List.of("gzip", "gzip"), 2);
+
+        assertEquals("stacked", exchangeForResult());
+    }
+
+    @Test
+    void testLeavesResponseWithAnUnsupportedEncodingUndecoded() {
+        useStackedGzipHandler(List.of("unsupported, gzip"), 1);
+
+        var e = assertThrows(McpRemoteException.class, this::exchangeForResult);
+
+        for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+            assertFalse(cause instanceof ZipException, "the body must not be decoded: " + cause);
+        }
+    }
+
+    private String exchangeForResult() {
+        return proxy.exchange(JsonRpcRequest.builder()
+                .method("test/method")
+                .id(Document.of(1))
+                .jsonrpc("2.0")
+                .build()).getResult().asString();
+    }
+
+    private void useStackedGzipHandler(List<String> contentEncodings, int gzipPasses) {
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            byte[] body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"stacked\"}".getBytes(StandardCharsets.UTF_8);
+            for (int i = 0; i < gzipPasses; i++) {
+                var compressed = new ByteArrayOutputStream();
+                try (var gzip = new GZIPOutputStream(compressed)) {
+                    gzip.write(body);
+                }
+                body = compressed.toByteArray();
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            for (var encoding : contentEncodings) {
+                exchange.getResponseHeaders().add("Content-Encoding", encoding);
+            }
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+    }
+
+    @Test
+    void testPluginInterceptorsModifyRequestsAndResponses() throws IOException {
+        var receivedHeader = new AtomicReference<String>();
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            receivedHeader.set(exchange.getRequestHeaders().getFirst("X-Plugin"));
+            exchange.getRequestBody().readAllBytes();
+            writeJson(exchange, 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}");
+        });
+        var operations = new CopyOnWriteArrayList<String>();
+        ClientPlugin plugin = new ClientPlugin() {
+            @Override
+            public void configureClient(ClientConfig.Builder config) {
+                config.addInterceptor(new ClientInterceptor() {
+                    @Override
+                    public <RequestT> RequestT modifyBeforeSigning(RequestHook<?, ?, RequestT> hook) {
+                        operations.add(hook.operation().schema().id().toString());
+                        var req = ((HttpRequest) hook.request()).toModifiableCopy()
+                                .setHeader("X-Plugin", "applied")
+                                .toUnmodifiable();
+                        return hook.asRequestType(req);
+                    }
+
+                    @Override
+                    public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                        operations.add("status " + ((HttpResponse) hook.response()).statusCode());
+                    }
+                });
+            }
+        };
+        try (var client = HttpMcpClient.builder().endpoint(serverUrl).addPlugin(plugin).build()) {
+            var response = client.exchange(JsonRpcRequest.builder()
+                    .method("test/method")
+                    .id(Document.of(1))
+                    .jsonrpc("2.0")
+                    .build());
+
+            assertEquals("ok", response.getResult().asString());
+        }
+        assertEquals("applied", receivedHeader.get());
+        assertEquals(List.of("smithy.mcp#JsonRpc", "status 200"), operations);
+    }
+
+    @Test
+    void testBuilderCanBeCreatedWithItsConstructor() {
+        useGzipHandler(new AtomicReference<>(), "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}");
+
+        try (var client = new HttpMcpClient.Builder().endpoint(serverUrl).build()) {
+            assertEquals("ok",
+                    client.exchange(JsonRpcRequest.builder()
+                            .method("test/method")
+                            .id(Document.of(1))
+                            .jsonrpc("2.0")
+                            .build()).getResult().asString());
+        }
+    }
+
+    @Test
+    void testShortGzipNotificationBodyIsReadSoTheConnectionIsReused() {
+        var clientPorts = ConcurrentHashMap.<Integer>newKeySet();
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            clientPorts.add(exchange.getRemoteAddress().getPort());
+            exchange.getRequestBody().readAllBytes();
+            var compressed = new ByteArrayOutputStream();
+            try (var gzip = new GZIPOutputStream(compressed)) {
+                gzip.write("{}".getBytes(StandardCharsets.UTF_8));
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+            exchange.sendResponseHeaders(202, compressed.size());
+            try (OutputStream os = exchange.getResponseBody()) {
+                compressed.writeTo(os);
+            }
+        });
+        var notification = JsonRpcRequest.builder()
+                .method(McpMethod.Standard.NOTIFICATIONS_INITIALIZED.wireName())
+                .jsonrpc("2.0")
+                .build();
+
+        for (int i = 0; i < 3; i++) {
+            assertNull(proxy.exchange(notification));
+        }
+
+        assertEquals(1, clientPorts.size(), "each notification used a new connection: " + clientPorts);
+    }
+
+    @Test
+    void testAddedResponseDecompressionPluginReplacesTheDefault() {
+        useGzipHandler(new AtomicReference<>(), "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}");
+
+        try (var client = HttpMcpClient.builder()
+                .endpoint(serverUrl)
+                .addPlugin(new ResponseDecompressionPlugin(10))
+                .build()) {
+            var e = assertThrows(McpRemoteException.class,
+                    () -> client.exchange(JsonRpcRequest.builder()
+                            .method("test/method")
+                            .id(Document.of(1))
+                            .jsonrpc("2.0")
+                            .build()));
+
+            var messages = new ArrayList<String>();
+            for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+                messages.add(cause.getMessage());
+            }
+            assertTrue(messages.contains("Decompressed response body exceeds 10 bytes"), messages.toString());
+        }
+    }
+
+    @Test
+    void testGzipBombIsCutOffAtMaxResponseBodyBytes() throws IOException {
+        var compressed = new ByteArrayOutputStream();
+        try (var gzip = new GZIPOutputStream(compressed)) {
+            gzip.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"".getBytes(StandardCharsets.UTF_8));
+            var spaces = " ".repeat(1024 * 1024).getBytes(StandardCharsets.UTF_8);
+            for (int i = 0; i < 64; i++) {
+                gzip.write(spaces);
+            }
+            gzip.write("\"}".getBytes(StandardCharsets.UTF_8));
+        }
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+            exchange.sendResponseHeaders(200, compressed.size());
+            try (OutputStream os = exchange.getResponseBody()) {
+                compressed.writeTo(os);
+            }
+        });
+
+        try (var limited = HttpMcpClient.builder().endpoint(serverUrl).maxResponseBodyBytes(1024).build()) {
+            var response = limited.exchange(JsonRpcRequest.builder()
+                    .method("test/method")
+                    .id(Document.of(1))
+                    .jsonrpc("2.0")
+                    .build());
+
+            assertEquals(UPSTREAM_HTTP_ERROR_CODE, response.getError().getCode());
+            assertEquals("HTTP 200: Response body exceeds 1024 bytes", response.getError().getMessage());
+        }
+    }
+
+    @Test
+    void testInterceptorHooksRunInPipelineOrder() {
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            writeJson(exchange, 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}");
+        });
+        var recorder = new RecordingInterceptor();
+
+        try (var client = HttpMcpClient.builder().endpoint(serverUrl).addPlugin(recorder.plugin()).build()) {
+            assertEquals("ok", client.exchange(rpcRequest("test/method")).getResult().asString());
+        }
+
+        assertEquals(List.of(
+                "readBeforeExecution",
+                "modifyBeforeSerialization",
+                "readBeforeSerialization",
+                "readAfterSerialization",
+                "modifyBeforeRetryLoop",
+                "readBeforeAttempt",
+                "modifyBeforeSigning",
+                "readBeforeSigning",
+                "readAfterSigning",
+                "modifyBeforeTransmit",
+                "readBeforeTransmit",
+                "readAfterTransmit",
+                "modifyBeforeDeserialization",
+                "readBeforeDeserialization",
+                "readAfterDeserialization",
+                "modifyBeforeAttemptCompletion",
+                "readAfterAttempt",
+                "modifyBeforeCompletion",
+                "readAfterExecution"), recorder.hooks);
+        assertEquals(List.of(), recorder.errors);
+    }
+
+    @Test
+    void testInterceptorsModifyTheJsonRpcInputAndOutput() {
+        var receivedMethod = new AtomicReference<String>();
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            var request = JsonRpcRequest.builder()
+                    .deserialize(JSON_CODEC.createDeserializer(exchange.getRequestBody().readAllBytes()))
+                    .build();
+            receivedMethod.set(request.getMethod());
+            writeJson(exchange, 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"from server\"}");
+        });
+        ClientPlugin plugin = config -> config.addInterceptor(new ClientInterceptor() {
+            @Override
+            public <I extends SerializableStruct> I modifyBeforeSerialization(InputHook<I, ?> hook) {
+                return hook.asInputType(rpcRequest("changed/method"));
+            }
+
+            @Override
+            public <O extends SerializableStruct> O modifyBeforeCompletion(
+                    OutputHook<?, O, ?, ?> hook,
+                    RuntimeException error
+            ) {
+                return hook.asOutputType(JsonRpcResponse.builder()
+                        .jsonrpc("2.0")
+                        .id(Document.of(1))
+                        .result(Document.of("from interceptor"))
+                        .build());
+            }
+        });
+
+        try (var client = HttpMcpClient.builder().endpoint(serverUrl).addPlugin(plugin).build()) {
+            assertEquals("from interceptor", client.exchange(rpcRequest("test/method")).getResult().asString());
+        }
+        assertEquals("changed/method", receivedMethod.get());
+    }
+
+    @Test
+    void testTransportFailureRunsTheCompletionHooksWithTheError() {
+        var recorder = new RecordingInterceptor();
+        var failingTransport = new ClientTransport<HttpRequest, HttpResponse>() {
+            @Override
+            public HttpResponse send(Context context, HttpRequest request) {
+                throw new IllegalStateException("connection refused");
+            }
+
+            @Override
+            public MessageExchange<HttpRequest, HttpResponse> messageExchange() {
+                return HttpMessageExchange.INSTANCE;
+            }
+        };
+
+        try (var client = HttpMcpClient.builder()
+                .endpoint(serverUrl)
+                .transport(failingTransport)
+                .addPlugin(recorder.plugin())
+                .build()) {
+            var e = assertThrows(McpRemoteException.class, () -> client.exchange(rpcRequest("test/method")));
+
+            assertEquals("connection refused", e.getCause().getMessage());
+        }
+        assertEquals(List.of(
+                "readBeforeExecution",
+                "modifyBeforeSerialization",
+                "readBeforeSerialization",
+                "readAfterSerialization",
+                "modifyBeforeRetryLoop",
+                "readBeforeAttempt",
+                "modifyBeforeSigning",
+                "readBeforeSigning",
+                "readAfterSigning",
+                "modifyBeforeTransmit",
+                "readBeforeTransmit",
+                "modifyBeforeAttemptCompletion",
+                "readAfterAttempt",
+                "modifyBeforeCompletion",
+                "readAfterExecution"), recorder.hooks);
+        assertEquals(List.of(
+                "modifyBeforeAttemptCompletion: connection refused",
+                "readAfterAttempt: connection refused",
+                "modifyBeforeCompletion: connection refused",
+                "readAfterExecution: connection refused"), recorder.errors);
+    }
+
+    private static JsonRpcRequest rpcRequest(String method) {
+        return JsonRpcRequest.builder()
+                .method(method)
+                .id(Document.of(1))
+                .jsonrpc("2.0")
+                .build();
+    }
+
+    /**
+     * Records the name of each hook it runs and, for the completion hooks, the error it was given.
+     */
+    private static final class RecordingInterceptor implements ClientInterceptor {
+        private final List<String> hooks = new CopyOnWriteArrayList<>();
+        private final List<String> errors = new CopyOnWriteArrayList<>();
+
+        ClientPlugin plugin() {
+            return config -> config.addInterceptor(this);
+        }
+
+        private void record(String hook, RuntimeException error) {
+            hooks.add(hook);
+            if (error != null) {
+                errors.add(hook + ": " + error.getCause().getMessage());
+            }
+        }
+
+        @Override
+        public void readBeforeExecution(InputHook<?, ?> hook) {
+            record("readBeforeExecution", null);
+        }
+
+        @Override
+        public <I extends SerializableStruct> I modifyBeforeSerialization(InputHook<I, ?> hook) {
+            record("modifyBeforeSerialization", null);
+            return hook.input();
+        }
+
+        @Override
+        public void readBeforeSerialization(InputHook<?, ?> hook) {
+            record("readBeforeSerialization", null);
+        }
+
+        @Override
+        public void readAfterSerialization(RequestHook<?, ?, ?> hook) {
+            record("readAfterSerialization", null);
+        }
+
+        @Override
+        public <RequestT> RequestT modifyBeforeRetryLoop(RequestHook<?, ?, RequestT> hook) {
+            record("modifyBeforeRetryLoop", null);
+            return hook.request();
+        }
+
+        @Override
+        public void readBeforeAttempt(RequestHook<?, ?, ?> hook) {
+            record("readBeforeAttempt", null);
+        }
+
+        @Override
+        public <RequestT> RequestT modifyBeforeSigning(RequestHook<?, ?, RequestT> hook) {
+            record("modifyBeforeSigning", null);
+            return hook.request();
+        }
+
+        @Override
+        public void readBeforeSigning(RequestHook<?, ?, ?> hook) {
+            record("readBeforeSigning", null);
+        }
+
+        @Override
+        public void readAfterSigning(RequestHook<?, ?, ?> hook) {
+            record("readAfterSigning", null);
+        }
+
+        @Override
+        public <RequestT> RequestT modifyBeforeTransmit(RequestHook<?, ?, RequestT> hook) {
+            record("modifyBeforeTransmit", null);
+            return hook.request();
+        }
+
+        @Override
+        public void readBeforeTransmit(RequestHook<?, ?, ?> hook) {
+            record("readBeforeTransmit", null);
+        }
+
+        @Override
+        public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+            record("readAfterTransmit", null);
+        }
+
+        @Override
+        public <ResponseT> ResponseT modifyBeforeDeserialization(ResponseHook<?, ?, ?, ResponseT> hook) {
+            record("modifyBeforeDeserialization", null);
+            return hook.response();
+        }
+
+        @Override
+        public void readBeforeDeserialization(ResponseHook<?, ?, ?, ?> hook) {
+            record("readBeforeDeserialization", null);
+        }
+
+        @Override
+        public void readAfterDeserialization(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+            record("readAfterDeserialization", error);
+        }
+
+        @Override
+        public <O extends SerializableStruct> O modifyBeforeAttemptCompletion(
+                OutputHook<?, O, ?, ?> hook,
+                RuntimeException error
+        ) {
+            record("modifyBeforeAttemptCompletion", error);
+            return hook.forward(error);
+        }
+
+        @Override
+        public void readAfterAttempt(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+            record("readAfterAttempt", error);
+        }
+
+        @Override
+        public <O extends SerializableStruct> O modifyBeforeCompletion(
+                OutputHook<?, O, ?, ?> hook,
+                RuntimeException error
+        ) {
+            record("modifyBeforeCompletion", error);
+            return hook.forward(error);
+        }
+
+        @Override
+        public void readAfterExecution(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+            record("readAfterExecution", error);
+        }
+    }
+
+    private void useEmptyGzipEncodedHandler(int status) {
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+            exchange.sendResponseHeaders(status, -1);
+            exchange.close();
+        });
+    }
+
+    private void useGzipHandler(AtomicReference<String> acceptEncoding, String contentType, String body) {
+        useGzipHandler(acceptEncoding, 200, contentType, body);
+    }
+
+    private void useGzipHandler(
+            AtomicReference<String> acceptEncoding,
+            int status,
+            String contentType,
+            String body
+    ) {
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", exchange -> {
+            acceptEncoding.set(exchange.getRequestHeaders().getFirst("Accept-Encoding"));
+            exchange.getRequestBody().readAllBytes();
+            var compressed = new ByteArrayOutputStream();
+            try (var gzip = new GZIPOutputStream(compressed)) {
+                gzip.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            exchange.getResponseHeaders().set("Content-Type", contentType);
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+            exchange.sendResponseHeaders(status, compressed.size());
+            try (OutputStream os = exchange.getResponseBody()) {
+                compressed.writeTo(os);
+            }
         });
     }
 
