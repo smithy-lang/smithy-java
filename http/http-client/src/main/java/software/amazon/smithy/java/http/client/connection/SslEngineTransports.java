@@ -8,6 +8,7 @@ package software.amazon.smithy.java.http.client.connection;
 import java.io.IOException;
 import java.net.Socket;
 import javax.net.ssl.SSLEngine;
+import software.amazon.smithy.java.http.epoll.EpollChannel;
 
 /**
  * Builds the built-in {@link ConnectionTransport} that drives a {@code javax.net.ssl.SSLEngine}.

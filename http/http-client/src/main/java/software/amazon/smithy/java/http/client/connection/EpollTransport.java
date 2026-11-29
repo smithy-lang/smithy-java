@@ -15,6 +15,7 @@ import java.nio.channels.GatheringByteChannel;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.WritableByteChannel;
 import javax.net.ssl.SSLSession;
+import software.amazon.smithy.java.http.epoll.EpollChannel;
 
 final class EpollTransport implements ConnectionTransport {
 

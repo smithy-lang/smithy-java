@@ -24,18 +24,10 @@ dependencies {
     api(project(":http:http-api"))
     api(project(":logging"))
 
-    // netty-common provides HashedWheelTimer: a single shared timer wheel backs the per-read
-    // deadline watchdog in SSLEngineTransport (arm/cancel is O(1), no per-read epoll Selector).
-    implementation("io.netty:netty-common:4.2.21.Final")
-
-    // Experimental persistent-registration epoll socket backend (opt-in, Linux-only). Provides the
-    // io.netty.channel.unix.Socket / io.netty.channel.epoll.{Native,EpollEventArray,Epoll} types the
-    // EpollChannel/EpollReactor/EpollAccess classes use. The classes (compile) are cross-platform; the
-    // native .so is pulled per-arch at runtime only and gated behind Epoll.isAvailable() so non-Linux
-    // hosts (and the default NIO path) never load it.
-    implementation("io.netty:netty-transport-native-epoll:4.2.21.Final")
-    runtimeOnly("io.netty:netty-transport-native-epoll:4.2.21.Final:linux-x86_64")
-    runtimeOnly("io.netty:netty-transport-native-epoll:4.2.21.Final:linux-aarch_64")
+    // Persistent-registration epoll socket backend (opt-in, Linux-only), shared with the server. It brings
+    // netty-common, whose HashedWheelTimer also backs the per-read deadline watchdog in SSLEngineTransport, and
+    // netty-transport-native-epoll, gated behind EpollRuntime.isAvailable().
+    implementation(project(":http:http-epoll"))
 
     // Netty for HTTP/2 integration tests
     testImplementation("io.netty:netty-all:4.2.21.Final")

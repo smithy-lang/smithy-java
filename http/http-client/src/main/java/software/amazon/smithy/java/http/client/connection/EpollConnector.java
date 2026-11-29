@@ -9,6 +9,8 @@ import io.netty.util.Timer;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import software.amazon.smithy.java.http.epoll.EpollChannel;
+import software.amazon.smithy.java.http.epoll.EpollRuntime;
 import software.amazon.smithy.java.logging.InternalLogger;
 
 /**

@@ -17,6 +17,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import software.amazon.smithy.java.http.epoll.EpollChannel;
+import software.amazon.smithy.java.http.epoll.EpollRuntime;
+import software.amazon.smithy.java.http.epoll.EpollServerChannel;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerConfig;
@@ -31,6 +34,9 @@ final class HttpServer implements Server {
     private static final InternalLogger LOGGER = InternalLogger.getLogger(HttpServer.class);
     private static final AtomicInteger IDS = new AtomicInteger();
     private static final long TICK_MILLIS = 1000;
+    private static final int BACKLOG = 1024;
+    static final String TRANSPORT_PROPERTY = "smithy.java.server.http.transport";
+    static final String SHARDS_PROPERTY = "smithy.java.server.http.epollShards";
 
     final ExchangeHandler handler;
     final int maxHeaderBytes;
@@ -39,7 +45,8 @@ final class HttpServer implements Server {
     /** A coarse clock, advanced by the sweeper once per {@link #TICK_MILLIS}. */
     volatile int tick;
     private final ServerConfig config;
-    private final List<ServerSocket> listeners = new ArrayList<>();
+    private final List<Listener> listeners = new ArrayList<>();
+    private EpollRuntime epoll;
     private final List<InetSocketAddress> addresses = new ArrayList<>();
     private final Set<Http1Connection> connections = ConcurrentHashMap.newKeySet();
     private final AtomicInteger connectionCount = new AtomicInteger();
@@ -85,15 +92,19 @@ final class HttpServer implements Server {
         }
         started = true;
         try {
-            for (var address : config.listeners()) {
-                var listener = new ServerSocket();
-                listener.setReuseAddress(true);
-                listener.bind(address, 1024);
-                listeners.add(listener);
-                addresses.add((InetSocketAddress) listener.getLocalSocketAddress());
+            boolean useEpoll = useEpoll();
+            if (useEpoll) {
+                epoll = EpollRuntime.create("smithy-server-" + id + "-epoll", epollShards(), epollMaxFds());
             }
+            for (var address : config.listeners()) {
+                Listener listener = useEpoll ? new EpollListener(epoll, address) : new JdkListener(address);
+                listeners.add(listener);
+                addresses.add(listener.localAddress());
+            }
+            LOGGER.info("Using {} sockets", useEpoll ? "epoll" : "JDK");
         } catch (IOException e) {
             closeListeners();
+            closeEpoll();
             throw new UncheckedIOException("Unable to start server on " + config.listeners(), e);
         }
         Thread.ofPlatform().name("smithy-server-" + id + "-sweeper").daemon(true).start(this::sweep);
@@ -112,13 +123,51 @@ final class HttpServer implements Server {
         return List.copyOf(addresses);
     }
 
-    private void accept(ServerSocket listener) {
+    /**
+     * The epoll transport is used wherever it is available (Linux). The system property
+     * {@code smithy.java.server.http.transport} forces {@code jdk} or {@code epoll}.
+     */
+    private static boolean useEpoll() {
+        String choice = System.getProperty(TRANSPORT_PROPERTY, "auto");
+        return switch (choice) {
+            case "jdk" -> false;
+            case "epoll" -> {
+                if (!EpollRuntime.isAvailable()) {
+                    throw new IllegalStateException("The epoll transport was requested but is not available",
+                            EpollRuntime.unavailabilityCause());
+                }
+                yield true;
+            }
+            case "auto" -> EpollRuntime.isAvailable();
+            default ->
+                throw new IllegalArgumentException(TRANSPORT_PROPERTY + " must be auto, jdk or epoll: " + choice);
+        };
+    }
+
+    /** Poller threads: a quarter of the processors, between 1 and 8, unless set by system property. */
+    private static int epollShards() {
+        Integer configured = Integer.getInteger(SHARDS_PROPERTY);
+        if (configured != null) {
+            if (configured < 1) {
+                throw new IllegalArgumentException(SHARDS_PROPERTY + " must be positive: " + configured);
+            }
+            return configured;
+        }
+        return Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() / 4));
+    }
+
+    /** Room for every connection's descriptor, with slack for descriptors the rest of the process holds. */
+    private int epollMaxFds() {
+        return (int) Math.min(1 << 21, Math.max(1 << 16, config.maxConnections() * 2L + 4096));
+    }
+
+    private void accept(Listener listener) {
         int maxConnections = config.maxConnections();
         var threads = Thread.ofVirtual().name("smithy-server-" + id + "-connection-", 0);
         while (!draining) {
-            Socket socket;
+            Transport transport;
             try {
-                socket = listener.accept();
+                transport = listener.accept();
             } catch (IOException e) {
                 if (draining || listener.isClosed()) {
                     return;
@@ -130,19 +179,108 @@ final class HttpServer implements Server {
             }
             if (connectionCount.incrementAndGet() > maxConnections) {
                 connectionCount.decrementAndGet();
-                closeQuietly(socket);
+                transport.close();
                 continue;
             }
             try {
-                socket.setTcpNoDelay(true);
-                var connection = new Http1Connection(this, socket);
+                var connection = new Http1Connection(this, transport);
                 connections.add(connection);
                 threads.start(connection);
             } catch (Throwable t) {
                 connectionCount.decrementAndGet();
-                closeQuietly(socket);
+                transport.close();
                 LOGGER.warn("Could not start a connection", t);
             }
+        }
+    }
+
+    /** A listening socket that produces transports. */
+    private abstract static class Listener {
+        abstract Transport accept() throws IOException;
+
+        abstract InetSocketAddress localAddress();
+
+        abstract void close();
+
+        abstract boolean isClosed();
+    }
+
+    private static final class JdkListener extends Listener {
+        private final ServerSocket socket;
+
+        JdkListener(InetSocketAddress address) throws IOException {
+            socket = new ServerSocket();
+            boolean ok = false;
+            try {
+                socket.setReuseAddress(true);
+                socket.bind(address, BACKLOG);
+                ok = true;
+            } finally {
+                if (!ok) {
+                    socket.close();
+                }
+            }
+        }
+
+        @Override
+        Transport accept() throws IOException {
+            Socket accepted = socket.accept();
+            try {
+                return new JdkTransport(accepted);
+            } catch (IOException | RuntimeException e) {
+                accepted.close();
+                throw e;
+            }
+        }
+
+        @Override
+        InetSocketAddress localAddress() {
+            return (InetSocketAddress) socket.getLocalSocketAddress();
+        }
+
+        @Override
+        void close() {
+            try {
+                socket.close();
+            } catch (IOException e) {
+                LOGGER.debug("Failed to close listener", e);
+            }
+        }
+
+        @Override
+        boolean isClosed() {
+            return socket.isClosed();
+        }
+    }
+
+    private static final class EpollListener extends Listener {
+        private static final EpollChannel.SocketOptions OPTIONS = new EpollChannel.SocketOptions(null, null, false);
+        private final EpollServerChannel channel;
+        private volatile boolean closed;
+
+        EpollListener(EpollRuntime runtime, InetSocketAddress address) throws IOException {
+            channel = EpollServerChannel.listen(runtime, address, BACKLOG);
+        }
+
+        @Override
+        Transport accept() throws IOException {
+            return new EpollTransport(channel.accept(OPTIONS));
+        }
+
+        @Override
+        InetSocketAddress localAddress() {
+            return channel.localAddress();
+        }
+
+        @Override
+        void close() {
+            closed = true;
+            channel.close();
+        }
+
+        @Override
+        boolean isClosed() {
+            return closed;
         }
     }
 
@@ -179,6 +317,7 @@ final class HttpServer implements Server {
                     connection.forceClose();
                 }
                 stopped = true;
+                closeEpoll();
                 result.complete(null);
             } catch (Throwable t) {
                 stopped = true;
@@ -190,19 +329,15 @@ final class HttpServer implements Server {
 
     private void closeListeners() {
         for (var listener : listeners) {
-            try {
-                listener.close();
-            } catch (IOException e) {
-                LOGGER.debug("Failed to close listener", e);
-            }
+            listener.close();
         }
     }
 
-    static void closeQuietly(Socket socket) {
-        try {
-            socket.close();
-        } catch (IOException ignored) {
-            // nothing to do
+    private void closeEpoll() {
+        var runtime = epoll;
+        if (runtime != null) {
+            epoll = null;
+            runtime.close();
         }
     }
 }

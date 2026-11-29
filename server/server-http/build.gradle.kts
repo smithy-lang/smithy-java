@@ -11,4 +11,6 @@ dependencies {
     api(project(":server:server-core"))
     implementation(project(":logging"))
     implementation(project(":io"))
+    // Epoll sockets shared with the HTTP client. Used on Linux; elsewhere the engine uses JDK sockets.
+    implementation(project(":http:http-epoll"))
 }

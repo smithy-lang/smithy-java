@@ -8,11 +8,9 @@ package software.amazon.smithy.java.server.http;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
-import java.net.Socket;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -124,9 +122,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
     }
 
     private final HttpServer server;
-    private final Socket socket;
-    private InputStream socketIn;
-    private OutputStream socketOut;
+    private final Transport transport;
 
     // What the connection thread is waiting on the socket for, and since which tick of the server's clock, packed
     // into one word: (tick << 2) | state. Reads and writes carry no socket timeout, because a timed read arms and
@@ -197,16 +193,14 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
     private HttpHeaders cachedHeaders;
     private byte[] cachedHeaderBytes;
 
-    Http1Connection(HttpServer server, Socket socket) {
+    Http1Connection(HttpServer server, Transport transport) {
         this.server = server;
-        this.socket = socket;
+        this.transport = transport;
     }
 
     @Override
     public void run() {
         try {
-            socketIn = socket.getInputStream();
-            socketOut = socket.getOutputStream();
             while (readHead()) {
                 try {
                     server.handler.handle(this);
@@ -232,7 +226,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
             LOGGER.error("Connection failed", t);
         } finally {
             lingerBeforeClose();
-            HttpServer.closeQuietly(socket);
+            transport.close();
             server.connectionClosed(this);
         }
     }
@@ -241,7 +235,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
     void closeIfIdle() {
         long record = (long) WAIT.getOpaque(this);
         if ((record & 3) == IDLE && WAIT.compareAndSet(this, record, TIMED_OUT)) {
-            HttpServer.closeQuietly(socket);
+            transport.close();
         }
     }
 
@@ -253,7 +247,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         }
         int waited = tick - (int) (record >> 2);
         if (waited > ((record & 3) == IDLE ? idleTicks : readTicks) && WAIT.compareAndSet(this, record, TIMED_OUT)) {
-            HttpServer.closeQuietly(socket);
+            transport.close();
         }
     }
 
@@ -271,7 +265,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         WAIT.setOpaque(this, record);
         int n;
         try {
-            n = socketIn.read(buffer, offset, length);
+            n = transport.read(buffer, offset, length);
         } catch (IOException e) {
             endWait(record);
             throw e;
@@ -291,7 +285,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         long record = ((long) server.tick << 2) | WRITING;
         WAIT.setOpaque(this, record);
         try {
-            socketOut.write(buffer, offset, length);
+            transport.write(buffer, offset, length);
         } catch (IOException e) {
             endWait(record);
             writeFailed = true;
@@ -318,7 +312,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
     }
 
     void forceClose() {
-        HttpServer.closeQuietly(socket);
+        transport.close();
     }
 
     // ---------------------------------------------------------------- request head
@@ -742,12 +736,12 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
 
     @Override
     public SocketAddress remoteAddress() {
-        return socket.getRemoteSocketAddress();
+        return transport.remoteAddress();
     }
 
     @Override
     public SocketAddress localAddress() {
-        return socket.getLocalSocketAddress();
+        return transport.localAddress();
     }
 
     @Override
@@ -1145,7 +1139,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
      * peer has not read yet. The response and the request's permit are already done with by now.
      */
     private void lingerBeforeClose() {
-        if (bodyDone || writeFailed || timedOut || !committed || socket.isClosed()) {
+        if (bodyDone || writeFailed || timedOut || !committed || transport.isClosed()) {
             return;
         }
         // The peer gets the response and the end of the stream at once; only the socket lingers.
@@ -1174,7 +1168,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         }
         outputShutdown = true;
         try {
-            socket.shutdownOutput();
+            transport.shutdownOutput();
         } catch (IOException e) {
             LOGGER.debug("Could not close the output side", e);
         }

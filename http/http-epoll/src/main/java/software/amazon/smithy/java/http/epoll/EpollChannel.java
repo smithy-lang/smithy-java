@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package software.amazon.smithy.java.http.client.connection;
+package software.amazon.smithy.java.http.epoll;
 
 import io.netty.channel.epoll.EpollAccess;
 import io.netty.channel.unix.Socket;
@@ -15,6 +15,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
@@ -24,10 +25,9 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * A single TCP connection with a <b>blocking virtual-thread API</b> ({@link #readAddress}/
  * {@link #writeAddress}) backed by <b>persistent</b> epoll registration in an {@link EpollRuntime}.
  *
- * <p>This class is package-private and instantiated only when the experimental epoll transport
- * backend is enabled and {@link EpollRuntime#isAvailable()} is true.
+ * <p>Instantiated only when {@link EpollRuntime#isAvailable()} is true.
  */
-final class EpollChannel {
+public final class EpollChannel {
 
     // Sentinel returned by the guarded syscall helpers when the channel was closed before the syscall
     // could run under the fd lock. Distinct from any recv/send/writev result (which are >= -1), so the
@@ -90,7 +90,7 @@ final class EpollChannel {
      * @param connectTimeoutMs connect deadline in milliseconds; {@code 0} means wait indefinitely
      * @param options socket options to apply before connecting
      */
-    static EpollChannel connect(
+    public static EpollChannel connect(
             EpollRuntime runtime,
             InetSocketAddress remote,
             int connectTimeoutMs,
@@ -115,6 +115,101 @@ final class EpollChannel {
                     // best effort
                 }
             }
+        }
+    }
+
+    /**
+     * Wrap a socket returned by {@link EpollServerChannel#accept}: apply socket options and register it
+     * persistently. The socket is already non-blocking.
+     *
+     * @param runtime the epoll runtime the channel's readiness is delivered by
+     * @param socket the accepted socket; closed if registration fails
+     * @param options socket options to apply
+     */
+    static EpollChannel accepted(EpollRuntime runtime, Socket socket, SocketOptions options) throws IOException {
+        boolean ok = false;
+        try {
+            options.applyTo(socket);
+            EpollChannel ch = new EpollChannel(runtime, socket, null);
+            runtime.register(ch.fd, ch, ch.baseFlags);
+            ok = true;
+            return ch;
+        } finally {
+            if (!ok) {
+                runtime.deregister(socket.intValue());
+                try {
+                    socket.close();
+                } catch (IOException ignore) {
+                    // best effort
+                }
+            }
+        }
+    }
+
+    /**
+     * Wrap a bound, listening socket so that {@link #acceptSocket()} can park for incoming connections.
+     */
+    static EpollChannel listening(EpollRuntime runtime, Socket socket) throws IOException {
+        EpollChannel ch = new EpollChannel(runtime, socket, null);
+        runtime.register(ch.fd, ch, ch.baseFlags);
+        return ch;
+    }
+
+    /**
+     * Accept one connection on a listening channel, parking the calling thread until one is ready.
+     *
+     * @return the accepted, non-blocking socket
+     * @throws java.nio.channels.ClosedChannelException if the channel is closed, before or while waiting
+     */
+    Socket acceptSocket() throws IOException {
+        for (;;) {
+            if (closed.get()) {
+                throw new ClosedChannelException();
+            }
+            int accepted;
+            fdLock.readLock().lock();
+            try {
+                if (closed.get()) {
+                    continue;
+                }
+                // -1 when no connection is waiting. The registration is edge-triggered, so the caller must
+                // keep accepting until that happens before it waits again, which this loop does.
+                accepted = socket.accept(ACCEPT_ADDRESS.get());
+            } finally {
+                fdLock.readLock().unlock();
+            }
+            if (accepted >= 0) {
+                return new Socket(accepted);
+            }
+            awaitReadable(0L);
+        }
+    }
+
+    // Scratch for the peer address accept(2) writes; the address is read back from the socket when needed.
+    private static final ThreadLocal<byte[]> ACCEPT_ADDRESS = ThreadLocal.withInitial(() -> new byte[26]);
+
+    /** @return the peer's address, or null if it cannot be determined. */
+    public InetSocketAddress remoteAddress() {
+        return closed.get() ? null : socket.remoteAddress();
+    }
+
+    /** @return the local address, or null if it cannot be determined. */
+    public InetSocketAddress localAddress() {
+        return closed.get() ? null : socket.localAddress();
+    }
+
+    /**
+     * Half-close: send FIN after everything already written, leaving the read side open. A no-op on a closed
+     * channel.
+     */
+    public void shutdownOutput() throws IOException {
+        fdLock.readLock().lock();
+        try {
+            if (!closed.get()) {
+                socket.shutdown(false, true);
+            }
+        } finally {
+            fdLock.readLock().unlock();
         }
     }
 
@@ -160,7 +255,7 @@ final class EpollChannel {
      * @param timeoutMs read deadline in milliseconds; {@code 0} means wait indefinitely
      * @return bytes read ({@code >0}), or {@code -1} on EOF/close
      */
-    int readAddress(long base, int pos, int limit, int timeoutMs) throws IOException {
+    public int readAddress(long base, int pos, int limit, int timeoutMs) throws IOException {
         Timeout watchdog = (timeoutMs > 0 && readTimer != null)
                 ? readTimer.newTimeout(t -> fireReadTimeout(), timeoutMs, TimeUnit.MILLISECONDS)
                 : null;
@@ -194,6 +289,25 @@ final class EpollChannel {
         }
     }
 
+    /**
+     * One non-blocking read into {@code [base+pos, base+limit)}, for callers that must not hold their buffer
+     * while waiting. Pair it with {@link #awaitReadable()}: read until this returns 0, then wait.
+     *
+     * @return bytes read ({@code >0}), {@code 0} if nothing is available yet, or {@code -1} on EOF/close
+     */
+    public int tryReadAddress(long base, int pos, int limit) throws IOException {
+        int n = guardedRecv(base, pos, limit); // >0 bytes, 0 EAGAIN, -1 EOF, CLOSED if closed
+        return n == CLOSED ? -1 : n;
+    }
+
+    /**
+     * Park until the socket is readable or the channel is closed, with no deadline. Returns at once if
+     * readiness was signalled since the last wait.
+     */
+    public void awaitReadable() throws IOException {
+        awaitReadable(0L);
+    }
+
     private void fireReadTimeout() {
         readTimedOut = true;
         close();
@@ -208,7 +322,7 @@ final class EpollChannel {
      * @param pos start offset within the region
      * @param limit end offset within the region
      */
-    void writeAddress(long base, int pos, int limit) throws IOException {
+    public void writeAddress(long base, int pos, int limit) throws IOException {
         boolean armed = false;
         try {
             while (pos < limit) {
@@ -243,7 +357,7 @@ final class EpollChannel {
      * @return bytes written, equal to the original total remaining byte count unless an exception is
      *     thrown
      */
-    long writev(ByteBuffer[] buffers, int offset, int length) throws IOException {
+    public long writev(ByteBuffer[] buffers, int offset, int length) throws IOException {
         int end = offset + length;
         long remaining = remaining(buffers, offset, end);
         long written = 0;
@@ -477,7 +591,7 @@ final class EpollChannel {
     // Lifecycle / accessors
     // ---------------------------------------------------------------------
 
-    boolean isOpen() {
+    public boolean isOpen() {
         return !closed.get();
     }
 
@@ -485,7 +599,7 @@ final class EpollChannel {
         return fd;
     }
 
-    void close() {
+    public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
@@ -526,7 +640,7 @@ final class EpollChannel {
      * otherwise receive so the two backends are compared on equal footing. {@code null} buffer sizes
      * leave the kernel default (autotuned).
      */
-    record SocketOptions(Integer receiveBufferSize, Integer sendBufferSize, boolean keepAlive) {
+    public record SocketOptions(Integer receiveBufferSize, Integer sendBufferSize, boolean keepAlive) {
         void applyTo(Socket socket) throws IOException {
             socket.setTcpNoDelay(true);
             socket.setKeepAlive(keepAlive);

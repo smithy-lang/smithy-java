@@ -27,6 +27,7 @@ import javax.net.ssl.SSLEngineResult.HandshakeStatus;
 import javax.net.ssl.SSLEngineResult.Status;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSession;
+import software.amazon.smithy.java.http.epoll.EpollChannel;
 
 /**
  * TLS transport using {@link SSLEngine} for ByteBuffer-based encryption/decryption.

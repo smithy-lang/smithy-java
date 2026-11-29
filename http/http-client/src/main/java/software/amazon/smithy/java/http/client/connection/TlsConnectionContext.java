@@ -8,6 +8,7 @@ package software.amazon.smithy.java.http.client.connection;
 import io.netty.util.Timer;
 import java.net.Socket;
 import java.util.List;
+import software.amazon.smithy.java.http.epoll.EpollChannel;
 
 /**
  * The inputs a {@link TlsProvider} needs to establish a TLS connection: the connected (plaintext)

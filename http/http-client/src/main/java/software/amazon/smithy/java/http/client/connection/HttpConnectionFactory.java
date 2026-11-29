@@ -28,6 +28,7 @@ import software.amazon.smithy.java.http.client.RequestOptions;
 import software.amazon.smithy.java.http.client.dns.DnsResolver;
 import software.amazon.smithy.java.http.client.h1.H1Connection;
 import software.amazon.smithy.java.http.client.h2.H2Connection;
+import software.amazon.smithy.java.http.epoll.EpollChannel;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 
 /**

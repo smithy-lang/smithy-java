@@ -3,14 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package software.amazon.smithy.java.http.client.connection;
+package software.amazon.smithy.java.http.epoll;
 
 import io.netty.channel.epoll.Epoll;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import software.amazon.smithy.java.logging.InternalLogger;
 
-final class EpollRuntime implements AutoCloseable {
+public final class EpollRuntime implements AutoCloseable {
 
     private static final InternalLogger LOGGER = InternalLogger.getLogger(EpollRuntime.class);
 
@@ -22,13 +22,13 @@ final class EpollRuntime implements AutoCloseable {
 
     private final EpollReactor[] reactors;
 
-    private EpollRuntime(int shards, int maxFds, int eventArrayLen) throws IOException {
+    private EpollRuntime(String name, int shards, int maxFds, int eventArrayLen) throws IOException {
         if (shards < 1) {
             throw new IllegalArgumentException("shards must be >= 1");
         }
         this.reactors = new EpollReactor[shards];
         for (int i = 0; i < shards; i++) {
-            reactors[i] = new EpollReactor("smithy-epoll-rt-" + i, maxFds, eventArrayLen);
+            reactors[i] = new EpollReactor(name + "-" + i, maxFds, eventArrayLen);
         }
     }
 
@@ -36,14 +36,14 @@ final class EpollRuntime implements AutoCloseable {
      * @return true if the native epoll transport is usable on this host (Linux with the native
      *     library loadable). When false, callers MUST use the JDK NIO socket path instead.
      */
-    static boolean isAvailable() {
+    public static boolean isAvailable() {
         return Epoll.isAvailable();
     }
 
     /**
      * @return the cause of unavailability for diagnostics, or null if epoll is available.
      */
-    static Throwable unavailabilityCause() {
+    public static Throwable unavailabilityCause() {
         return Epoll.unavailabilityCause();
     }
 
@@ -51,8 +51,22 @@ final class EpollRuntime implements AutoCloseable {
      * The lazily-started, process-global epoll runtime. Only call after confirming
      * {@link #isAvailable()}.
      */
-    static EpollRuntime shared() {
+    public static EpollRuntime shared() {
         return Holder.INSTANCE;
+    }
+
+    /**
+     * Create and start a runtime of its own, for a component that should not share poller threads with the
+     * process-wide runtime, such as a server. Only call after confirming {@link #isAvailable()}. The caller
+     * closes it.
+     *
+     * @param shards number of poller threads, each with its own epoll instance
+     * @param maxFds one more than the highest file descriptor number a channel may have
+     */
+    public static EpollRuntime create(String name, int shards, int maxFds) throws IOException {
+        EpollRuntime runtime = new EpollRuntime(name, shards, maxFds, EVENT_ARRAY_LEN);
+        runtime.start();
+        return runtime;
     }
 
     // Initialization-on-demand holder: the runtime (and its native epoll fds + poller threads) is
@@ -63,7 +77,7 @@ final class EpollRuntime implements AutoCloseable {
         private static EpollRuntime create() {
             int shards = shardCount();
             try {
-                EpollRuntime runtime = new EpollRuntime(shards, MAX_FDS, EVENT_ARRAY_LEN);
+                EpollRuntime runtime = new EpollRuntime("smithy-epoll-rt", shards, MAX_FDS, EVENT_ARRAY_LEN);
                 runtime.start();
                 LOGGER.info("Started epoll transport runtime with {} poller thread(s)", shards);
                 return runtime;

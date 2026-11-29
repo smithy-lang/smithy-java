@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package software.amazon.smithy.java.http.client.connection;
+package software.amazon.smithy.java.http.epoll;
 
 import io.netty.channel.epoll.EpollAccess;
 import io.netty.channel.epoll.EpollEventArray;

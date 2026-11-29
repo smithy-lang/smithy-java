@@ -33,6 +33,7 @@ include(":framework-errors")
 include(":http:http-api")
 include(":http:http-binding")
 include(":http:http-client")
+include(":http:http-epoll")
 include(":retries-api")
 include(":retries")
 
