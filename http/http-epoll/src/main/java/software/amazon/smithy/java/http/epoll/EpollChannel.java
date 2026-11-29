@@ -55,6 +55,9 @@ public final class EpollChannel {
     private volatile Thread writer;
     private volatile boolean writeReady;
 
+    private volatile InetSocketAddress remoteAddress;
+    private volatile InetSocketAddress localAddress;
+
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile boolean epollOutArmed;
 
@@ -188,14 +191,38 @@ public final class EpollChannel {
     // Scratch for the peer address accept(2) writes; the address is read back from the socket when needed.
     private static final ThreadLocal<byte[]> ACCEPT_ADDRESS = ThreadLocal.withInitial(() -> new byte[26]);
 
-    /** @return the peer's address, or null if it cannot be determined. */
+    /** @return the peer's address, or null if the channel was closed before it was first asked for. */
     public InetSocketAddress remoteAddress() {
-        return closed.get() ? null : socket.remoteAddress();
+        InetSocketAddress address = remoteAddress;
+        if (address == null) {
+            address = queryAddress(true);
+            remoteAddress = address;
+        }
+        return address;
     }
 
-    /** @return the local address, or null if it cannot be determined. */
+    /** @return the local address, or null if the channel was closed before it was first asked for. */
     public InetSocketAddress localAddress() {
-        return closed.get() ? null : socket.localAddress();
+        InetSocketAddress address = localAddress;
+        if (address == null) {
+            address = queryAddress(false);
+            localAddress = address;
+        }
+        return address;
+    }
+
+    // The query names the descriptor by number, so it runs under the fd lock; the answer never changes for a
+    // connected socket and is kept.
+    private InetSocketAddress queryAddress(boolean remote) {
+        fdLock.readLock().lock();
+        try {
+            if (closed.get()) {
+                return null;
+            }
+            return remote ? socket.remoteAddress() : socket.localAddress();
+        } finally {
+            fdLock.readLock().unlock();
+        }
     }
 
     /**
@@ -286,6 +313,34 @@ public final class EpollChannel {
             if (watchdog != null) {
                 watchdog.cancel();
             }
+        }
+    }
+
+    /**
+     * One non-blocking write from {@code [base+pos, base+limit)}, for callers that must not hold their buffer
+     * while waiting. Pair it with {@link #awaitWritable()}.
+     *
+     * @return bytes written, or {@code 0} if the socket's send buffer is full
+     * @throws IOException if the channel is closed
+     */
+    public int tryWriteAddress(long base, int pos, int limit) throws IOException {
+        int n = guardedSend(base, pos, limit); // >0 bytes, 0 EAGAIN, CLOSED if closed
+        if (n == CLOSED) {
+            throw new IOException("channel closed");
+        }
+        return n;
+    }
+
+    /**
+     * Park until the socket is writable or the channel is closed, with no deadline. Write interest is armed
+     * for the wait only.
+     */
+    public void awaitWritable() throws IOException {
+        armEpollOut();
+        try {
+            awaitWritable(0L);
+        } finally {
+            disarmEpollOut();
         }
     }
 
@@ -569,19 +624,35 @@ public final class EpollChannel {
     // EPOLLOUT arm/disarm: the only epoll_ctl on the hot path, and only under write back-pressure
     // ---------------------------------------------------------------------
 
+    // Interest changes name the descriptor by number, like the I/O syscalls, so they run under the same fd read
+    // lock and recheck `closed` inside it. Otherwise a thread released by close() could change the interest of
+    // whatever connection the kernel has since given the same number to.
     private void armEpollOut() throws IOException {
         if (!epollOutArmed) {
-            runtime.ctlMod(fd, baseFlags | EpollAccess.EPOLLOUT);
-            epollOutArmed = true;
+            fdLock.readLock().lock();
+            try {
+                if (closed.get()) {
+                    throw new IOException("channel closed");
+                }
+                runtime.ctlMod(fd, baseFlags | EpollAccess.EPOLLOUT);
+                epollOutArmed = true;
+            } finally {
+                fdLock.readLock().unlock();
+            }
         }
     }
 
     private void disarmEpollOut() {
         if (epollOutArmed) {
+            fdLock.readLock().lock();
             try {
-                runtime.ctlMod(fd, baseFlags);
+                if (!closed.get()) {
+                    runtime.ctlMod(fd, baseFlags);
+                }
             } catch (IOException ignore) {
                 // channel may be closing; ignore.
+            } finally {
+                fdLock.readLock().unlock();
             }
             epollOutArmed = false;
         }

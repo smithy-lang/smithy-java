@@ -9,6 +9,7 @@ import io.netty.channel.unix.Buffer;
 import java.io.IOException;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import software.amazon.smithy.java.http.epoll.EpollChannel;
 
@@ -18,14 +19,20 @@ import software.amazon.smithy.java.http.epoll.EpollChannel;
  *
  * <p>The kernel calls need off-heap memory and the engine works on arrays, so each operation borrows a scratch
  * buffer and copies, which is the copy a JDK socket makes internally too. A scratch buffer is held only around a
- * non-blocking call for reads, never while a reader waits, so idle connections hold none.
+ * non-blocking call, never while a reader or writer waits, so idle connections and stalled peers hold none and the
+ * number in use is bounded by the threads running at once, not by the number of connections.
  */
 final class EpollTransport extends Transport {
 
     private static final int SCRATCH_SIZE = 64 * 1024;
-    private static final int SLOTS = 256;
-    private static final int PROBES = 4;
+    /** At most this many scratch buffers are kept; 16 MB of direct memory in all. */
+    static final int POOL_SLOTS = 256;
+    private static final int SLOTS = POOL_SLOTS;
+    private static final int PROBES = 8;
     private static final AtomicReferenceArray<ByteBuffer> SCRATCH = new AtomicReferenceArray<>(SLOTS);
+
+    /** Scratch buffers ever allocated, for tests and diagnostics. */
+    static final AtomicLong ALLOCATED = new AtomicLong();
 
     private final EpollChannel channel;
 
@@ -41,6 +48,7 @@ final class EpollTransport extends Transport {
                 return buffer;
             }
         }
+        ALLOCATED.incrementAndGet();
         return ByteBuffer.allocateDirect(SCRATCH_SIZE);
     }
 
@@ -81,18 +89,24 @@ final class EpollTransport extends Transport {
 
     @Override
     void write(byte[] buffer, int offset, int length) throws IOException {
-        ByteBuffer scratch = acquire();
-        try {
-            long address = Buffer.memoryAddress(scratch);
-            while (length > 0) {
-                int n = Math.min(length, SCRATCH_SIZE);
-                scratch.put(0, buffer, offset, n);
-                channel.writeAddress(address, 0, n);
+        while (length > 0) {
+            int chunk = Math.min(length, SCRATCH_SIZE);
+            int n;
+            ByteBuffer scratch = acquire();
+            try {
+                scratch.put(0, buffer, offset, chunk);
+                n = channel.tryWriteAddress(Buffer.memoryAddress(scratch), 0, chunk);
+            } finally {
+                release(scratch);
+            }
+            if (n > 0) {
                 offset += n;
                 length -= n;
+            } else {
+                // The peer is not reading. Wait without a scratch buffer, so that stalled peers cost no direct
+                // memory, and copy again from the caller's array afterwards.
+                channel.awaitWritable();
             }
-        } finally {
-            release(scratch);
         }
     }
 

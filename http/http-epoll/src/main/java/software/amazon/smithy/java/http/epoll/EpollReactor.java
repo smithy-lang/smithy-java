@@ -27,21 +27,50 @@ final class EpollReactor implements AutoCloseable {
     private final AtomicReferenceArray<EpollChannel> channels;
     private final Thread poller;
     private volatile boolean running = true;
+    private volatile boolean started;
 
     EpollReactor(String name, int maxFds, int eventArrayLen) throws IOException {
+        this.channels = new AtomicReferenceArray<>(maxFds);
         this.epollFd = EpollAccess.newEpollCreate();
-        this.eventFd = EpollAccess.newEventFd();
+        FileDescriptor event = null;
+        EpollEventArray array = null;
+        boolean ok = false;
+        try {
+            event = EpollAccess.newEventFd();
+            array = EpollAccess.newEventArray(eventArrayLen);
+            // Register the wakeup eventfd (level-triggered EPOLLIN) so shutdown can unblock the poller.
+            EpollAccess.epollCtlAdd(epollFd.intValue(), event.intValue(), EpollAccess.EPOLLIN);
+            ok = true;
+        } finally {
+            if (!ok) {
+                // Nothing acquired so far outlives a failed construction.
+                if (array != null) {
+                    EpollAccess.free(array);
+                }
+                if (event != null) {
+                    try {
+                        event.close();
+                    } catch (IOException ignore) {
+                        // best effort
+                    }
+                }
+                try {
+                    epollFd.close();
+                } catch (IOException ignore) {
+                    // best effort
+                }
+            }
+        }
+        this.eventFd = event;
+        this.events = array;
         this.epfd = epollFd.intValue();
         this.evfd = eventFd.intValue();
-        this.events = EpollAccess.newEventArray(eventArrayLen);
-        this.channels = new AtomicReferenceArray<>(maxFds);
-        // Register the wakeup eventfd (level-triggered EPOLLIN) so shutdown can unblock the poller.
-        EpollAccess.epollCtlAdd(epfd, evfd, EpollAccess.EPOLLIN);
         this.poller = new Thread(this::pollLoop, name + "-poller");
         this.poller.setDaemon(true);
     }
 
     void start() {
+        started = true;
         poller.start();
     }
 
@@ -104,6 +133,10 @@ final class EpollReactor implements AutoCloseable {
             if (running) {
                 LOGGER.error("epoll poller died", t);
             }
+        } finally {
+            // Only the poller touches the event array and waits on these descriptors, so only it releases them.
+            running = false;
+            releaseNative();
         }
     }
 
@@ -112,15 +145,38 @@ final class EpollReactor implements AutoCloseable {
         EpollAccess.eventFdWrite(evfd, 1L);
     }
 
+    /**
+     * Stop the poller. The epoll and event descriptors and the native event array are released by the poller
+     * thread itself as it exits, never while it may still be using them, so this is safe even if the caller is
+     * interrupted or the poller is slow to stop. Idempotent.
+     */
     @Override
     public void close() {
+        if (!running) {
+            return;
+        }
         running = false;
+        if (!poller.isAlive() && !started) {
+            // Never started: nothing else will release these.
+            releaseNative();
+            return;
+        }
         wakeup();
-        try {
-            poller.join(1000);
-        } catch (InterruptedException e) {
+        boolean interrupted = false;
+        while (poller.isAlive()) {
+            try {
+                poller.join();
+            } catch (InterruptedException e) {
+                // Keep waiting: the poller owns the native memory until it has exited.
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    private void releaseNative() {
         try {
             epollFd.close();
         } catch (IOException ignore) {
@@ -133,4 +189,5 @@ final class EpollReactor implements AutoCloseable {
         }
         EpollAccess.free(events);
     }
+
 }

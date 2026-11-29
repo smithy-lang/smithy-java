@@ -228,10 +228,15 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
                     target,
                     EmptyHttpHeaders.INSTANCE);
             committed = true;
-            responseBody.close();
             var write = ctx.writeAndFlush(headOnly);
             lastWrite = write;
             write.addListener(f -> owner.exchangeDone(ctx, keep && f.isSuccess()));
+            // The response is on its way whatever happens to the body nobody will read.
+            try {
+                responseBody.close();
+            } catch (RuntimeException e) {
+                // Nothing to do: the stream was never used.
+            }
             return;
         }
         committed = true;

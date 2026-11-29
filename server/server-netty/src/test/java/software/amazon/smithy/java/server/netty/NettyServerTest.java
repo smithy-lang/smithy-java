@@ -422,4 +422,32 @@ class NettyServerTest {
         assertThat(closed()).isTrue();
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(8));
     }
+
+    @Test
+    void aBodyThatFailsToCloseDoesNotLoseTheHeadResponse() throws Exception {
+        start(exchange -> {
+            var body = new ByteArrayInputStream(new byte[4]) {
+                @Override
+                public void close() throws IOException {
+                    throw new IOException("cannot close");
+                }
+            };
+            exchange.respond(200, TEXT, DataStream.ofInputStream(body));
+        });
+        send("HEAD / HTTP/1.1\r\nHost: h\r\n\r\nHEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
+        for (int i = 0; i < 2; i++) {
+            var head = new ByteArrayOutputStream();
+            InputStream in = socket.getInputStream();
+            int state = 0;
+            while (state < 4) {
+                int c = in.read();
+                assertThat(c).isGreaterThanOrEqualTo(0);
+                head.write(c);
+                state = (c == '\r' && (state == 0 || state == 2)) || (c == '\n' && (state == 1 || state == 3))
+                        ? state + 1
+                        : (c == '\r' ? 1 : 0);
+            }
+            assertThat(head.toString(StandardCharsets.ISO_8859_1)).startsWith("HTTP/1.1 200");
+        }
+    }
 }

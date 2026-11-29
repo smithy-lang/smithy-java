@@ -27,8 +27,21 @@ public final class EpollRuntime implements AutoCloseable {
             throw new IllegalArgumentException("shards must be >= 1");
         }
         this.reactors = new EpollReactor[shards];
-        for (int i = 0; i < shards; i++) {
-            reactors[i] = new EpollReactor(name + "-" + i, maxFds, eventArrayLen);
+        boolean ok = false;
+        try {
+            for (int i = 0; i < shards; i++) {
+                reactors[i] = new EpollReactor(name + "-" + i, maxFds, eventArrayLen);
+            }
+            ok = true;
+        } finally {
+            if (!ok) {
+                // A later shard failed: release the ones already created.
+                for (EpollReactor reactor : reactors) {
+                    if (reactor != null) {
+                        reactor.close();
+                    }
+                }
+            }
         }
     }
 
@@ -140,6 +153,7 @@ public final class EpollRuntime implements AutoCloseable {
         reactorFor(fd).deregister(fd);
     }
 
+    /** Stops every poller. Channels still registered get no further readiness: close them first. */
     @Override
     public void close() {
         for (EpollReactor r : reactors) {

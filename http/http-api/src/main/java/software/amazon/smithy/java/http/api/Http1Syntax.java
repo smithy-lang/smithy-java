@@ -215,6 +215,7 @@ public final class Http1Syntax {
         while (i < end) {
             int value = 0;
             int digits = 0;
+            int first = i;
             while (i < end && b[i] >= '0' && b[i] <= '9') {
                 value = value * 10 + (b[i] - '0');
                 if (++digits > 3) {
@@ -222,7 +223,8 @@ public final class Http1Syntax {
                 }
                 i++;
             }
-            if (digits == 0 || value > 255) {
+            // No leading zeros: "01" could be read as octal by something downstream.
+            if (digits == 0 || value > 255 || (digits > 1 && b[first] == '0')) {
                 return false;
             }
             parts++;

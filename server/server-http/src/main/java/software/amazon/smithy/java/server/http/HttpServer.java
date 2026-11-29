@@ -5,8 +5,10 @@
 
 package software.amazon.smithy.java.server.http;
 
+import com.sun.management.UnixOperatingSystemMXBean;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.management.ManagementFactory;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -35,6 +37,7 @@ final class HttpServer implements Server {
     private static final AtomicInteger IDS = new AtomicInteger();
     private static final long TICK_MILLIS = 1000;
     private static final int BACKLOG = 1024;
+    private static final long CLOSE_WAIT_NANOS = 5_000_000_000L;
     static final String TRANSPORT_PROPERTY = "smithy.java.server.http.transport";
     static final String SHARDS_PROPERTY = "smithy.java.server.http.epollShards";
 
@@ -47,6 +50,9 @@ final class HttpServer implements Server {
     private final ServerConfig config;
     private final List<Listener> listeners = new ArrayList<>();
     private EpollRuntime epoll;
+    private final List<Thread> acceptThreads = new ArrayList<>();
+    private volatile Thread sweeper;
+    private final Object admission = new Object();
     private final List<InetSocketAddress> addresses = new ArrayList<>();
     private final Set<Http1Connection> connections = ConcurrentHashMap.newKeySet();
     private final AtomicInteger connectionCount = new AtomicInteger();
@@ -77,6 +83,9 @@ final class HttpServer implements Server {
     private void sweep() {
         while (!stopped) {
             LockSupport.parkNanos(TICK_MILLIS * 1_000_000L);
+            if (stopped) {
+                return;
+            }
             int now = tick + 1;
             tick = now;
             for (var connection : connections) {
@@ -106,14 +115,18 @@ final class HttpServer implements Server {
             closeListeners();
             closeEpoll();
             throw new UncheckedIOException("Unable to start server on " + config.listeners(), e);
+        } catch (RuntimeException | Error e) {
+            closeListeners();
+            closeEpoll();
+            throw e;
         }
-        Thread.ofPlatform().name("smithy-server-" + id + "-sweeper").daemon(true).start(this::sweep);
+        sweeper = Thread.ofPlatform().name("smithy-server-" + id + "-sweeper").daemon(true).start(this::sweep);
         for (int i = 0; i < listeners.size(); i++) {
             var listener = listeners.get(i);
-            Thread.ofPlatform()
+            acceptThreads.add(Thread.ofPlatform()
                     .name("smithy-server-" + id + "-accept-" + i)
                     .daemon(false)
-                    .start(() -> accept(listener));
+                    .start(() -> accept(listener)));
             LOGGER.info("Started listening on {}", addresses.get(i));
         }
     }
@@ -156,9 +169,17 @@ final class HttpServer implements Server {
         return Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() / 4));
     }
 
-    /** Room for every connection's descriptor, with slack for descriptors the rest of the process holds. */
-    private int epollMaxFds() {
-        return (int) Math.min(1 << 21, Math.max(1 << 16, config.maxConnections() * 2L + 4096));
+    /**
+     * The poller maps descriptor numbers to channels, and a descriptor's number depends on everything the process
+     * has open, not on this server's connections. So the table covers the process's descriptor limit, up to a
+     * million entries.
+     */
+    private static int epollMaxFds() {
+        long limit = 1 << 20;
+        if (ManagementFactory.getOperatingSystemMXBean() instanceof UnixOperatingSystemMXBean os) {
+            limit = os.getMaxFileDescriptorCount();
+        }
+        return (int) Math.max(1 << 16, Math.min(1 << 20, limit));
     }
 
     private void accept(Listener listener) {
@@ -184,7 +205,16 @@ final class HttpServer implements Server {
             }
             try {
                 var connection = new Http1Connection(this, transport);
-                connections.add(connection);
+                // Publication and the shutdown flag are decided together: a connection is either in the set
+                // shutdown will close, or it is refused here.
+                synchronized (admission) {
+                    if (draining) {
+                        connectionCount.decrementAndGet();
+                        transport.close();
+                        return;
+                    }
+                    connections.add(connection);
+                }
                 threads.start(connection);
             } catch (Throwable t) {
                 connectionCount.decrementAndGet();
@@ -297,11 +327,17 @@ final class HttpServer implements Server {
         }
         var result = new CompletableFuture<Void>();
         shutdown = result;
-        draining = true;
+        // Under the admission lock: after this no accept thread can publish another connection.
+        synchronized (admission) {
+            draining = true;
+        }
         closeListeners();
         long graceNanos = config.shutdownGracePeriod().toNanos();
         Thread.ofPlatform().name("smithy-server-" + id + "-shutdown").start(() -> {
             try {
+                // The accept threads are out of accept() once the listeners are closed. Wait for them, so that
+                // every connection that will ever exist is in the set before it is examined.
+                joinAll(acceptThreads);
                 // Idle connections have nothing to finish.
                 for (var connection : connections) {
                     connection.closeIfIdle();
@@ -316,7 +352,21 @@ final class HttpServer implements Server {
                 for (var connection : connections) {
                     connection.forceClose();
                 }
+                // Nothing else may be closing a socket when the pollers stop: end the sweeper, then give the
+                // connection threads, which were all just released, time to finish closing theirs.
                 stopped = true;
+                var sweeperThread = sweeper;
+                if (sweeperThread != null) {
+                    LockSupport.unpark(sweeperThread);
+                    joinAll(List.of(sweeperThread));
+                }
+                long closeDeadline = System.nanoTime() + CLOSE_WAIT_NANOS;
+                while (!connections.isEmpty() && System.nanoTime() - closeDeadline < 0) {
+                    LockSupport.parkNanos(1_000_000L);
+                }
+                if (!connections.isEmpty()) {
+                    LOGGER.warn("{} connection(s) had not finished closing at shutdown", connections.size());
+                }
                 closeEpoll();
                 result.complete(null);
             } catch (Throwable t) {
@@ -325,6 +375,22 @@ final class HttpServer implements Server {
             }
         });
         return result;
+    }
+
+    private static void joinAll(List<Thread> threads) {
+        boolean interrupted = false;
+        for (Thread thread : threads) {
+            while (thread.isAlive()) {
+                try {
+                    thread.join();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void closeListeners() {
