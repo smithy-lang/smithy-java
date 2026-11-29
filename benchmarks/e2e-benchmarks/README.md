@@ -103,6 +103,18 @@ The results schema is `smithy-java/e2e-ops-cpusec/2`. Metadata records the measu
 mode, transport, commit, instance, JVM, OS and CPU. Each case records iterations, CPU and wall time,
 warmup, JIT and GC activity, and a fingerprint of its inputs. Summary values are geometric means.
 
+## Workload changes
+
+A case id stays the same when its model changes, so changes that alter what a case measures are listed here.
+Results from before and after such a change are not comparable for the ids named.
+
+- **`PutObject` and `GetObject` use a greedy key label.** Their URIs changed from `/{Bucket}/{Key}` to
+  `/{Bucket}/{Key+}`, as in the real S3 model, so that `CopyObject` routes correctly on a server. Request
+  bytes are identical for every case, but the client serializes the key through its greedy-label path. This
+  affects the restJson1 and restXml cases of those two operations, including response cases, which send a
+  minimal request. Their client numbers have not been re-measured since the change; take a new baseline
+  before comparing them. `workload_fingerprint` does not include the URI pattern and did not change.
+
 ## Compare and submit
 
 `scripts/compare-ocs.py` compares baseline and current runs using medians per benchmark.
@@ -128,6 +140,7 @@ python3 scripts/run-metal-benchmarks.py setup-infra            # once per accoun
 python3 scripts/run-metal-benchmarks.py --dry-run
 python3 scripts/run-metal-benchmarks.py --baseline-jar /path/to/baseline.jar --samples 3
 python3 scripts/run-metal-benchmarks.py --instance-type m7g.metal --e2e-args "--mode https"
+python3 scripts/run-metal-benchmarks.py --benchmark server      # ../server-benchmarks instead of this jar
 python3 scripts/run-metal-benchmarks.py cleanup                # after a crash
 ```
 

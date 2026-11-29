@@ -1,0 +1,33 @@
+{
+  "version": "1.0",
+  "imports": [
+    "../serde-benchmarks/model",
+    "model"
+  ],
+  "projections": {
+    "server-data-plane": {
+      "transforms": [
+        {
+          "name": "includeServices",
+          "args": {
+            "services": [
+              "com.amazonaws.sdk.benchmark#ServerDataPlane"
+            ]
+          }
+        }
+      ],
+      "plugins": {
+        "java-codegen": {
+          "service": "com.amazonaws.sdk.benchmark#ServerDataPlane",
+          "name": "ServerDataPlane",
+          "namespace": "software.amazon.smithy.java.benchmarks.server.generated.dataplane",
+          "protocol": "smithy.protocols#rpcv2Cbor",
+          "modes": [
+            "client",
+            "server"
+          ]
+        }
+      }
+    }
+  }
+}

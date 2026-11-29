@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the smithy-java e2e benchmark jar on a bare-metal EC2 host through SSM and S3.
+"""Run the smithy-java e2e (client) or server benchmark jar on a bare-metal EC2 host through SSM and S3.
 
 The host installs Java, pins the CPU governor, downloads the jars, runs interleaved baseline and
 current samples with `java -Xbatch -jar`, and uploads the result files.
@@ -32,6 +32,12 @@ except ImportError:  # pragma: no cover
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 E2E_JAR = os.path.join(PROJECT_ROOT, "benchmarks", "e2e-benchmarks", "build", "libs", "smithy-java-e2e-benchmark.jar")
 GRADLE_TASK = ":benchmarks:e2e-benchmarks:shadowJar"
+SERVER_JAR = os.path.join(PROJECT_ROOT, "benchmarks", "server-benchmarks", "build", "libs",
+                          "smithy-java-server-benchmark.jar")
+SERVER_GRADLE_TASK = ":benchmarks:server-benchmarks:shadowJar"
+# The jar and Gradle task of each benchmark. Both jars take the arguments the host script sets and print the
+# summary lines it greps, so the host script is the same for both.
+BENCHMARKS = {"e2e": (E2E_JAR, GRADLE_TASK), "server": (SERVER_JAR, SERVER_GRADLE_TASK)}
 
 DEFAULT_REGION = "us-east-1"
 DEFAULT_INSTANCE_TYPE = "m7i.metal-24xl"
@@ -151,8 +157,10 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
                       help="dead-man switch: the host shuts itself down after this many hours (default %(default)s)")
 
     bench = parser.add_argument_group("benchmark")
-    bench.add_argument("--current-jar", default=None, help="e2e jar to measure (default: build it with Gradle)")
-    bench.add_argument("--baseline-jar", default=None, help="e2e jar built from the baseline commit; measured interleaved with current")
+    bench.add_argument("--benchmark", choices=sorted(BENCHMARKS), default="e2e",
+                       help="which benchmark jar to build and run: e2e (client) or server (default %(default)s)")
+    bench.add_argument("--current-jar", default=None, help="jar to measure (default: build it with Gradle)")
+    bench.add_argument("--baseline-jar", default=None, help="jar built from the baseline commit; measured interleaved with current")
     bench.add_argument("--samples", type=int, default=3, help="JVM invocations per side, interleaved (default %(default)s)")
     bench.add_argument("--e2e-args", default="", help="extra arguments for every run, e.g. \"--mode https\" or \"--protocol rpcv2Cbor\"")
     bench.add_argument("--skip-build", action="store_true", help="use the jar already in build/libs")
@@ -309,19 +317,21 @@ class MetalRun:
             fail("no default VPC in %s; pass --subnet-id" % self.args.region)
         log("  account %s, region %s, %s (%s), AMI %s" % (account, self.args.region, self.args.instance_type, self.arch, self.ami))
         log("  bucket s3://%s, prefix %s" % (self.bucket, self.s3_prefix))
-        log("  samples %d, baseline %s, e2e args %s" % (self.args.samples, "yes" if self.args.baseline_jar else "no",
-                                                        shlex.join(self.args.e2e_arg_list) or "(none)"))
+        log("  benchmark %s, samples %d, baseline %s, args %s" % (
+            self.args.benchmark, self.args.samples, "yes" if self.args.baseline_jar else "no",
+            shlex.join(self.args.e2e_arg_list) or "(none)"))
         cost = HOURLY_COST.get(self.args.instance_type)
         if cost:
             log("  cost about $%.2f/hour; dead-man shutdown after %.1f hours" % (cost, self.args.max_hours))
 
     def build(self) -> None:
-        current = self.args.current_jar or E2E_JAR
+        default_jar, gradle_task = BENCHMARKS[self.args.benchmark]
+        current = self.args.current_jar or default_jar
         if not self.args.current_jar and not self.args.skip_build:
-            log("building %s" % GRADLE_TASK)
-            subprocess.run([os.path.join(PROJECT_ROOT, "gradlew"), "-q", GRADLE_TASK], cwd=PROJECT_ROOT, check=True)
+            log("building %s" % gradle_task)
+            subprocess.run([os.path.join(PROJECT_ROOT, "gradlew"), "-q", gradle_task], cwd=PROJECT_ROOT, check=True)
         if not os.path.isfile(current):
-            fail("e2e jar not found at %s" % current)
+            fail("%s jar not found at %s" % (self.args.benchmark, current))
         self.jars["current"] = current
         if self.args.baseline_jar:
             if not os.path.isfile(self.args.baseline_jar):

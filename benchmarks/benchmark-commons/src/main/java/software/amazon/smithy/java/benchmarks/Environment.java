@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package software.amazon.smithy.java.benchmarks.e2e;
+package software.amazon.smithy.java.benchmarks;
 
 import com.sun.management.OperatingSystemMXBean;
 import java.io.IOException;
@@ -24,14 +24,14 @@ import software.amazon.smithy.java.core.Version;
 import software.amazon.smithy.model.node.Node;
 import software.amazon.smithy.model.node.ObjectNode;
 
-final class Environment {
+public final class Environment {
 
     private static final String BUILD_INFO = "/META-INF/smithy-java-e2e-benchmarks/build-info.properties";
     private static final String SMITHY_JAVA_PROPERTY_PREFIX = "smithy-java.";
 
     private Environment() {}
 
-    static ObjectNode capture(String instanceType) {
+    public static ObjectNode capture(String instanceType) {
         var runtime = ManagementFactory.getRuntimeMXBean();
         var buildInfo = buildInfo();
         String osName = System.getProperty("os.name", "unknown");
@@ -158,7 +158,7 @@ final class Environment {
     }
 
     /** Uses the override, then IMDSv2, then "unknown". Resolve once per run to avoid repeated network calls. */
-    static String instanceType(String override) {
+    public static String instanceType(String override) {
         if (override != null && !override.isBlank()) {
             return override;
         }

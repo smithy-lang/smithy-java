@@ -1,0 +1,22 @@
+{
+    "id": "m7i.metal-24xl-2026-11-28-partial",
+    "derived_from": {
+        "result": "throughput-check/20261128-005224-m7imetal24xl/results/current/sample1.json",
+        "schema": "smithy-java/server-throughput/1",
+        "instance": "m7i.metal-24xl",
+        "commit": "eab8ae0e3b66109384b58cc08f4691cf0383fc6f",
+        "target": "current-netty",
+        "pinned": true,
+        "quick": false
+    },
+    "method": "per case, 50% and 80% of closed-loop requests per second at 256 connections, rounded to two significant figures; requests per second",
+    "note": "Partial: the reference run measured six cases. Cases without an entry have no open-loop points until a full closed-loop reference run is proposed and checked in.",
+    "rates": {
+        "restJson1_CopyObjectRequest_M": [280000, 440000],
+        "restJson1_GetObject_S": [610000, 980000],
+        "restJson1_PutObject_S": [590000, 940000],
+        "rpcv2Cbor_GetItemOutput_L": [400000, 640000],
+        "rpcv2Cbor_GetItemOutput_S": [630000, 1000000],
+        "rpcv2Cbor_PutItemRequest_ShallowMap_S": [610000, 970000]
+    }
+}

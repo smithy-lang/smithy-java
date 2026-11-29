@@ -47,6 +47,39 @@ class HostScriptTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             metal.parse_args(["--e2e-args", "--output x.json"])
 
+    def test_default_is_the_client_benchmark(self):
+        args = metal.parse_args([])
+        self.assertEqual(args.benchmark, "e2e")
+        self.assertEqual(metal.BENCHMARKS["e2e"], (metal.E2E_JAR, ":benchmarks:e2e-benchmarks:shadowJar"))
+
+    def test_server_benchmark_selects_the_server_jar_and_keeps_interleaving(self):
+        args = metal.parse_args(["--benchmark", "server", "--baseline-jar", "/tmp/b.jar",
+                                 "--e2e-args", "--concurrency 1,64"])
+        jar, task = metal.BENCHMARKS[args.benchmark]
+        self.assertTrue(jar.endswith("benchmarks/server-benchmarks/build/libs/smithy-java-server-benchmark.jar"))
+        self.assertEqual(task, ":benchmarks:server-benchmarks:shadowJar")
+        script = metal.host_script(args, "run-1", "s3://b/stage", "s3://b/run", ["baseline", "current"])
+        self.assertIn("for sample in $(seq 1 3); do", script)
+        self.assertIn("for side in baseline current; do", script)
+        self.assertIn("java -Xbatch -jar $WORK/jars/$side.jar --concurrency 1,64 --instance-type m7i.metal-24xl", script)
+
+    def test_server_build_uses_the_server_gradle_task_and_jar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jar = Path(directory) / "server.jar"
+            jar.write_bytes(b"jar")
+            run = metal.MetalRun.__new__(metal.MetalRun)
+            run.args = metal.parse_args(["--benchmark", "server"])
+            run.jars = {}
+            with patch.dict(metal.BENCHMARKS, {"server": (str(jar), ":server:task")}), \
+                    patch.object(metal.subprocess, "run") as gradle:
+                run.build()
+            self.assertEqual(gradle.call_args.args[0][-1], ":server:task")
+            self.assertEqual(run.jars, {"current": str(jar)})
+
+    def test_unknown_benchmark_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            metal.parse_args(["--benchmark", "nope"])
+
 
 class MetalTests(unittest.TestCase):
     def make_run(self, directory):

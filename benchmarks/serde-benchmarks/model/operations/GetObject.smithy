@@ -14,7 +14,7 @@ use smithy.test#httpResponseTests
     It is here because it's an important operation, for completeness.
     """
 )
-@http(method: "GET", uri: "/{Bucket}/{Key}")
+@http(method: "GET", uri: "/{Bucket}/{Key+}")
 @httpChecksum(
     requestValidationModeMember: "ChecksumMode"
     responseAlgorithms: ["CRC64NVME", "CRC32", "CRC32C", "SHA256", "SHA1"]

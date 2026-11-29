@@ -14,7 +14,7 @@ use smithy.test#httpRequestTests
     It is here because it's an important operation, for completeness.
     """
 )
-@http(method: "PUT", uri: "/{Bucket}/{Key}")
+@http(method: "PUT", uri: "/{Bucket}/{Key+}")
 @httpChecksum(requestAlgorithmMember: "ChecksumAlgorithm")
 @httpRequestTests([
     // section: xml

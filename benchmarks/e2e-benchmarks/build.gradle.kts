@@ -214,6 +214,12 @@ afterEvaluate {
     }
 }
 
+// The imported model directory is not an input of smithyBuild by default, so a model edit would leave
+// stale generated code behind.
+tasks.named("smithyBuild") {
+    inputs.dir(sharedModelDir)
+}
+
 tasks.named("compileJava") {
     dependsOn("smithyBuild")
 }

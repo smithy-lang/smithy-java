@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package software.amazon.smithy.java.benchmarks.e2e;
+package software.amazon.smithy.java.benchmarks;
 
 import java.util.Locale;
 import software.amazon.smithy.model.Model;
@@ -18,16 +18,21 @@ import software.amazon.smithy.model.traits.HttpLabelTrait;
 import software.amazon.smithy.model.traits.RequiredTrait;
 
 /** Sets URI labels and required members so response benchmarks send the smallest valid request. */
-final class MinimalInput {
+public final class MinimalInput {
 
     private static final int MAX_DEPTH = 8;
     private static final long PLACEHOLDER_EPOCH_SECONDS = 1_700_000_000L;
 
     private MinimalInput() {}
 
-    static ObjectNode forOperation(Model model, OperationShape operation) {
+    public static ObjectNode forOperation(Model model, OperationShape operation) {
         var input = model.expectShape(operation.getInputShape(), StructureShape.class);
         return forStructure(model, input, 0);
+    }
+
+    /** Returns placeholder values for URI labels and required members of the structure. */
+    public static ObjectNode forStructure(Model model, StructureShape structure) {
+        return forStructure(model, structure, 0);
     }
 
     private static ObjectNode forStructure(Model model, StructureShape structure, int depth) {

@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.LogManager;
 import java.util.logging.Logger;
+import software.amazon.smithy.java.benchmarks.Environment;
 import software.amazon.smithy.java.benchmarks.e2e.CpuTimeRunner.Measurement;
 import software.amazon.smithy.java.benchmarks.e2e.CpuTimeRunner.Settings;
 import software.amazon.smithy.java.core.schema.Schema;
