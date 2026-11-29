@@ -39,12 +39,16 @@ final class EpollReactor implements AutoCloseable {
         this.epollFd = EpollAccess.newEpollCreate();
         FileDescriptor event = null;
         EpollEventArray array = null;
+        Thread thread = null;
         boolean ok = false;
         try {
             event = EpollAccess.newEventFd();
             array = EpollAccess.newEventArray(eventArrayLen);
             // Register the wakeup eventfd (level-triggered EPOLLIN) so shutdown can unblock the poller.
             EpollAccess.epollCtlAdd(epollFd.intValue(), event.intValue(), EpollAccess.EPOLLIN);
+            // Created inside the rollback: if the thread cannot be constructed, nothing above is leaked.
+            thread = new Thread(this::pollLoop, name + "-poller");
+            thread.setDaemon(true);
             ok = true;
         } finally {
             if (!ok) {
@@ -70,8 +74,7 @@ final class EpollReactor implements AutoCloseable {
         this.events = array;
         this.epfd = epollFd.intValue();
         this.evfd = eventFd.intValue();
-        this.poller = new Thread(this::pollLoop, name + "-poller");
-        this.poller.setDaemon(true);
+        this.poller = thread;
     }
 
     void start() {

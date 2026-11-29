@@ -120,14 +120,34 @@ final class HttpServer implements Server {
             closeEpoll();
             throw e;
         }
-        sweeper = Thread.ofPlatform().name("smithy-server-" + id + "-sweeper").daemon(true).start(this::sweep);
-        for (int i = 0; i < listeners.size(); i++) {
-            var listener = listeners.get(i);
-            acceptThreads.add(Thread.ofPlatform()
-                    .name("smithy-server-" + id + "-accept-" + i)
-                    .daemon(false)
-                    .start(() -> accept(listener)));
-            LOGGER.info("Started listening on {}", addresses.get(i));
+        try {
+            sweeper = Thread.ofPlatform().name("smithy-server-" + id + "-sweeper").daemon(true).start(this::sweep);
+            for (int i = 0; i < listeners.size(); i++) {
+                var listener = listeners.get(i);
+                acceptThreads.add(Thread.ofPlatform()
+                        .name("smithy-server-" + id + "-accept-" + i)
+                        .daemon(false)
+                        .start(() -> accept(listener)));
+                LOGGER.info("Started listening on {}", addresses.get(i));
+            }
+        } catch (RuntimeException | Error e) {
+            // A thread could not be started. Undo everything: nothing may be left listening or running.
+            synchronized (admission) {
+                draining = true;
+            }
+            closeListeners();
+            joinAll(acceptThreads);
+            for (var connection : connections) {
+                connection.forceClose();
+            }
+            stopped = true;
+            var sweeperThread = sweeper;
+            if (sweeperThread != null) {
+                LockSupport.unpark(sweeperThread);
+                joinAll(List.of(sweeperThread));
+            }
+            closeEpoll();
+            throw e;
         }
     }
 
