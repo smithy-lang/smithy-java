@@ -8,8 +8,6 @@ package software.amazon.smithy.java.codegen.server.generators;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
-import java.util.function.Function;
-import java.util.stream.Collectors;
 import software.amazon.smithy.codegen.core.Symbol;
 import software.amazon.smithy.codegen.core.SymbolProvider;
 import software.amazon.smithy.codegen.core.directed.GenerateServiceDirective;
@@ -24,19 +22,22 @@ import software.amazon.smithy.java.codegen.sections.ClassSection;
 import software.amazon.smithy.java.codegen.writer.JavaWriter;
 import software.amazon.smithy.java.core.Version;
 import software.amazon.smithy.java.core.VersionCheck;
-import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SchemaIndex;
-import software.amazon.smithy.java.core.schema.SerializableStruct;
-import software.amazon.smithy.java.core.serde.TypeRegistry;
-import software.amazon.smithy.java.framework.model.UnknownOperationException;
-import software.amazon.smithy.java.server.Operation;
+import software.amazon.smithy.java.server.OperationHandler;
+import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.model.Model;
+import software.amazon.smithy.model.knowledge.ServiceIndex;
 import software.amazon.smithy.model.knowledge.TopDownIndex;
 import software.amazon.smithy.model.shapes.OperationShape;
 import software.amazon.smithy.model.shapes.ServiceShape;
+import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.utils.SmithyInternalApi;
 
+/**
+ * Generates the server-side service interface: one method per operation, {@code create} to bind an implementation,
+ * and a builder that binds one handler per operation.
+ */
 @SmithyInternalApi
 public final class ServiceGenerator implements
         Consumer<GenerateServiceDirective<CodeGenerationContext, JavaCodegenSettings>> {
@@ -47,7 +48,7 @@ public final class ServiceGenerator implements
     ) {
         ServiceShape shape = directive.shape();
         TopDownIndex index = TopDownIndex.of(directive.model());
-        List<OperationInfo> operationsInfo = index.getContainedOperations(shape)
+        List<OperationInfo> operations = index.getContainedOperations(shape)
                 .stream()
                 .map(o -> {
                     var inputSymbol =
@@ -57,7 +58,6 @@ public final class ServiceGenerator implements
                     return new OperationInfo(directive.symbolProvider().toSymbol(o), o, inputSymbol, outputSymbol);
                 })
                 .toList();
-        var operations = operationsInfo.stream().map(OperationInfo::symbol).toList();
         // In combined client+server mode, the directive symbol is the client symbol.
         // The server symbol is stored as a property.
         Symbol serverSymbol = directive.symbol()
@@ -65,6 +65,8 @@ public final class ServiceGenerator implements
                 .orElse(directive.symbol());
         var generatedSchemaIndex =
                 serverSymbol.expectProperty(ServerSymbolProperties.TYPES_NAMESPACE) + ".GeneratedSchemaIndex";
+        var protocols = new ArrayList<>(ServiceIndex.of(directive.model()).getProtocols(shape).keySet());
+        protocols.sort(null);
         directive.context()
                 .writerDelegator()
                 .useFileWriter(
@@ -74,290 +76,202 @@ public final class ServiceGenerator implements
                             writer.pushState(new ClassSection(shape));
                             var template =
                                     """
-                                            public final class ${service:T} implements ${serviceType:T} {
+                                            public interface ${service:T} {
 
                                                 ${schema:C}
 
                                                 ${id:C|}
 
-                                                ${typeRegistry:C|}
+                                                ${methods:C|}
 
-                                                ${properties:C|}
+                                                /**
+                                                 * Creates a service that calls {@code implementation} for every operation.
+                                                 */
+                                                static ${serviceType:T} create(${service:T} implementation) {
+                                                    ${objects:T}.requireNonNull(implementation, "implementation");
+                                                    return builder()
+                                                        ${bindAll:C|}
+                                                        .build();
+                                                }
 
-                                                ${constructor:C|}
+                                                /**
+                                                 * Creates a builder that takes one handler per operation.
+                                                 */
+                                                static Builder builder() {
+                                                    return new Builder();
+                                                }
 
                                                 ${builder:C|}
-
-                                                private static final ${schemaIndex:T} SCHEMA_INDEX = new ${generatedSchemaIndex:L}();
-                                                private static final ${moduleVersion:T} CODEGEN_VERSION = new ${moduleVersion:T}("codegen", ${major:L}, ${minor:L}, ${patch:L});
-
-                                                @Override
-                                                @SuppressWarnings("unchecked")
-                                                public <I extends ${serializableStruct:T}, O extends ${serializableStruct:T}> ${operationHolder:T}<I, O> getOperation(String operationName) {
-                                                    ${getOperation:C|}
-                                                }
-
-                                                @Override
-                                                public ${operationList:T}<${operationHolder:T}<? extends ${serializableStruct:T}, ? extends ${serializableStruct:T}>> getAllOperations() {
-                                                     return allOperations;
-                                                }
-
-                                                @Override
-                                                public ${schemaClass:T} schema() {
-                                                     return $$SCHEMA;
-                                                }
-
-                                                @Override
-                                                public ${typeRegistryClass:T} typeRegistry() {
-                                                    return TYPE_REGISTRY;
-                                                }
-
-                                                @Override
-                                                public ${schemaIndex:T} schemaIndex() {
-                                                    return SCHEMA_INDEX;
-                                                }
                                             }
                                             """;
-                            writer.putContext("operationHolder", Operation.class);
                             writer.putContext("serviceType", Service.class);
-                            writer.putContext("serializableStruct", SerializableStruct.class);
-                            writer.putContext("schemaClass", Schema.class);
+                            writer.putContext("objects", java.util.Objects.class);
                             writer.putContext("service", serverSymbol);
                             writer.putContext("id", new IdStringGenerator(writer, shape));
-                            writer.putContext("typeRegistryClass", TypeRegistry.class);
-                            writer.putContext("schemaIndex", SchemaIndex.class);
-                            writer.putContext("generatedSchemaIndex", generatedSchemaIndex);
-                            var versionParts = Version.VERSION.split("\\.");
-                            writer.putContext("moduleVersion",
-                                    software.amazon.smithy.java.versionspi.ModuleVersion.class);
-                            writer.putContext("major", Integer.parseInt(versionParts[0]));
-                            writer.putContext("minor", Integer.parseInt(versionParts[1]));
-                            writer.putContext("patch", Integer.parseInt(versionParts[2].replaceAll("[^0-9].*", "")));
+                            writer.putContext("schema", new SchemaFieldGenerator(directive, writer, shape));
+                            writer.putContext("methods", new MethodsGenerator(writer, operations));
+                            writer.putContext("bindAll", writer.consumer(w -> {
+                                for (var operation : operations) {
+                                    var name = operation.methodName();
+                                    w.write(".$1L(implementation::$1L)", name);
+                                }
+                            }));
                             var errorSymbols = getImplicitErrorSymbols(
                                     directive.symbolProvider(),
                                     directive.model(),
                                     directive.expectService());
                             writer.putContext(
-                                    "typeRegistry",
-                                    new TypeRegistryGenerator(writer, errorSymbols));
-                            writer.putContext(
-                                    "properties",
-                                    new PropertyGenerator(writer,
-                                            shape,
-                                            directive.symbolProvider(),
-                                            operationsInfo,
-                                            false));
-                            writer.putContext(
-                                    "constructor",
-                                    new ConstructorGenerator(writer, shape, directive.symbolProvider(), operations));
-                            writer.putContext(
                                     "builder",
-                                    new BuilderGenerator(writer, shape, directive.symbolProvider(), operationsInfo));
-                            writer.putContext(
-                                    "getOperation",
-                                    new GetOperationGenerator(writer, shape, directive.symbolProvider(), operations));
-                            writer.putContext(
-                                    "schema",
-                                    new SchemaFieldGenerator(
-                                            directive,
+                                    new BuilderGenerator(
                                             writer,
-                                            shape));
-                            writer.putContext("operationList", List.class);
+                                            operations,
+                                            errorSymbols,
+                                            generatedSchemaIndex,
+                                            protocols));
                             writer.write(template);
                             writer.popState();
                         });
-
     }
 
-    private record PropertyGenerator(
-            JavaWriter writer,
-            ServiceShape serviceShape,
-            SymbolProvider symbolProvider,
-            List<OperationInfo> operations,
-            boolean forBuilder) implements Runnable {
-
+    private record MethodsGenerator(JavaWriter writer, List<OperationInfo> operations) implements Runnable {
         @Override
         public void run() {
-            for (OperationInfo operation : operations) {
-                var operationName = operation.symbol.getProperty(ServerSymbolProperties.OPERATION_FIELD_NAME);
+            for (var operation : operations) {
                 writer.pushState();
-                writer.putContext("forBuilder", forBuilder);
                 writer.putContext("input", operation.inputSymbol);
                 writer.putContext("output", operation.outputSymbol);
-                writer.putContext("fn", Function.class);
-                writer.putContext("serviceType", Service.class);
-                if (forBuilder) {
-                    writer.write(
-                            "private ${fn:T}<${serviceType:T}, ${operationHolder:T}<${input:T}, ${output:T}>> $L;",
-                            operationName);
-                } else {
-                    writer.write(
-                            "private final ${operationHolder:T}<${input:T}, ${output:T}> $L;",
-                            operationName);
-                }
+                writer.putContext("requestContext", RequestContext.class);
+                writer.write("${output:T} $L(${input:T} input, ${requestContext:T} context);\n",
+                        operation.methodName());
                 writer.popState();
             }
-            if (!forBuilder) {
-                writer.write(
-                        "private final $T<$T<? extends ${serializableStruct:T}, ? extends ${serializableStruct:T}>> allOperations;",
-                        List.class,
-                        Operation.class);
-            }
-        }
-    }
-
-    private record ConstructorGenerator(
-            JavaWriter writer,
-            ServiceShape serviceShape,
-            SymbolProvider symbolProvider,
-            List<Symbol> operations) implements Runnable {
-        @Override
-        public void run() {
-            writer.write(
-                    """
-                            private ${service:T}(Builder builder) {
-                                ${C|}
-                                $T.check(CODEGEN_VERSION);
-                            }
-                            """,
-                    writer.consumer(w -> {
-                        List<String> operationNames = new ArrayList<>();
-                        for (Symbol operation : operations) {
-                            var operationName = operation.expectProperty(ServerSymbolProperties.OPERATION_FIELD_NAME);
-                            w.write("this.$1L = builder.$1L.apply(this);", operationName);
-                            operationNames.add(operationName);
-                        }
-                        writer.pushState();
-                        writer.putContext("operations", operationNames);
-                        w.write(
-                                "this.allOperations = $T.of(${#operations}${value:L}${^key.last}, ${/key.last}${/operations});",
-                                List.class);
-                        writer.popState();
-                    }),
-                    VersionCheck.class);
         }
     }
 
     private record BuilderGenerator(
             JavaWriter writer,
-            ServiceShape serviceShape,
-            SymbolProvider symbolProvider,
-            List<OperationInfo> operations) implements Runnable {
+            List<OperationInfo> operations,
+            List<Symbol> errorSymbols,
+            String generatedSchemaIndex,
+            List<ShapeId> protocols) implements Runnable {
 
         @Override
         public void run() {
-            List<String> stages = operations.stream()
-                    .map(OperationInfo::symbol)
-                    .map(symbol -> symbol.getName() + "Stage")
-                    .collect(Collectors.toList());
-            stages.add("BuildStage");
             writer.pushState();
-            writer.putContext("stages", stages);
-            for (int i = 0; i < stages.size() - 1; i++) {
-                writer.pushState();
-                writer.putContext("curStage", stages.get(i));
-                writer.putContext("nextStage", stages.get(i + 1));
-                Symbol operation = operations.get(i).symbol;
-                Symbol syncOperation = operation.expectProperty(ServerSymbolProperties.STUB_OPERATION);
-                Symbol asyncOperation = operation.expectProperty(ServerSymbolProperties.ASYNC_STUB_OPERATION);
-                writer.putContext("operation", operation);
-                writer.putContext("operationName", operation.getName());
-                writer.write("""
-                        public interface ${curStage:L} {
-                            ${nextStage:L} add${operationName:L}Operation($T operation);
-                            ${nextStage:L} add${operationName:L}Operation($T operation);
-                        }
-                        """, syncOperation, asyncOperation);
-                writer.popState();
-            }
             var template =
                     """
-                            public interface BuildStage {
-                                ${service:T} build();
-                            }
+                            /**
+                             * Binds one handler per operation. {@link #build} fails if an operation has no handler and
+                             * was not named in {@link #unimplemented}.
+                             */
+                            final class Builder {
 
-                            public static ${lastStage:L} builder() {
-                                return new Builder();
-                            }
+                                ${typeRegistry:C|}
 
-                            private final static class Builder implements ${#stages}${value:L}${^key.last}, ${/key.last}${/stages} {
+                                private static final ${schemaIndex:T} SCHEMA_INDEX = new ${generatedSchemaIndex:L}();
+                                private static final ${moduleVersion:T} CODEGEN_VERSION = new ${moduleVersion:T}("codegen", ${major:L}, ${minor:L}, ${patch:L});
 
-                                ${builderProperties:C|}
+                                ${fields:C|}
+                                private final ${set:T}<String> unimplemented = new ${hashSet:T}<>();
 
-                                ${builderStages:C|}
+                                private Builder() {}
 
-                                public ${service:T} build() {
-                                    return new ${service:T}(this);
+                                ${setters:C|}
+
+                                /**
+                                 * Marks operations, by name, as deliberately left without a handler. Calls to them fail
+                                 * as an internal failure.
+                                 */
+                                public Builder unimplemented(String... operationNames) {
+                                    unimplemented.addAll(${list:T}.of(operationNames));
+                                    return this;
+                                }
+
+                                public ${serviceType:T} build() {
+                                    ${versionCheck:T}.check(CODEGEN_VERSION);
+                                    var missing = new ${arrayList:T}<String>();
+                                    ${resolve:C|}
+                                    if (!missing.isEmpty()) {
+                                        throw new IllegalStateException("No handler for operations " + missing
+                                                + " of ${service:T}. Add a handler for each, or name them in unimplemented().");
+                                    }
+                                    return ${serviceType:T}.builder($$SCHEMA, TYPE_REGISTRY, SCHEMA_INDEX)
+                                        .protocols(${#protocols}${shapeId:T}.from(${value:S})${^key.last}, ${/key.last}${/protocols})
+                                        ${bind:C|}
+                                        .build();
+                                }
+
+                                private static <I extends ${serializableStruct:T}, O extends ${serializableStruct:T}> ${handler:T}<I, O> notImplemented(String name) {
+                                    return (input, context) -> {
+                                        throw new UnsupportedOperationException("Operation " + name + " is not implemented");
+                                    };
                                 }
                             }
                             """;
-            writer.putContext("lastStage", stages.get(0));
-            writer.putContext(
-                    "builderProperties",
-                    new PropertyGenerator(writer, serviceShape, symbolProvider, operations, true));
-            writer.putContext("builderStages", writer.consumer(w -> this.generateStages(w, stages)));
+            writer.putContext("typeRegistry", new TypeRegistryGenerator(writer, errorSymbols));
+            writer.putContext("schemaIndex", SchemaIndex.class);
+            writer.putContext("generatedSchemaIndex", generatedSchemaIndex);
+            var versionParts = Version.VERSION.split("\\.");
+            writer.putContext("moduleVersion", software.amazon.smithy.java.versionspi.ModuleVersion.class);
+            writer.putContext("major", Integer.parseInt(versionParts[0]));
+            writer.putContext("minor", Integer.parseInt(versionParts[1]));
+            writer.putContext("patch", Integer.parseInt(versionParts[2].replaceAll("[^0-9].*", "")));
+            writer.putContext("versionCheck", VersionCheck.class);
+            writer.putContext("set", java.util.Set.class);
+            writer.putContext("hashSet", java.util.HashSet.class);
+            writer.putContext("list", List.class);
+            writer.putContext("arrayList", ArrayList.class);
+            writer.putContext("shapeId", ShapeId.class);
+            writer.putContext("handler", OperationHandler.class);
+            writer.putContext("serializableStruct",
+                    software.amazon.smithy.java.core.schema.SerializableStruct.class);
+            writer.putContext("protocols", protocols.stream().map(ShapeId::toString).toList());
+            writer.putContext("fields", writer.consumer(w -> {
+                for (var operation : operations) {
+                    w.write("private $T<$T, $T> $L;",
+                            OperationHandler.class,
+                            operation.inputSymbol,
+                            operation.outputSymbol,
+                            operation.methodName());
+                }
+            }));
+            writer.putContext("setters", writer.consumer(w -> {
+                for (var operation : operations) {
+                    w.write("""
+                            public Builder $4L($1T<$2T, $3T> handler) {
+                                this.$4L = $5T.requireNonNull(handler, "handler");
+                                return this;
+                            }
+                            """,
+                            OperationHandler.class,
+                            operation.inputSymbol,
+                            operation.outputSymbol,
+                            operation.methodName(),
+                            java.util.Objects.class);
+                }
+            }));
+            writer.putContext("resolve", writer.consumer(w -> {
+                for (var operation : operations) {
+                    w.write("""
+                            var $1LHandler = $1L;
+                            if ($1LHandler == null) {
+                                if (unimplemented.contains($2S)) {
+                                    $1LHandler = notImplemented($2S);
+                                } else {
+                                    missing.add($2S);
+                                }
+                            }""", operation.methodName(), operation.symbol.getName());
+                }
+            }));
+            writer.putContext("bind", writer.consumer(w -> {
+                for (var operation : operations) {
+                    w.write(".operation($T.instance(), $LHandler)",
+                            operation.symbol.expectProperty(ServerSymbolProperties.API_OPERATION),
+                            operation.methodName());
+                }
+            }));
             writer.write(template);
             writer.popState();
-        }
-
-        private void generateStages(JavaWriter writer, List<String> stages) {
-            for (int i = 0; i < operations.size(); i++) {
-                Symbol operation = operations.get(i).symbol;
-                String operationFieldName = operation.expectProperty(
-                        ServerSymbolProperties.OPERATION_FIELD_NAME);
-                String nextStage = stages.get(i + 1);
-                Symbol syncOperation = operation.expectProperty(ServerSymbolProperties.STUB_OPERATION);
-                Symbol asyncOperation = operation.expectProperty(ServerSymbolProperties.ASYNC_STUB_OPERATION);
-                Symbol apiOperation = operation.expectProperty(ServerSymbolProperties.API_OPERATION);
-                writer.pushState();
-                var template =
-                        """
-                                @Override
-                                public ${nextStage:L} add${operationName:L}Operation(${asyncOperationType:T} operation) {
-                                    this.${operationFieldName:L} = s -> ${operationClass:T}.ofAsync("${operation:T}", operation::${operationFieldName:L}, ${apiOperationClass:T}.instance(), s);
-                                    return this;
-                                }
-
-                                @Override
-                                public ${nextStage:L} add${operationName:L}Operation(${syncOperationType:T} operation) {
-                                    this.${operationFieldName:L} = s -> ${operationClass:T}.of("${operation:T}", operation::${operationFieldName:L}, ${apiOperationClass:T}.instance(), s);
-                                    return this;
-                                }
-                                """;
-                writer.putContext("operationFieldName", operationFieldName);
-                writer.putContext("nextStage", nextStage);
-                writer.putContext("operation", operation);
-                writer.putContext("operationName", operation.getName());
-                writer.putContext("asyncOperationType", asyncOperation);
-                writer.putContext("syncOperationType", syncOperation);
-                writer.putContext("apiOperationClass", apiOperation);
-                writer.putContext("operationClass", Operation.class);
-                writer.write(template);
-                writer.popState();
-            }
-        }
-    }
-
-    private record GetOperationGenerator(
-            JavaWriter writer,
-            ServiceShape serviceShape,
-            SymbolProvider symbolProvider,
-            List<Symbol> operations) implements Runnable {
-
-        @Override
-        public void run() {
-            writer.openBlock("return switch (operationName) {", "};", () -> {
-                for (Symbol operation : operations) {
-                    writer.write(
-                            "case $S -> (Operation<I, O>) $L;",
-                            operation.getName(),
-                            operation.expectProperty(ServerSymbolProperties.OPERATION_FIELD_NAME));
-                }
-                writer.write(
-                        "default -> throw $T.builder().message(\"Unknown operation name: \" + operationName).build();",
-                        UnknownOperationException.class);
-            });
-
         }
     }
 
@@ -365,7 +279,11 @@ public final class ServiceGenerator implements
             Symbol symbol,
             OperationShape operationShape,
             Symbol inputSymbol,
-            Symbol outputSymbol) {}
+            Symbol outputSymbol) {
+        String methodName() {
+            return symbol.expectProperty(ServerSymbolProperties.OPERATION_FIELD_NAME);
+        }
+    }
 
     // TODO: Move into common CodegenUtils once ImplicitError index is available from smithy-model
     private static List<Symbol> getImplicitErrorSymbols(

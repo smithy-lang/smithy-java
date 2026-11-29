@@ -9,8 +9,8 @@ public class MCPServerExample {
 
     public static void main(String[] args) {
         var service = EmployeeService.builder()
-                .addGetCodingStatisticsOperation(new GetCodingStatistics())
-                .addGetEmployeeDetailsOperation(new GetEmployeeDetails())
+                .getCodingStatistics(new GetCodingStatistics())
+                .getEmployeeDetails(new GetEmployeeDetails())
                 .build();
 
         var mcpServer = StdioMcpServer.builder()

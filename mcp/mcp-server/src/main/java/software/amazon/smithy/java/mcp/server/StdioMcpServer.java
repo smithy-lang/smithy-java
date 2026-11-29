@@ -10,7 +10,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -167,6 +169,14 @@ public final class StdioMcpServer implements Server {
     public void start() {
         engine.bindTransport(this::write, this::write);
         listener.start();
+    }
+
+    /**
+     * A stdio server listens on no socket.
+     */
+    @Override
+    public List<InetSocketAddress> localAddresses() {
+        return List.of();
     }
 
     @Override

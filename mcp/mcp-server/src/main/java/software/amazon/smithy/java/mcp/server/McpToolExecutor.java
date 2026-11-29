@@ -5,13 +5,21 @@
 
 package software.amazon.smithy.java.mcp.server;
 
+import java.time.Duration;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import software.amazon.smithy.java.auth.api.identity.Identity;
+import software.amazon.smithy.java.context.Context;
+import software.amazon.smithy.java.core.schema.ApiOperation;
 import software.amazon.smithy.java.core.schema.SerializableShape;
+import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.mcp.model.CallToolResult;
 import software.amazon.smithy.java.mcp.model.TextContent;
+import software.amazon.smithy.java.server.ConnectionInfo;
+import software.amazon.smithy.java.server.RequestContext;
 
 /**
  * Executes local and remote tool targets behind one blocking interface.
@@ -112,7 +120,9 @@ final class McpToolExecutor {
 
         final SerializableShape output;
         try {
-            output = (SerializableShape) operation.function().apply(input, null);
+            output = (SerializableShape) operation.handler()
+                    .handle((SerializableStruct) input,
+                            new ToolRequestContext(operation.getApiOperation(), requestContext.attributes()));
         } catch (RuntimeException e) {
             return toolFailure(call, e);
         }
@@ -173,5 +183,58 @@ final class McpToolExecutor {
                 execution.getCause();
             default -> exception;
         };
+    }
+
+    /**
+     * The context given to a local operation handler: MCP tool calls have no connection, deadline or
+     * authenticated identity of their own.
+     */
+    private static final class ToolRequestContext implements RequestContext {
+        private final ApiOperation<?, ?> operation;
+        private final Context attributes;
+        private String requestId;
+
+        ToolRequestContext(ApiOperation<?, ?> operation, Context attributes) {
+            this.operation = operation;
+            this.attributes = attributes;
+        }
+
+        @Override
+        public String requestId() {
+            if (requestId == null) {
+                requestId = UUID.randomUUID().toString();
+            }
+            return requestId;
+        }
+
+        @Override
+        public ApiOperation<?, ?> operation() {
+            return operation;
+        }
+
+        @Override
+        public Identity identity() {
+            return null;
+        }
+
+        @Override
+        public Duration remainingTime() {
+            return null;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return Thread.currentThread().isInterrupted();
+        }
+
+        @Override
+        public ConnectionInfo connection() {
+            return ConnectionInfo.UNKNOWN;
+        }
+
+        @Override
+        public Context attributes() {
+            return attributes;
+        }
     }
 }

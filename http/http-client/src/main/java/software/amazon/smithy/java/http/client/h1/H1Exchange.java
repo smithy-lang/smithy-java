@@ -14,6 +14,7 @@ import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.StandardCharsets;
 import software.amazon.smithy.java.http.api.HeaderName;
+import software.amazon.smithy.java.http.api.Http1Syntax;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpVersion;
@@ -234,7 +235,7 @@ final class H1Exchange implements HttpExchange {
             return Channels.newChannel(responseBody());
         }
 
-        if (noBodyResponseStatus(statusCode) || "HEAD".equalsIgnoreCase(request.method())) {
+        if (Http1Syntax.statusHasNoBody(statusCode) || "HEAD".equalsIgnoreCase(request.method())) {
             return new FixedLengthResponseChannel(this,
                     connection.getInputStream(),
                     connection.getReadableChannel(),
@@ -263,7 +264,7 @@ final class H1Exchange implements HttpExchange {
             parseStatusLineAndHeaders();
         }
 
-        if (noBodyResponseStatus(statusCode) || "HEAD".equalsIgnoreCase(request.method())) {
+        if (Http1Syntax.statusHasNoBody(statusCode) || "HEAD".equalsIgnoreCase(request.method())) {
             close();
         } else if (responseChunked) {
             discardChunkedResponseBody(connection.getInputStream());
@@ -674,21 +675,18 @@ final class H1Exchange implements HttpExchange {
                 }
                 responseContentLength = length;
             }
-            case "transfer-encoding" -> responseChunked = containsChunked(line, valueStart, valueEnd);
+            case "transfer-encoding" ->
+                responseChunked = Http1Syntax.containsToken(line, valueStart, valueEnd, "chunked");
             case "connection" -> {
-                if (equalsIgnoreCase(line, valueStart, valueEnd, "close")) {
+                if (Http1Syntax.equalsIgnoreCase(line, valueStart, valueEnd, "close")) {
                     responseKeepAlive = Boolean.FALSE;
-                } else if (equalsIgnoreCase(line, valueStart, valueEnd, "keep-alive")) {
+                } else if (Http1Syntax.equalsIgnoreCase(line, valueStart, valueEnd, "keep-alive")) {
                     responseKeepAlive = Boolean.TRUE;
                 }
             }
             default -> {
             }
         }
-    }
-
-    private static boolean isOWS(byte b) {
-        return b == ' ' || b == '\t';
     }
 
     private static long parseContentLength(byte[] line, int start, int end) throws IOException {
@@ -714,7 +712,7 @@ final class H1Exchange implements HttpExchange {
         UnsyncBufferedInputStream socketIn = connection.getInputStream();
 
         // No body for certain status codes or HEAD response, regardless of Content-Length.
-        if (noBodyResponseStatus(statusCode) || "HEAD".equalsIgnoreCase(request.method())) {
+        if (Http1Syntax.statusHasNoBody(statusCode) || "HEAD".equalsIgnoreCase(request.method())) {
             return new FixedLengthResponseInputStream(this, socketIn, 0);
         }
 
@@ -738,54 +736,6 @@ final class H1Exchange implements HttpExchange {
         // Read until close for close-delimited responses.
         connection.setKeepAlive(false);
         return new CloseReleasingResponseInputStream(this, socketIn);
-    }
-
-    /**
-     * Fast check for "chunked" token in transfer-encoding value.
-     */
-    private static boolean containsChunked(byte[] value, int start, int end) {
-        int len = end - start;
-        if (len < 7) {
-            return false;
-        }
-
-        // Fast path: exact match
-        if (len == 7 && equalsIgnoreCase(value, start, end, "chunked")) {
-            return true;
-        }
-
-        int tokenStart = start;
-        for (int i = start; i <= end; i++) {
-            if (i == end || value[i] == ',') {
-                int tokenEnd = i;
-                while (tokenStart < tokenEnd && isOWS(value[tokenStart])) {
-                    tokenStart++;
-                }
-                while (tokenEnd > tokenStart && isOWS(value[tokenEnd - 1])) {
-                    tokenEnd--;
-                }
-                if (tokenEnd - tokenStart == 7 && equalsIgnoreCase(value, tokenStart, tokenEnd, "chunked")) {
-                    return true;
-                }
-                tokenStart = i + 1;
-            }
-        }
-
-        return false;
-    }
-
-    private static boolean equalsIgnoreCase(byte[] bytes, int start, int end, String expected) {
-        if (end - start != expected.length()) {
-            return false;
-        }
-        for (int i = 0; i < expected.length(); i++) {
-            byte b = bytes[start + i];
-            char c = expected.charAt(i);
-            if ((b | 0x20) != c) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private void discardChunkedResponseBody(UnsyncBufferedInputStream in) throws IOException {
@@ -822,7 +772,7 @@ final class H1Exchange implements HttpExchange {
         int sizeEnd = lineLen;
         for (int i = 0; i < lineLen; i++) {
             byte b = line[i];
-            if (b == ';' || isOWS(b)) {
+            if (b == ';' || Http1Syntax.isOws(b)) {
                 sizeEnd = i;
                 break;
             }
@@ -862,13 +812,6 @@ final class H1Exchange implements HttpExchange {
         if (cr != '\r' || lf != '\n') {
             throw new IOException(String.format("Expected CRLF after chunk data, got 0x%02X 0x%02X", cr, lf));
         }
-    }
-
-    /**
-     * Check if status code indicates no response body per RFC 9110 Section 6.4.1.
-     */
-    private static boolean noBodyResponseStatus(int statusCode) {
-        return statusCode == 204 || statusCode == 304 || (statusCode >= 100 && statusCode < 200);
     }
 
     /**

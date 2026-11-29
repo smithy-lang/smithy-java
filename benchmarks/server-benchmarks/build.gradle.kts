@@ -46,6 +46,7 @@ dependencies {
     // The servers under test.
     implementation(project(":server:server-api"))
     implementation(project(":server:server-core"))
+    implementation(project(":server:server-http"))
     implementation(project(":server:server-netty"))
     implementation(project(":server:server-rpcv2-cbor"))
     implementation(project(":aws:server:aws-server-restjson"))

@@ -100,17 +100,18 @@ public class HttpServerRequestProtocolTestProvider extends
         } else {
             query = "?" + String.join("&", queryParams);
         }
+        // The test case's path and query are already percent-encoded: send them as they are. Building the URI from
+        // components would encode the path a second time.
         try {
-            //Can't pass query params directly because Java URL encoding double encodes
-            return URI.create(
-                    new URI(
-                            endpoint.getScheme(),
-                            endpoint.getUserInfo(),
-                            endpoint.getHost(),
-                            endpoint.getPort(),
-                            path,
-                            null,
-                            null) + query);
+            var authority = new URI(
+                    endpoint.getScheme(),
+                    endpoint.getUserInfo(),
+                    endpoint.getHost(),
+                    endpoint.getPort(),
+                    null,
+                    null,
+                    null);
+            return URI.create(authority + path + query);
         } catch (URISyntaxException e) {
             throw new RuntimeException(e);
         }

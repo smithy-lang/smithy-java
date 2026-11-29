@@ -5,78 +5,248 @@
 
 package software.amazon.smithy.java.server;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
+import java.util.ServiceLoader;
+import java.util.Set;
+import software.amazon.smithy.java.server.auth.Authenticator;
+import software.amazon.smithy.java.server.auth.Authorizer;
+import software.amazon.smithy.java.server.interceptors.InterceptorScope;
+import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
+import software.amazon.smithy.java.server.observe.RequestObserver;
+import software.amazon.smithy.model.shapes.ShapeId;
 
-public abstract class ServerBuilder<T extends ServerBuilder<T>> {
+/**
+ * Builds a {@link Server}.
+ *
+ * <p>Size limits and the idle timeout are on by default. A service whose operations use an auth scheme needs an
+ * {@link Authenticator} for it, or an explicit {@link #disableAuthentication()}.
+ */
+public final class ServerBuilder {
 
-    private static final URI DEFAULT_ENDPOINT = URI.create("http://localhost:8080");
-    private final Map<String, List<Service>> servicePathMappings = new HashMap<>();
-    private final List<Route> routes = new ArrayList<>();
+    private final List<Service> services = new ArrayList<>();
+    private final List<ServerConfig.ScopedInterceptor> interceptors = new ArrayList<>();
+    private final List<RequestObserver> observers = new ArrayList<>();
+    private final List<Authenticator> authenticators = new ArrayList<>();
+    private boolean authenticationDisabled;
+    private Authorizer authorizer;
+    private final Set<ShapeId> additionalProtocols = new LinkedHashSet<>();
+    private final List<InetSocketAddress> listeners = new ArrayList<>();
+    private long maxRequestBodyBytes = 8L * 1024 * 1024;
+    private int maxHeaderBytes = 16 * 1024;
+    private Duration idleTimeout = Duration.ofSeconds(60);
+    private Duration headerReadTimeout = Duration.ofSeconds(30);
+    private Duration requestTimeout;
+    private int maxConnections = 100_000;
+    private int maxConcurrentRequests;
+    private Duration shutdownGracePeriod = Duration.ofSeconds(10);
+    private String engine;
+    private ServerProvider provider;
 
-    public final Server build() {
-        if (routes.isEmpty()) {
-            for (var entry : servicePathMappings.entrySet()) {
-                var serviceMatcher = Route.builder()
-                        .pathPrefix(entry.getKey())
-                        .services(entry.getValue())
-                        .build();
-                routes.add(serviceMatcher);
+    ServerBuilder() {}
+
+    public ServerBuilder addService(Service service) {
+        services.add(Objects.requireNonNull(service, "service"));
+        return this;
+    }
+
+    /** Adds interceptors that apply to every operation. */
+    public ServerBuilder interceptors(ServerInterceptor... interceptors) {
+        for (var interceptor : interceptors) {
+            addInterceptor(interceptor);
+        }
+        return this;
+    }
+
+    public ServerBuilder addInterceptor(ServerInterceptor interceptor) {
+        return addInterceptor(interceptor, InterceptorScope.ALL);
+    }
+
+    /** Adds an interceptor that applies only to the operations its scope selects. */
+    public ServerBuilder addInterceptor(ServerInterceptor interceptor, InterceptorScope scope) {
+        interceptors.add(new ServerConfig.ScopedInterceptor(
+                Objects.requireNonNull(interceptor, "interceptor"),
+                Objects.requireNonNull(scope, "scope")));
+        return this;
+    }
+
+    public ServerBuilder addObserver(RequestObserver observer) {
+        observers.add(Objects.requireNonNull(observer, "observer"));
+        return this;
+    }
+
+    public ServerBuilder addAuthenticator(Authenticator authenticator) {
+        authenticators.add(Objects.requireNonNull(authenticator, "authenticator"));
+        return this;
+    }
+
+    /**
+     * Lets operations run without authentication even when the model gives them auth schemes. Without this,
+     * {@link #build} fails if an operation requires a scheme that has no authenticator.
+     */
+    public ServerBuilder disableAuthentication() {
+        this.authenticationDisabled = true;
+        return this;
+    }
+
+    public ServerBuilder authorizer(Authorizer authorizer) {
+        this.authorizer = authorizer;
+        return this;
+    }
+
+    /**
+     * Enables protocols on every service in addition to the ones its protocol traits name. A protocol
+     * implementation on the classpath is never enabled just by being there.
+     */
+    public ServerBuilder additionalProtocols(ShapeId... protocols) {
+        additionalProtocols.addAll(List.of(protocols));
+        return this;
+    }
+
+    /** Listens on the given port on all interfaces. Port 0 picks a free port. */
+    public ServerBuilder listen(int port) {
+        return listen(new InetSocketAddress(port));
+    }
+
+    public ServerBuilder listen(InetSocketAddress address) {
+        listeners.add(Objects.requireNonNull(address, "address"));
+        return this;
+    }
+
+    /** Listens on the host and port of each URI. Only plaintext {@code http} is supported. */
+    public ServerBuilder endpoints(URI... endpoints) {
+        for (var endpoint : endpoints) {
+            if (endpoint.getScheme() != null && !"http".equalsIgnoreCase(endpoint.getScheme())) {
+                throw new IllegalArgumentException("Unsupported endpoint scheme: " + endpoint);
+            }
+            int port = endpoint.getPort() < 0 ? 80 : endpoint.getPort();
+            listeners.add(endpoint.getHost() == null
+                    ? new InetSocketAddress(port)
+                    : new InetSocketAddress(endpoint.getHost(), port));
+        }
+        return this;
+    }
+
+    public ServerBuilder maxRequestBodyBytes(long maxRequestBodyBytes) {
+        this.maxRequestBodyBytes = positive(maxRequestBodyBytes, "maxRequestBodyBytes");
+        return this;
+    }
+
+    public ServerBuilder maxHeaderBytes(int maxHeaderBytes) {
+        this.maxHeaderBytes = (int) positive(maxHeaderBytes, "maxHeaderBytes");
+        return this;
+    }
+
+    public ServerBuilder idleTimeout(Duration idleTimeout) {
+        this.idleTimeout = Objects.requireNonNull(idleTimeout, "idleTimeout");
+        return this;
+    }
+
+    public ServerBuilder headerReadTimeout(Duration headerReadTimeout) {
+        this.headerReadTimeout = Objects.requireNonNull(headerReadTimeout, "headerReadTimeout");
+        return this;
+    }
+
+    /** Gives every request a deadline, visible through {@link RequestContext#remainingTime()}. */
+    public ServerBuilder requestTimeout(Duration requestTimeout) {
+        this.requestTimeout = requestTimeout;
+        return this;
+    }
+
+    public ServerBuilder maxConnections(int maxConnections) {
+        this.maxConnections = (int) positive(maxConnections, "maxConnections");
+        return this;
+    }
+
+    /** Rejects requests as throttled when this many are already in flight. 0, the default, means no limit. */
+    public ServerBuilder maxConcurrentRequests(int maxConcurrentRequests) {
+        if (maxConcurrentRequests < 0) {
+            throw new IllegalArgumentException("maxConcurrentRequests must not be negative");
+        }
+        this.maxConcurrentRequests = maxConcurrentRequests;
+        return this;
+    }
+
+    public ServerBuilder shutdownGracePeriod(Duration shutdownGracePeriod) {
+        this.shutdownGracePeriod = Objects.requireNonNull(shutdownGracePeriod, "shutdownGracePeriod");
+        return this;
+    }
+
+    /** Selects the engine by name. By default the highest-priority engine on the classpath is used. */
+    public ServerBuilder engine(String name) {
+        this.engine = Objects.requireNonNull(name, "name");
+        return this;
+    }
+
+    /** Uses the given engine instead of discovering one. */
+    public ServerBuilder engine(ServerProvider provider) {
+        this.provider = Objects.requireNonNull(provider, "provider");
+        return this;
+    }
+
+    /** The configuration built so far, for engines that are created without {@link #build}. */
+    public ServerConfig toConfig() {
+        if (services.isEmpty()) {
+            throw new IllegalStateException("At least one service is required");
+        }
+        var listen = listeners.isEmpty()
+                ? List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 8080))
+                : listeners;
+        return new ServerConfig(
+                services,
+                interceptors,
+                observers,
+                authenticators,
+                authenticationDisabled,
+                authorizer,
+                additionalProtocols,
+                listen,
+                maxRequestBodyBytes,
+                maxHeaderBytes,
+                idleTimeout,
+                headerReadTimeout,
+                requestTimeout,
+                maxConnections,
+                maxConcurrentRequests,
+                shutdownGracePeriod);
+    }
+
+    public Server build() {
+        var config = toConfig();
+        return (provider != null ? provider : findProvider(engine)).create(config);
+    }
+
+    private static ServerProvider findProvider(String name) {
+        ServerProvider selected = null;
+        var names = new ArrayList<String>();
+        for (var candidate : ServiceLoader.load(ServerProvider.class, ServerProvider.class.getClassLoader())) {
+            names.add(candidate.name());
+            if (name != null) {
+                if (candidate.name().equals(name)) {
+                    return candidate;
+                }
+            } else if (selected == null || candidate.priority() > selected.priority()) {
+                selected = candidate;
             }
         }
-        setServerRoutes(routes);
-
-        return buildServer();
-    }
-
-    public final T endpoints(int... ports) {
-        if (ports == null || ports.length == 0) {
-            return endpoints(DEFAULT_ENDPOINT);
+        if (selected == null) {
+            throw new IllegalStateException(name == null
+                    ? "No server engine found on the classpath. Add a dependency such as server-http or server-netty."
+                    : "No server engine named '" + name + "'. Found: " + names);
         }
-        URI[] endpoints = new URI[ports.length];
-        for (int i = 0; i < ports.length; i++) {
-            endpoints[i] = URI.create("http://localhost:" + ports[i]);
+        return selected;
+    }
+
+    private static long positive(long value, String name) {
+        if (value <= 0) {
+            throw new IllegalArgumentException(name + " must be positive");
         }
-        return endpoints(endpoints);
+        return value;
     }
-
-    public final T addService(String path, Service service) {
-        if (!routes.isEmpty()) {
-            throw new IllegalStateException(
-                    "Either use addService(ServiceDefinition...) or addService(Service...), not both");
-        }
-        servicePathMappings.computeIfAbsent(path, k -> new ArrayList<>()).add(service);
-        return self();
-    }
-
-    public final T addService(Service service) {
-        return addService("/", service);
-    }
-
-    public final T addService(Route route) {
-        if (!servicePathMappings.isEmpty()) {
-            throw new IllegalStateException(
-                    "Either use addService(ServiceDefinition...) or addService(Service...), not both");
-        }
-        routes.add(Objects.requireNonNull(route, "A non-null service matcher is required"));
-        return self();
-    }
-
-    public abstract T endpoints(URI... endpoints);
-
-    public abstract T numberOfWorkers(int numberOfWorkers);
-
-    protected abstract T setServerRoutes(List<Route> routes);
-
-    protected abstract Server buildServer();
-
-    @SuppressWarnings("unchecked")
-    protected final T self() {
-        return (T) this;
-    }
-
 }

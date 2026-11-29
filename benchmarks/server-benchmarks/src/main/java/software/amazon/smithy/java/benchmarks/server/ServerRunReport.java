@@ -583,8 +583,8 @@ final class ServerRunReport {
         for (var provider : ServiceLoader.load(ServerProtocolProvider.class,
                 ServerProtocolProvider.class.getClassLoader())) {
             providers.add(Node.objectNodeBuilder()
-                    .withMember("protocol", provider.getProtocolId().toString())
-                    .withMember("precision", provider.precision())
+                    .withMember("protocol", provider.protocolId().toString())
+                    .withMember("precision", provider.precedence())
                     .withMember("provider", provider.getClass().getName())
                     .build());
         }

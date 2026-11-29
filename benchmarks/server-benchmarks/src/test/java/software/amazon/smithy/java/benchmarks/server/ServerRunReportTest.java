@@ -232,7 +232,7 @@ class ServerRunReportTest {
     void metadataRecordsThePinningAndTheWindow() throws Exception {
         var options = ServerBenchmarkOptions.parse(new String[] {"--instance-type", "m7i.metal-24xl"});
         ObjectNode environment = Environment.capture("m7i.metal-24xl");
-        try (ServerTarget target = ServerTarget.create("current-netty")) {
+        try (ServerTarget target = ServerTarget.create("smithy-http")) {
             ObjectNode pinned = ServerRunReport.metadata(options,
                     target,
                     PINNED,

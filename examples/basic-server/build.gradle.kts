@@ -16,7 +16,7 @@ dependencies {
     smithyBuild("software.amazon.smithy.java:codegen-plugin:$smithyJavaVersion")
     smithyBuild("software.amazon.smithy.java:server-api:$smithyJavaVersion")
 
-    implementation("software.amazon.smithy.java:server-netty:$smithyJavaVersion")
+    implementation("software.amazon.smithy.java:server-http:$smithyJavaVersion")
     implementation("software.amazon.smithy.java:aws-server-restjson:$smithyJavaVersion")
 }
 

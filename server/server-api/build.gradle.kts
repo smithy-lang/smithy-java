@@ -8,6 +8,8 @@ extra["displayName"] = "Smithy :: Java :: Server :: API"
 extra["moduleName"] = "software.amazon.smithy.java.server.api"
 
 dependencies {
+    api(project(":core"))
+    api(project(":context"))
+    api(project(":auth-api"))
     implementation(project(":logging"))
-    implementation(project(":core"))
 }

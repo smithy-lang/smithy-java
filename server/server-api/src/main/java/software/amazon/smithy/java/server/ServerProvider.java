@@ -5,11 +5,16 @@
 
 package software.amazon.smithy.java.server;
 
+/**
+ * A server engine, discovered with {@link java.util.ServiceLoader}.
+ */
 public interface ServerProvider {
 
+    /** The name used to select this engine with {@link ServerBuilder#engine}. */
     String name();
 
-    ServerBuilder<?> serverBuilder();
-
+    /** When no engine is named, the provider with the highest priority is used. */
     int priority();
+
+    Server create(ServerConfig config);
 }

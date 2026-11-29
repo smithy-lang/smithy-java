@@ -8,7 +8,7 @@ package software.amazon.smithy.java.server.rpcv2json;
 import java.util.List;
 import software.amazon.smithy.java.core.serde.Codec;
 import software.amazon.smithy.java.json.JsonCodec;
-import software.amazon.smithy.java.server.Service;
+import software.amazon.smithy.java.server.core.OperationPlan;
 import software.amazon.smithy.java.server.rpcv2.AbstractRpcV2ServerProtocol;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.protocol.traits.Rpcv2JsonTrait;
@@ -24,12 +24,12 @@ final class RpcV2JsonProtocol extends AbstractRpcV2ServerProtocol {
             .useStringForArbitraryPrecision(true)
             .build();
 
-    RpcV2JsonProtocol(List<Service> services) {
-        super(services, PAYLOAD_MEDIA_TYPE);
+    RpcV2JsonProtocol(List<OperationPlan<?, ?>> plans) {
+        super(plans, PAYLOAD_MEDIA_TYPE, false);
     }
 
     @Override
-    public ShapeId getProtocolId() {
+    public ShapeId id() {
         return Rpcv2JsonTrait.ID;
     }
 

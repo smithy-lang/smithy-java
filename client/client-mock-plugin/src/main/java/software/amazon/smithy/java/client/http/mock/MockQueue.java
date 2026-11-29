@@ -9,7 +9,7 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.http.api.HttpResponse;
-import software.amazon.smithy.java.server.core.ServerProtocol;
+import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
  * A thread-safe mutable queue of {@link MockedResult} values to return from a {@link MockPlugin}.
@@ -65,17 +65,17 @@ public final class MockQueue {
      * @param output the output to enqueue.
      */
     public MockQueue enqueue(SerializableStruct output) {
-        enqueue(null, output);
+        enqueue((ShapeId) null, output);
         return this;
     }
 
     /**
      * Enqueue a mocked output shape using a specific server protocol.
      *
-     * @param protocol Protocol to use when serializing the output shape.
+     * @param protocol ID of the protocol to use when serializing the output shape.
      * @param output Output shape to enqueue.
      */
-    public MockQueue enqueue(ServerProtocol protocol, SerializableStruct output) {
+    public MockQueue enqueue(ShapeId protocol, SerializableStruct output) {
         queue.offer(new MockedResult.Output(output, protocol));
         return this;
     }

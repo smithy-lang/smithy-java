@@ -6,7 +6,7 @@
 package software.amazon.smithy.java.server.rpcv2;
 
 import java.util.List;
-import software.amazon.smithy.java.server.Service;
+import software.amazon.smithy.java.server.core.OperationPlan;
 import software.amazon.smithy.java.server.core.ServerProtocol;
 import software.amazon.smithy.java.server.core.ServerProtocolProvider;
 import software.amazon.smithy.model.shapes.ShapeId;
@@ -14,17 +14,17 @@ import software.amazon.smithy.protocol.traits.Rpcv2CborTrait;
 
 public final class RpcV2CborProtocolProvider implements ServerProtocolProvider {
     @Override
-    public ServerProtocol provideProtocolHandler(List<Service> candidateServices) {
-        return new RpcV2CborProtocol(candidateServices);
+    public ServerProtocol create(List<OperationPlan<?, ?>> plans) {
+        return new RpcV2CborProtocol(plans);
     }
 
     @Override
-    public ShapeId getProtocolId() {
+    public ShapeId protocolId() {
         return Rpcv2CborTrait.ID;
     }
 
     @Override
-    public int precision() {
-        return 0;
+    public int precedence() {
+        return PRECEDENCE_MARKED;
     }
 }

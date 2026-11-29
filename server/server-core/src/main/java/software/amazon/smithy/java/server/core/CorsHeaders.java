@@ -7,71 +7,51 @@ package software.amazon.smithy.java.server.core;
 
 import static software.amazon.smithy.java.core.schema.TraitKey.CORS_TRAIT;
 
-import java.util.Arrays;
-import java.util.List;
 import software.amazon.smithy.java.http.api.HeaderName;
 
-public final class CorsHeaders {
+/**
+ * Adds CORS response headers for services that carry the {@code @cors} trait.
+ */
+final class CorsHeaders {
 
     private static final HeaderName ACCESS_CONTROL_ALLOW_METHODS = HeaderName.of("access-control-allow-methods");
     private static final HeaderName ACCESS_CONTROL_ALLOW_HEADERS = HeaderName.of("access-control-allow-headers");
     private static final HeaderName ACCESS_CONTROL_MAX_AGE = HeaderName.of("access-control-max-age");
+    private static final String ALLOWED_HEADERS =
+            "*,Access-Control-Allow-Headers,Access-Control-Allow-Methods,Access-Control-Allow-Origin,"
+                    + "Amz-Sdk-Invocation-Id,Amz-Sdk-Request,Authorization,Content-Length,Content-Type,"
+                    + "X-Amz-User-Agent,X-Amzn-Trace-Id";
 
     private CorsHeaders() {}
 
-    public static void addCorsHeaders(HttpJob job) {
-        if (!shouldAddCorsHeaders(job)) {
+    /** Called only for plans whose service has the trait. */
+    static void apply(ServerCall call) {
+        String requestOrigin = call.headers().firstValue(HeaderName.ORIGIN);
+        if (requestOrigin == null) {
             return;
         }
-
-        String requestOrigin = job.request().headers().firstValue(HeaderName.ORIGIN);
-        String configuredOrigin = getConfiguredOrigin(job);
-
-        if (!isOriginAllowed(configuredOrigin, requestOrigin)) {
+        var trait = call.plan.service().schema().getTrait(CORS_TRAIT);
+        if (trait == null || !isOriginAllowed(trait.getOrigin(), requestOrigin)) {
             return;
         }
-
-        var headers = job.response().headers();
-        headers.addHeader(ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, DELETE, OPTIONS");
-        headers.addHeader(ACCESS_CONTROL_ALLOW_HEADERS,
-                "*,Access-Control-Allow-Headers,Access-Control-Allow-Methods,Access-Control-Allow-Origin,Amz-Sdk-Invocation-Id,Amz-Sdk-Request,Authorization,Content-Length,Content-Type,X-Amz-User-Agent,X-Amzn-Trace-Id");
-        headers.addHeader(ACCESS_CONTROL_MAX_AGE, "600");
-        headers.addHeader(HeaderName.ACCESS_CONTROL_ALLOW_ORIGIN, List.of(requestOrigin));
+        ServerPipeline.addResponseHeader(call, ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, DELETE, OPTIONS");
+        ServerPipeline.addResponseHeader(call, ACCESS_CONTROL_ALLOW_HEADERS, ALLOWED_HEADERS);
+        ServerPipeline.addResponseHeader(call, ACCESS_CONTROL_MAX_AGE, "600");
+        ServerPipeline.addResponseHeader(call, HeaderName.ACCESS_CONTROL_ALLOW_ORIGIN, requestOrigin);
     }
 
-    private static boolean shouldAddCorsHeaders(HttpJob job) {
-        if (job.operation().getApiOperation().service() == null ||
-                job.operation().getApiOperation().service().schema() == null
-                ||
-                !job.operation().getApiOperation().service().schema().hasTrait(CORS_TRAIT)) {
-            return false;
-        }
-        return job.request().headers().hasHeader(HeaderName.ORIGIN);
-    }
-
-    private static String getConfiguredOrigin(HttpJob job) {
-        var corsTrait = job.operation()
-                .getApiOperation()
-                .service()
-                .schema()
-                .getTrait(CORS_TRAIT);
-        if (corsTrait != null) {
-            return corsTrait.getOrigin();
-        }
-        return null;
-    }
-
-    private static boolean isOriginAllowed(String configuredOrigin, String requestOrigin) {
+    static boolean isOriginAllowed(String configuredOrigin, String requestOrigin) {
         if (configuredOrigin == null || requestOrigin == null) {
             return false;
         }
-
         if (configuredOrigin.equals("*")) {
             return true;
         }
-
-        return Arrays.stream(configuredOrigin.split(","))
-                .map(String::trim)
-                .anyMatch(origin -> origin.equalsIgnoreCase(requestOrigin));
+        for (var origin : configuredOrigin.split(",")) {
+            if (origin.trim().equalsIgnoreCase(requestOrigin)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

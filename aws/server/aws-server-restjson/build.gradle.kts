@@ -19,7 +19,7 @@ dependencies {
     implementation(project(":http:http-binding"))
 
     itImplementation(project(":server:server-api"))
-    itImplementation(project(":server:server-netty"))
+    itImplementation(project(":server:server-http"))
     itImplementation(project(":aws:client:aws-client-restjson"))
     // Protocol test dependencies
     testImplementation(libs.smithy.aws.protocol.tests)

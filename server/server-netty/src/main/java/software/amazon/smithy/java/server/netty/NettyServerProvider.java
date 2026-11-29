@@ -5,22 +5,30 @@
 
 package software.amazon.smithy.java.server.netty;
 
-import software.amazon.smithy.java.server.ServerBuilder;
+import software.amazon.smithy.java.server.Server;
+import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.ServerProvider;
+import software.amazon.smithy.java.server.core.ServerPipeline;
 
+/**
+ * Provides the Netty engine under the name {@code netty}.
+ */
 public final class NettyServerProvider implements ServerProvider {
+
+    public static final String NAME = "netty";
+
     @Override
     public String name() {
-        return "smithy-java-netty-server";
-    }
-
-    @Override
-    public ServerBuilder<?> serverBuilder() {
-        return new NettyServerBuilder();
+        return NAME;
     }
 
     @Override
     public int priority() {
         return 0;
+    }
+
+    @Override
+    public Server create(ServerConfig config) {
+        return new NettyServer(config, ServerPipeline.create(config));
     }
 }

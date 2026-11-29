@@ -20,22 +20,12 @@ public final class ServerSymbolProperties {
     private ServerSymbolProperties() {}
 
     /**
-     * Symbol representing the async variant of the operation stub.
-     */
-    public static final Property<Symbol> ASYNC_STUB_OPERATION = Property.named("async-stub-operation");
-
-    /**
-     * Symbol representing the sync variant of the operation stub.
-     */
-    public static final Property<Symbol> STUB_OPERATION = Property.named("stub-operation");
-
-    /**
      * Symbol representing the generated operation model class.
      */
     public static final Property<Symbol> API_OPERATION = Property.named("api-operation");
 
     /**
-     * Name to use for the operation when used as a field inside the service.
+     * Name of the method that implements the operation on the generated service interface.
      */
     public static final Property<String> OPERATION_FIELD_NAME = Property.named("operation-field-name");
 

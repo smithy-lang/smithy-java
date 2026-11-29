@@ -19,7 +19,7 @@ class ServerBenchmarkOptionsTest {
         var options = ServerBenchmarkOptions.parse(new String[0]);
 
         assertThat(options.mode()).isEqualTo("http");
-        assertThat(options.target()).isEqualTo("current-netty");
+        assertThat(options.target()).isEqualTo("smithy-http");
         assertThat(options.concurrency()).containsExactly(1, 256);
         assertThat(options.serverCores()).isEqualTo(16);
         assertThat(options.quick()).isFalse();

@@ -51,9 +51,8 @@ import software.amazon.smithy.java.mcp.test.model.McpEchoOutput;
 import software.amazon.smithy.java.mcp.test.model.Shape;
 import software.amazon.smithy.java.mcp.test.model.Square;
 import software.amazon.smithy.java.mcp.test.model.TestUnion;
-import software.amazon.smithy.java.mcp.test.service.CalculateAreaOperation;
-import software.amazon.smithy.java.mcp.test.service.McpEchoOperation;
 import software.amazon.smithy.java.mcp.test.service.TestService;
+import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.Server;
 import tools.jackson.databind.JsonNode;
@@ -79,7 +78,7 @@ class StdioMcpServerIntegrationTest {
     private TestInputStream input;
     private TestOutputStream output;
     private McpEchoOperationImpl echoOperation;
-    private CalculateAreaOperation calculateAreaOperation;
+    private CalculateAreaImpl calculateAreaOperation;
     private int requestId = 0;
     private final Map<String, Schema> outputSchemaCache = new HashMap<>();
     private KnownProtocolVersion currentProtocolVersion = null;
@@ -94,8 +93,8 @@ class StdioMcpServerIntegrationTest {
                 .name("test-mcp")
                 .addService("test-service",
                         TestService.builder()
-                                .addCalculateAreaOperation(calculateAreaOperation)
-                                .addMcpEchoOperation(echoOperation)
+                                .calculateArea(calculateAreaOperation)
+                                .mcpEcho(echoOperation)
                                 .build())
                 .input(input)
                 .output(output)
@@ -2173,11 +2172,11 @@ class StdioMcpServerIntegrationTest {
                 .name("test-mcp")
                 .addService("test-service",
                         TestService.builder()
-                                .addCalculateAreaOperation(
-                                        (CalculateAreaOperation) (input, context) -> {
+                                .calculateArea(
+                                        (input, context) -> {
                                             throw new RuntimeException("tool execution failed");
                                         })
-                                .addMcpEchoOperation(echoOperation)
+                                .mcpEcho(echoOperation)
                                 .build())
                 .input(input)
                 .output(output)
@@ -2607,12 +2606,12 @@ class StdioMcpServerIntegrationTest {
 
     // ========== Operation Implementation ==========
 
-    private static final class McpEchoOperationImpl implements McpEchoOperation {
+    private static final class McpEchoOperationImpl implements OperationHandler<McpEchoInput, McpEchoOutput> {
         private volatile McpEchoInput lastInput;
         private volatile Echo responseEcho;
 
         @Override
-        public McpEchoOutput mcpEcho(McpEchoInput input, RequestContext context) {
+        public McpEchoOutput handle(McpEchoInput input, RequestContext context) {
             this.lastInput = input;
             return McpEchoOutput.builder().echo(responseEcho == null ? input.getEcho() : responseEcho).build();
         }
@@ -2622,10 +2621,10 @@ class StdioMcpServerIntegrationTest {
         }
     }
 
-    private static final class CalculateAreaImpl implements CalculateAreaOperation {
+    private static final class CalculateAreaImpl implements OperationHandler<CalculateAreaInput, CalculateAreaOutput> {
 
         @Override
-        public CalculateAreaOutput calculateArea(CalculateAreaInput input, RequestContext context) {
+        public CalculateAreaOutput handle(CalculateAreaInput input, RequestContext context) {
             var shape = Objects.requireNonNull(input.getOneOfInput());
             double area;
             switch (shape) {

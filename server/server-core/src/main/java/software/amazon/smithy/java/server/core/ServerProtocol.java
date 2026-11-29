@@ -5,64 +5,53 @@
 
 package software.amazon.smithy.java.server.core;
 
-import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import software.amazon.smithy.java.core.error.ModeledException;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
-import software.amazon.smithy.java.core.serde.SerializationException;
-import software.amazon.smithy.java.framework.model.InternalFailureException;
-import software.amazon.smithy.java.framework.model.MalformedRequestException;
-import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.model.shapes.ShapeId;
 
-public abstract class ServerProtocol {
+/**
+ * A wire protocol on the server side.
+ *
+ * <p>One instance serves every operation of every service that enables the protocol. It is created with the
+ * {@linkplain OperationPlan plans} of those operations and builds its routing from them, so routing a request
+ * returns the plan directly.
+ *
+ * <p>Implementations are shared by all request threads and must be thread-safe.
+ */
+public interface ServerProtocol {
 
-    private final List<Service> services;
+    ShapeId id();
 
-    protected ServerProtocol(List<Service> services) {
-        this.services = services;
-    }
+    /**
+     * Decides from the request head whether the request is in this protocol. Protocols are asked in a fixed order
+     * of precedence and the first to claim a request owns it: it routes it and renders every error after the claim.
+     *
+     * <p>A protocol with an explicit marker (a header) claims on the marker. A protocol without one (REST) claims
+     * a request it can route, and may keep what it learned in {@link ServerCall#routeState}.
+     */
+    boolean claim(ServerCall call);
 
-    public abstract ShapeId getProtocolId();
+    /**
+     * Finds the operation a claimed request is for.
+     *
+     * @return the plan, or null if the request names no known operation
+     */
+    OperationPlan<?, ?> route(ServerCall call);
 
-    public abstract ServiceProtocolResolutionResult resolveOperation(
-            ServiceProtocolResolutionRequest request,
-            List<Service> candidates
-    );
+    /**
+     * Deserializes the operation input from the request. Failures to parse are thrown as
+     * {@link software.amazon.smithy.java.core.serde.SerializationException}.
+     */
+    <I extends SerializableStruct> I deserializeInput(OperationPlan<I, ?> plan, ServerCall call);
 
-    public abstract CompletableFuture<Void> deserializeInput(Job job);
+    /** Serializes the output into the call's response with {@link ServerCall#response}. */
+    <O extends SerializableStruct> void serializeOutput(OperationPlan<?, O> plan, ServerCall call, O output);
 
-    public final CompletableFuture<Void> serializeOutput(Job job, SerializableStruct output) {
-        return serializeOutput(job, output, false);
-    }
-
-    public final CompletableFuture<Void> serializeError(Job job, Throwable error) {
-        return serializeError(
-                job,
-                error instanceof ModeledException me ? me
-                        : translate(error));
-    }
-
-    private static ModeledException translate(Throwable error) {
-        if (error instanceof SerializationException se) {
-            return MalformedRequestException.builder()
-                    .withoutStackTrace()
-                    .withCause(se)
-                    .message(se.getMessage())
-                    .build();
-        }
-        return InternalFailureException.builder().withCause(error).build();
-    }
-
-    protected abstract CompletableFuture<Void> serializeOutput(Job job, SerializableStruct output, boolean isError);
-
-    public final CompletableFuture<Void> serializeError(Job job, ModeledException error) {
-        // Check both implicit errors and operation errors to see if modeled API exception is
-        // defined as part of service interface. Otherwise, throw generic exception.
-        if (!job.operation().getOwningService().typeRegistry().contains(error.schema().id())
-                && !job.operation().getApiOperation().errorRegistry().contains(error.schema().id())) {
-            error = InternalFailureException.builder().withCause(error).build();
-        }
-        return serializeOutput(job, error, true);
-    }
+    /**
+     * Serializes an error into the call's response.
+     *
+     * @param plan the operation's plan, or null if the request was claimed but not routed
+     * @param error a modeled error of the operation or service, or a framework error
+     */
+    void serializeError(OperationPlan<?, ?> plan, ServerCall call, ModeledException error);
 }

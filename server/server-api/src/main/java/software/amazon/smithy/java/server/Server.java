@@ -5,50 +5,45 @@
 
 package software.amazon.smithy.java.server;
 
-import java.util.*;
+import java.net.InetSocketAddress;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import software.amazon.smithy.java.logging.InternalLogger;
 
-public interface Server {
+/**
+ * A server hosting one or more {@link Service}s.
+ *
+ * <pre>{@code
+ * Server server = Server.builder()
+ *         .addService(service)
+ *         .listen(8080)
+ *         .build();
+ * server.start();
+ * }</pre>
+ */
+public interface Server extends AutoCloseable {
 
-    static ServerBuilder<?> builder() {
-        return findBuilder(null);
+    static ServerBuilder builder() {
+        return new ServerBuilder();
     }
 
-    static ServerBuilder<?> builder(String serverName) {
-        return findBuilder(Objects.requireNonNull(serverName, "Server name can't be null"));
-    }
-
-    private static ServerBuilder<?> findBuilder(String name) {
-        ServerProvider selected = null;
-        InternalLogger logger = InternalLogger.getLogger(Server.class);
-        List<ServerProvider> providers = new ArrayList<>();
-        for (var provider : ServiceLoader.load(ServerProvider.class, ServerProvider.class.getClassLoader())) {
-            logger.debug("Discovered server provider {}:{}", provider.name(), provider.getClass());
-            providers.add(provider);
-        }
-        for (var provider : providers) {
-            if (provider.name().equals(name)) {
-                selected = provider;
-                break;
-            } else if (selected == null) {
-                selected = provider;
-            } else if (provider.priority() > selected.priority()) {
-                selected = provider;
-            } else if (provider.priority() == selected.priority()) {
-                throw new IllegalStateException(
-                        String.format(
-                                "Found multiple server providers with same priority (%s) , (%s))",
-                                provider.name(),
-                                selected.name()));
-            }
-        }
-        return Objects.requireNonNull(
-                selected,
-                "Couldn't find a server provider" + (name != null ? " for " + name : "")).serverBuilder();
-    }
-
+    /** Binds the listeners and starts serving. */
     void start();
 
+    /**
+     * The addresses the server is listening on, in the order the listeners were configured. Available after
+     * {@link #start}; a listener configured with port 0 reports the port it was given.
+     */
+    List<InetSocketAddress> localAddresses();
+
+    /**
+     * Stops accepting connections, lets in-flight requests finish within the configured grace period, then closes
+     * what is left.
+     */
     CompletableFuture<Void> shutdown();
+
+    /** Shuts down and waits for it to finish. */
+    @Override
+    default void close() {
+        shutdown().join();
+    }
 }

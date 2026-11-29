@@ -31,7 +31,7 @@ final class ServerBenchmarkOptions {
     private static final DateTimeFormatter OUTPUT_TIMESTAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
     private String mode = MODE_HTTP;
-    private String target = CurrentNettyTarget.NAME;
+    private String target = EngineTarget.SMITHY_HTTP;
     private Set<ServerProtocol> protocols = EnumSet.allOf(ServerProtocol.class);
     private List<Integer> concurrency = DEFAULT_CONCURRENCY;
     private final List<String> filters = new ArrayList<>();
@@ -379,7 +379,7 @@ final class ServerBenchmarkOptions {
                 latency and CPU per request.
 
                   --mode MODE                    http (default). https, h2 and stub are not implemented yet
-                  --target NAME                  current-netty (default)
+                  --target NAME                  smithy-http (default), netty
                   --protocol NAMES               Comma-separated: %s (default: all)
                   --load MODEL                   open, closed or both (default: both)
                   --rates RATES                  Open loop: comma-separated requests per second for every case,

@@ -17,9 +17,8 @@ import software.amazon.smithy.java.example.lambda.model.AddBeerOutput;
 import software.amazon.smithy.java.example.lambda.model.Beer;
 import software.amazon.smithy.java.example.lambda.model.GetBeerInput;
 import software.amazon.smithy.java.example.lambda.model.GetBeerOutput;
-import software.amazon.smithy.java.example.lambda.service.AddBeerOperation;
 import software.amazon.smithy.java.example.lambda.service.BeerService;
-import software.amazon.smithy.java.example.lambda.service.GetBeerOperation;
+import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.Service;
 
@@ -39,8 +38,8 @@ public final class BeerServiceProvider implements SmithyServiceProvider {
     static {
         // This is statically initialized such that Lambda can re-use it across invocations
         SERVICE = BeerService.builder()
-                .addAddBeerOperation(new AddBeerImpl())
-                .addGetBeerOperation(new GetBeerImpl())
+                .addBeer(new AddBeerImpl())
+                .getBeer(new GetBeerImpl())
                 .build();
     }
 
@@ -51,9 +50,9 @@ public final class BeerServiceProvider implements SmithyServiceProvider {
         return SERVICE;
     }
 
-    private static final class AddBeerImpl implements AddBeerOperation {
+    private static final class AddBeerImpl implements OperationHandler<AddBeerInput, AddBeerOutput> {
         @Override
-        public AddBeerOutput addBeer(AddBeerInput input, RequestContext context) {
+        public AddBeerOutput handle(AddBeerInput input, RequestContext context) {
             LOGGER.info("AddBeer - " + input);
             String id = ENCODER.encodeToString(input.getBeer().getName().getBytes(StandardCharsets.UTF_8));
             FRIDGE.put(id, input.getBeer());
@@ -61,9 +60,9 @@ public final class BeerServiceProvider implements SmithyServiceProvider {
         }
     }
 
-    private static final class GetBeerImpl implements GetBeerOperation {
+    private static final class GetBeerImpl implements OperationHandler<GetBeerInput, GetBeerOutput> {
         @Override
-        public GetBeerOutput getBeer(GetBeerInput input, RequestContext context) {
+        public GetBeerOutput handle(GetBeerInput input, RequestContext context) {
             LOGGER.info("GetBeer - " + input);
             return GetBeerOutput.builder().beer(FRIDGE.get(input.getId())).build();
         }

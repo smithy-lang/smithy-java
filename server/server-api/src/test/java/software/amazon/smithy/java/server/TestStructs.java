@@ -91,12 +91,4 @@ class TestStructs {
             throw new UnsupportedOperationException();
         }
     }
-
-    static Operation<MockStruct, MockStruct> createMockOperation(String name) {
-        return Operation.<MockStruct, MockStruct>of(
-                name,
-                (input, context) -> input,
-                new MockApiOperation(name),
-                null);
-    }
 }

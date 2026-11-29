@@ -10,7 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.BiFunction;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.auth.api.identity.IdentityResolver;
@@ -33,6 +33,7 @@ import software.amazon.smithy.java.dynamicschemas.SchemaConverter;
 import software.amazon.smithy.java.dynamicschemas.StructDocument;
 import software.amazon.smithy.java.endpoints.EndpointResolver;
 import software.amazon.smithy.model.Model;
+import software.amazon.smithy.model.knowledge.ServiceIndex;
 import software.amazon.smithy.model.knowledge.TopDownIndex;
 import software.amazon.smithy.model.shapes.OperationShape;
 import software.amazon.smithy.model.shapes.ServiceShape;
@@ -52,6 +53,7 @@ public final class ProxyService implements Service {
     private final List<Operation<? extends SerializableStruct, ? extends SerializableStruct>> allOperations;
     private final Schema schema;
     private final SchemaIndex schemaIndex;
+    private final Set<ShapeId> protocols;
 
     private ProxyService(Builder builder) {
         var model = builder.model;
@@ -134,6 +136,7 @@ public final class ProxyService implements Service {
         }
         this.schema = schemaConverter.getSchema(service);
         this.schemaIndex = schemaConverter.getSchemaIndex();
+        this.protocols = Set.copyOf(ServiceIndex.of(model).getProtocols(service).keySet());
     }
 
     private Operation<StructDocument, StructDocument> createServerOperation(
@@ -208,6 +211,11 @@ public final class ProxyService implements Service {
     @Override
     public SchemaIndex schemaIndex() {
         return schemaIndex;
+    }
+
+    @Override
+    public Set<ShapeId> protocols() {
+        return protocols;
     }
 
     public static Builder builder() {
@@ -307,10 +315,10 @@ public final class ProxyService implements Service {
             String operation,
             Schema outputSchema,
             ServiceShape serviceShape,
-            ProxyOperationTrait proxyTrait) implements BiFunction<StructDocument, RequestContext, StructDocument> {
+            ProxyOperationTrait proxyTrait) implements OperationHandler<StructDocument, StructDocument> {
 
         @Override
-        public StructDocument apply(StructDocument input, RequestContext requestContext) {
+        public StructDocument handle(StructDocument input, RequestContext requestContext) {
             Document output;
             if (proxyTrait != null) {
                 // Stash additionalInput in context

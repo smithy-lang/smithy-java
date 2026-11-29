@@ -5,96 +5,137 @@
 
 package software.amazon.smithy.java.server.netty;
 
-import static software.amazon.smithy.java.server.netty.NettyUtils.toVoidCompletableFuture;
-
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFactory;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.ServerChannel;
 import io.netty.channel.epoll.Epoll;
-import io.netty.channel.epoll.EpollEventLoopGroup;
+import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.epoll.EpollServerSocketChannel;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.kqueue.KQueue;
-import io.netty.channel.kqueue.KQueueEventLoopGroup;
+import io.netty.channel.kqueue.KQueueIoHandler;
 import io.netty.channel.kqueue.KQueueServerSocketChannel;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import java.net.InetSocketAddress;
-import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Function;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.Server;
-import software.amazon.smithy.java.server.core.ErrorHandlingOrchestrator;
-import software.amazon.smithy.java.server.core.HandlerAssembler;
-import software.amazon.smithy.java.server.core.OrchestratorGroup;
-import software.amazon.smithy.java.server.core.ProtocolResolver;
-import software.amazon.smithy.java.server.core.SingleThreadOrchestrator;
+import software.amazon.smithy.java.server.ServerConfig;
+import software.amazon.smithy.java.server.core.ExchangeHandler;
 
+/**
+ * The request pipeline on Netty: event loops own sockets and HTTP/1.1 framing, and each request runs on a virtual
+ * thread.
+ *
+ * <p>Request bodies are buffered whole before the pipeline sees them, so a streaming input is limited by the
+ * server's body limit on this engine.
+ */
 final class NettyServer implements Server {
 
     private static final InternalLogger LOG = InternalLogger.getLogger(NettyServer.class);
 
+    private final ServerConfig config;
     private final ServerBootstrap bootstrap;
     private final EventLoopGroup bossGroup;
     private final EventLoopGroup workerGroup;
-    private final List<URI> endpoints;
-    private final OrchestratorGroup orchestrator;
+    private final ExecutorService requestExecutor;
+    private final ChannelGroup channels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+    private final List<InetSocketAddress> addresses = new ArrayList<>();
+    final AtomicInteger connectionCount = new AtomicInteger();
+    volatile boolean draining;
+    private CompletableFuture<Void> shutdown;
 
-    NettyServer(NettyServerBuilder builder) {
-        var bootstrap = new ServerBootstrap();
-
-        var protocolResolver = new ProtocolResolver(builder.serviceMatcher);
-
-        var handlers = new HandlerAssembler().assembleHandlers(builder.serviceMatcher.getAllServices());
-        orchestrator = new OrchestratorGroup(
-                builder.numberOfWorkers,
-                () -> new ErrorHandlingOrchestrator(new SingleThreadOrchestrator(handlers)),
-                OrchestratorGroup.Strategy.roundRobin());
-
-        bootstrap.childHandler(new ServerChannelInitializer(orchestrator, protocolResolver));
-        int numWorkers = Runtime.getRuntime().availableProcessors() * 2;
-        final Function<Integer, EventLoopGroup> eventLoopProvider;
+    NettyServer(ServerConfig config, ExchangeHandler handler) {
+        this.config = config;
+        this.requestExecutor = Executors.newThreadPerTaskExecutor(
+                Thread.ofVirtual().name("smithy-netty-request-", 0).factory());
         final ChannelFactory<? extends ServerChannel> channelFactory;
         if (Epoll.isAvailable()) {
-            eventLoopProvider = EpollEventLoopGroup::new;
+            bossGroup = new MultiThreadIoEventLoopGroup(1, EpollIoHandler.newFactory());
+            workerGroup = new MultiThreadIoEventLoopGroup(EpollIoHandler.newFactory());
             channelFactory = EpollServerSocketChannel::new;
         } else if (KQueue.isAvailable()) {
-            eventLoopProvider = KQueueEventLoopGroup::new;
+            bossGroup = new MultiThreadIoEventLoopGroup(1, KQueueIoHandler.newFactory());
+            workerGroup = new MultiThreadIoEventLoopGroup(KQueueIoHandler.newFactory());
             channelFactory = KQueueServerSocketChannel::new;
         } else {
-            eventLoopProvider = NioEventLoopGroup::new;
+            bossGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+            workerGroup = new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());
             channelFactory = NioServerSocketChannel::new;
         }
-        bossGroup = eventLoopProvider.apply(1);
-        workerGroup = eventLoopProvider.apply(numWorkers);
-        bootstrap.channelFactory(channelFactory);
+        this.bootstrap = new ServerBootstrap()
+                .group(bossGroup, workerGroup)
+                .channelFactory(channelFactory)
+                .option(ChannelOption.SO_BACKLOG, 1024)
+                .option(ChannelOption.SO_REUSEADDR, true)
+                .childOption(ChannelOption.TCP_NODELAY, true)
+                .childHandler(new ServerChannelInitializer(this, config, handler, requestExecutor));
+    }
 
-        this.bootstrap = bootstrap;
-        this.endpoints = builder.endpoints;
-
+    void register(Channel channel) {
+        channels.add(channel);
     }
 
     @Override
-    public void start() {
-        for (URI endpoint : endpoints) {
+    public synchronized void start() {
+        for (var address : config.listeners()) {
             try {
-                bootstrap.group(bossGroup, workerGroup)
-                        .localAddress(new InetSocketAddress(endpoint.getHost(), endpoint.getPort()))
-                        .bind()
-                        .sync();
+                var channel = bootstrap.bind(address).sync().channel();
+                channels.add(channel);
+                addresses.add((InetSocketAddress) channel.localAddress());
             } catch (InterruptedException e) {
-                throw new RuntimeException("Unable to start server on " + endpoint, e);
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Unable to start server on " + address, e);
             }
-            LOG.info("Started listening on {}", endpoint);
+            LOG.info("Started listening on {}", address);
         }
     }
 
     @Override
-    public CompletableFuture<Void> shutdown() {
-        return toVoidCompletableFuture(bossGroup.shutdownGracefully())
-                .thenCompose(r -> orchestrator.shutdown())
-                .thenCompose(r -> toVoidCompletableFuture(workerGroup.shutdownGracefully()));
+    public synchronized List<InetSocketAddress> localAddresses() {
+        return List.copyOf(addresses);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> shutdown() {
+        if (shutdown != null) {
+            return shutdown;
+        }
+        draining = true;
+        var result = new CompletableFuture<Void>();
+        shutdown = result;
+        long graceMillis = config.shutdownGracePeriod().toMillis();
+        // Stop accepting, let event loops finish what is in flight within the grace period, then close the rest.
+        bossGroup.shutdownGracefully(0, graceMillis, TimeUnit.MILLISECONDS).addListener(f1 -> {
+            Thread.ofPlatform().name("smithy-netty-shutdown").start(() -> {
+                try {
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMillis);
+                    while (connectionCount.get() > 0 && System.nanoTime() - deadline < 0) {
+                        Thread.sleep(5);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                channels.close();
+                workerGroup.shutdownGracefully(0, 1000, TimeUnit.MILLISECONDS).addListener(f2 -> {
+                    requestExecutor.shutdown();
+                    result.complete(null);
+                });
+            });
+        });
+        return result;
     }
 }

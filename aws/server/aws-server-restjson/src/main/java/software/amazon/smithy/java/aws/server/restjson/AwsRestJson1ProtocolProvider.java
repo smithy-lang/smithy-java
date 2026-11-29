@@ -7,24 +7,24 @@ package software.amazon.smithy.java.aws.server.restjson;
 
 import java.util.List;
 import software.amazon.smithy.aws.traits.protocols.RestJson1Trait;
-import software.amazon.smithy.java.server.Service;
+import software.amazon.smithy.java.server.core.OperationPlan;
 import software.amazon.smithy.java.server.core.ServerProtocol;
 import software.amazon.smithy.java.server.core.ServerProtocolProvider;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 public class AwsRestJson1ProtocolProvider implements ServerProtocolProvider {
     @Override
-    public ServerProtocol provideProtocolHandler(List<Service> candidateServices) {
-        return new AwsRestJson1Protocol(candidateServices);
+    public ServerProtocol create(List<OperationPlan<?, ?>> plans) {
+        return new AwsRestJson1Protocol(plans);
     }
 
     @Override
-    public ShapeId getProtocolId() {
+    public ShapeId protocolId() {
         return RestJson1Trait.ID;
     }
 
     @Override
-    public int precision() {
-        return 0;
+    public int precedence() {
+        return PRECEDENCE_UNMARKED;
     }
 }

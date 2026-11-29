@@ -61,7 +61,7 @@ class RateTableTest {
     void proposesHalfAndFourFifthsOfClosedLoopThroughputAtTheOperatingPoint() {
         ObjectNode report = Node.parse("""
                 {"schema": "smithy-java/server-benchmark/2",
-                 "metadata": {"instance": "m7i.metal-24xl", "commit": "abc", "target": "current-netty",
+                 "metadata": {"instance": "m7i.metal-24xl", "commit": "abc", "target": "smithy-http",
                               "pinned": true, "quick": false},
                  "benchmarks": [
                    {"case_id": "a", "load_model": "closed_loop", "concurrency": 1, "requests_per_sec": 23787.0},

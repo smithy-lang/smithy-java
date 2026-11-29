@@ -13,7 +13,7 @@ dependencies {
     implementation("com.amazonaws:aws-lambda-java-core:1.4.1")
     implementation(project(":server:server-api"))
     implementation(project(":http:http-api"))
-    implementation(project(":logging"))
+    implementation(project(":io"))
     implementation(project(":core"))
     api(project(":server:server-core"))
     testImplementation(project(":codecs:cbor-codec"))

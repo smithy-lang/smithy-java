@@ -8,7 +8,6 @@ package software.amazon.smithy.java.server.core;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import software.amazon.smithy.java.core.schema.ApiOperation;
 import software.amazon.smithy.java.core.schema.ApiService;
 import software.amazon.smithy.java.core.schema.Schema;
@@ -39,7 +38,7 @@ public class TestStructs {
     }
 
     @SuppressWarnings("unchecked")
-    public static Operation<MockStruct, MockStruct> createMockOperation(String name) {
+    public static Operation<MockStruct, MockStruct> createMockOperation(String name, Service service) {
         var apiOp = new TestApiOperation() {
             @Override
             public Schema schema() {
@@ -60,7 +59,7 @@ public class TestStructs {
                 name,
                 (input, ctx) -> input,
                 apiOp,
-                null);
+                service);
     }
 
     public static abstract class TestInput implements SerializableStruct {
@@ -216,36 +215,6 @@ public class TestStructs {
         @Override
         public Map<String, List<String>> map() {
             return headers;
-        }
-    }
-
-    public static class TestServerProtocol extends ServerProtocol {
-
-        protected TestServerProtocol(List<Service> services) {
-            super(services);
-        }
-
-        @Override
-        public ShapeId getProtocolId() {
-            return null;
-        }
-
-        @Override
-        public ServiceProtocolResolutionResult resolveOperation(
-                ServiceProtocolResolutionRequest request,
-                List<Service> candidates
-        ) {
-            return null;
-        }
-
-        @Override
-        public CompletableFuture<Void> deserializeInput(Job job) {
-            return null;
-        }
-
-        @Override
-        protected CompletableFuture<Void> serializeOutput(Job job, SerializableStruct output, boolean isError) {
-            return null;
         }
     }
 }

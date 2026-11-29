@@ -11,6 +11,7 @@ import software.amazon.smithy.java.core.serde.Codec;
 import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.event.EventDecoderFactory;
 import software.amazon.smithy.java.core.serde.event.Frame;
+import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.io.datastream.DataStream;
 
@@ -61,6 +62,19 @@ public final class RequestDeserializer {
         deserBuilder.headers(request.headers())
                 .requestRawQueryString(request.uri().getQuery())
                 .body(bodyDataStream);
+        return this;
+    }
+
+    /**
+     * The parts of an HTTP request to deserialize, for callers that do not hold an {@link HttpRequest}.
+     *
+     * @param headers request headers
+     * @param rawQuery the query string as sent, without the leading {@code ?}, or null
+     * @param body request body
+     * @return Returns the deserializer.
+     */
+    public RequestDeserializer request(HttpHeaders headers, String rawQuery, DataStream body) {
+        deserBuilder.headers(headers).requestRawQueryString(rawQuery).body(body);
         return this;
     }
 

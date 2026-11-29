@@ -23,9 +23,9 @@ public class BasicServerExample implements Runnable {
                 .endpoints(endpoint)
                 .addService(
                         CoffeeShop.builder()
-                                .addCreateOrderOperation(new CreateOrder())
-                                .addGetMenuOperation(new GetMenu())
-                                .addGetOrderOperation(new GetOrder())
+                                .createOrder(new CreateOrder())
+                                .getMenu(new GetMenu())
+                                .getOrder(new GetOrder())
                                 .build())
                 .build();
         System.out.println("Starting server...");

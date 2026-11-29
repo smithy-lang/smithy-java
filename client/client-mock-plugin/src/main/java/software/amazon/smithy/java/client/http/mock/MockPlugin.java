@@ -21,20 +21,24 @@ import software.amazon.smithy.java.client.core.MessageExchange;
 import software.amazon.smithy.java.client.http.HttpClientProtocol;
 import software.amazon.smithy.java.client.http.HttpMessageExchange;
 import software.amazon.smithy.java.context.Context;
+import software.amazon.smithy.java.core.error.ModeledException;
 import software.amazon.smithy.java.core.schema.ApiOperation;
+import software.amazon.smithy.java.core.schema.SchemaIndex;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
+import software.amazon.smithy.java.core.schema.ShapeBuilder;
 import software.amazon.smithy.java.core.serde.Codec;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.endpoints.Endpoint;
-import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
-import software.amazon.smithy.java.server.Operation;
+import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.Service;
-import software.amazon.smithy.java.server.core.HttpJob;
-import software.amazon.smithy.java.server.core.ProtocolResolver;
+import software.amazon.smithy.java.server.core.InProcessExchange;
+import software.amazon.smithy.java.server.core.OperationPlan;
+import software.amazon.smithy.java.server.core.ServerCall;
+import software.amazon.smithy.java.server.core.ServerPipeline;
 import software.amazon.smithy.java.server.core.ServerProtocol;
 import software.amazon.smithy.java.server.core.ServerProtocolProvider;
 import software.amazon.smithy.model.shapes.ShapeId;
@@ -57,20 +61,18 @@ public final class MockPlugin implements ClientPlugin {
     // Used to pass the required context from the wrapped protocol to the wrapped transport.
     private static final Context.Key<CurrentRequest> CURRENT_REQUEST = Context.key("CURRENT_REQUEST");
 
-    private static final Map<ShapeId, ServerProtocolProvider> SERVER_PROTOCOL_HANDLERS = ServiceLoader.load(
+    private static final Map<ShapeId, ServerProtocolProvider> SERVER_PROTOCOL_PROVIDERS = ServiceLoader.load(
             ServerProtocolProvider.class,
-            ProtocolResolver.class.getClassLoader())
+            ServerProtocolProvider.class.getClassLoader())
             .stream()
             .map(ServiceLoader.Provider::get)
-            .collect(Collectors.toMap(ServerProtocolProvider::getProtocolId, Function.identity()));
+            .collect(Collectors.toMap(ServerProtocolProvider::protocolId, Function.identity()));
 
     private final List<Function<MatcherRequest, MockedResult>> matchers = new ArrayList<>();
     private final List<MockedRequest> requests = Collections.synchronizedList(new ArrayList<>());
-    private final Service mockService;
     private final boolean trackRequests;
 
     private MockPlugin(Builder builder) {
-        this.mockService = new MockService();
         this.matchers.addAll(builder.matchers);
         this.trackRequests = builder.trackRequests;
     }
@@ -198,14 +200,7 @@ public final class MockPlugin implements ClientPlugin {
                 Context context,
                 SmithyUri endpoint
         ) {
-            var serviceOperation = Operation.of(
-                    operation.schema().id().getName(),
-                    (i, c) -> {
-                        throw new UnsupportedOperationException();
-                    },
-                    operation,
-                    mockService);
-            var currentRequest = new CurrentRequest(serviceOperation, new MockedRequest(input, null), delegate);
+            var currentRequest = new CurrentRequest(operation, new MockedRequest(input, null), delegate);
             context.put(CURRENT_REQUEST, currentRequest);
             return delegate.createRequest(operation, input, context, endpoint);
         }
@@ -255,7 +250,7 @@ public final class MockPlugin implements ClientPlugin {
             MockedResult result = null;
             var matcherRequest = new MatcherRequest(
                     context,
-                    currentRequest.operation().getApiOperation(),
+                    currentRequest.operation(),
                     currentRequest.request().input(),
                     request);
             for (var matcher : matchers) {
@@ -298,40 +293,115 @@ public final class MockPlugin implements ClientPlugin {
     }
 
     private HttpResponse replyWithMockOutput(CurrentRequest currentRequest, MockedResult.Output output) {
-        var cRequest = currentRequest.request().request();
-        var serverRequest = new software.amazon.smithy.java.server.core.HttpRequest(
-                cRequest.headers(),
-                cRequest.uri().toURI(),
-                cRequest.method());
-
-        // Use the explicitly provided protocol if set, otherwise try to find the matching server protocol.
-        var protocol = output.protocol();
-        if (protocol == null) {
-            protocol = detectServerProtocol(currentRequest.protocol().id());
+        // Use the explicitly provided protocol if set, otherwise use the server side of the client's protocol.
+        var protocolId = output.protocol() != null ? output.protocol() : currentRequest.protocol().id();
+        var provider = SERVER_PROTOCOL_PROVIDERS.get(protocolId);
+        if (provider == null) {
+            throw new IllegalArgumentException("No server protocol could be found for " + protocolId);
         }
-
-        serverRequest.setDataStream(cRequest.body());
-        var response = new software.amazon.smithy.java.server.core.HttpResponse(HttpHeaders.ofModifiable());
-        var job = new HttpJob(currentRequest.operation(), protocol, serverRequest, response);
-
-        if (output.output() instanceof RuntimeException e) {
-            protocol.serializeError(job, e).join();
-        } else {
-            protocol.serializeOutput(job, output.output()).join();
-        }
-
-        return HttpResponse.create()
-                .setStatusCode(response.getStatusCode())
-                .setHeaders(response.headers())
-                .setBody(response.getSerializedValue())
-                .toUnmodifiable();
+        return reply(currentRequest.operation(), currentRequest.request(), protocolId, provider, output.output());
     }
 
-    private static ServerProtocol detectServerProtocol(ShapeId id) {
-        var provider = SERVER_PROTOCOL_HANDLERS.get(id);
-        if (provider == null) {
-            throw new IllegalArgumentException("No server protocol could be found for " + id);
+    @SuppressWarnings("unchecked")
+    private static <I extends SerializableStruct, O extends SerializableStruct> HttpResponse reply(
+            ApiOperation<I, O> operation,
+            MockedRequest request,
+            ShapeId protocolId,
+            ServerProtocolProvider provider,
+            SerializableStruct output
+    ) {
+        // A one-operation service whose handler replies with the mocked output, or throws the mocked error.
+        var service = Service.builder(operation.service().schema(), ANY_ERROR, SchemaIndex.compose())
+                .protocols(protocolId)
+                .operation(operation, (input, context) -> {
+                    if (output instanceof RuntimeException e) {
+                        throw e;
+                    }
+                    return (O) output;
+                })
+                .build();
+        var config = Server.builder().addService(service).disableAuthentication().toConfig();
+        var pipeline = ServerPipeline.create(config, List.of(new MockProtocolProvider(provider, request.input())));
+        return InProcessExchange.call(pipeline, request.request());
+    }
+
+    /**
+     * A service type registry that claims to contain every error, so that any mocked modeled error is serialized
+     * rather than replaced with an internal failure.
+     */
+    private static final TypeRegistry ANY_ERROR = new TypeRegistry() {
+        @Override
+        public Class<? extends SerializableStruct> getShapeClass(ShapeId shapeId) {
+            return null;
         }
-        return provider.provideProtocolHandler(List.of());
+
+        @Override
+        public ShapeBuilder<?> createBuilder(ShapeId shapeId) {
+            return null;
+        }
+
+        @Override
+        public boolean contains(ShapeId shapeId) {
+            return true;
+        }
+    };
+
+    /**
+     * Wraps a real server protocol so that the client's request is always routed to the mocked operation and the
+     * input the client sent is used as-is; only the response is serialized by the real protocol.
+     */
+    private record MockProtocolProvider(ServerProtocolProvider delegate, SerializableStruct input)
+            implements ServerProtocolProvider {
+        @Override
+        public ShapeId protocolId() {
+            return delegate.protocolId();
+        }
+
+        @Override
+        public int precedence() {
+            return delegate.precedence();
+        }
+
+        @Override
+        public ServerProtocol create(List<OperationPlan<?, ?>> plans) {
+            var protocol = delegate.create(plans);
+            var plan = plans.get(0);
+            return new ServerProtocol() {
+                @Override
+                public ShapeId id() {
+                    return protocol.id();
+                }
+
+                @Override
+                public boolean claim(ServerCall call) {
+                    return true;
+                }
+
+                @Override
+                public OperationPlan<?, ?> route(ServerCall call) {
+                    return plan;
+                }
+
+                @Override
+                @SuppressWarnings("unchecked")
+                public <I extends SerializableStruct> I deserializeInput(OperationPlan<I, ?> plan, ServerCall call) {
+                    return (I) input;
+                }
+
+                @Override
+                public <O extends SerializableStruct> void serializeOutput(
+                        OperationPlan<?, O> plan,
+                        ServerCall call,
+                        O output
+                ) {
+                    protocol.serializeOutput(plan, call, output);
+                }
+
+                @Override
+                public void serializeError(OperationPlan<?, ?> plan, ServerCall call, ModeledException error) {
+                    protocol.serializeError(plan, call, error);
+                }
+            };
+        }
     }
 }

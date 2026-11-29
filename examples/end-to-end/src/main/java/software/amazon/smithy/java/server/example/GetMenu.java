@@ -10,13 +10,13 @@ import software.amazon.smithy.java.example.etoe.model.CoffeeItem;
 import software.amazon.smithy.java.example.etoe.model.CoffeeType;
 import software.amazon.smithy.java.example.etoe.model.GetMenuInput;
 import software.amazon.smithy.java.example.etoe.model.GetMenuOutput;
-import software.amazon.smithy.java.example.etoe.service.GetMenuOperation;
+import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.RequestContext;
 
 /**
  * Returns the menu for the coffee shop
  */
-final class GetMenu implements GetMenuOperation {
+final class GetMenu implements OperationHandler<GetMenuInput, GetMenuOutput> {
     private static final List<CoffeeItem> MENU = List.of(
             CoffeeItem.builder()
                     .type(CoffeeType.DRIP)
@@ -51,7 +51,7 @@ final class GetMenu implements GetMenuOperation {
                     .build());
 
     @Override
-    public GetMenuOutput getMenu(GetMenuInput input, RequestContext context) {
+    public GetMenuOutput handle(GetMenuInput input, RequestContext context) {
         return GetMenuOutput.builder().items(MENU).build();
     }
 }

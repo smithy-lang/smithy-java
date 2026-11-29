@@ -5,37 +5,25 @@
 
 package software.amazon.smithy.java.protocoltests.harness;
 
-import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import software.amazon.smithy.java.core.schema.SerializableStruct;
+import software.amazon.smithy.java.server.OperationHandler;
+import software.amazon.smithy.java.server.RequestContext;
 
-final class MockOperation implements InvocationHandler {
+final class MockOperation implements OperationHandler<SerializableStruct, SerializableStruct> {
 
-    private final Object target;
     private final AtomicReference<Object> request = new AtomicReference<>();
     private final AtomicReference<Object> response = new AtomicReference<>();
-    private final AtomicReference<Throwable> error = new AtomicReference<>();
-    private final AtomicBoolean wasInvoked = new AtomicBoolean(false);
-
-    public MockOperation(Class<?> operationClazz) {
-        this.target = Proxy.newProxyInstance(MockOperation.class.getClassLoader(), new Class[] {operationClazz}, this);
-    }
+    private final AtomicReference<RuntimeException> error = new AtomicReference<>();
 
     @Override
-    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-        wasInvoked.set(true);
-        request.set(args[0]);
-        Throwable exception = this.error.get();
+    public SerializableStruct handle(SerializableStruct input, RequestContext context) {
+        request.set(input);
+        RuntimeException exception = this.error.get();
         if (exception != null) {
             throw exception;
         }
-        return response.get();
-    }
-
-    public Object getMock() {
-        return target;
+        return (SerializableStruct) response.get();
     }
 
     public void setResponse(Object response) {
@@ -43,18 +31,17 @@ final class MockOperation implements InvocationHandler {
     }
 
     public void setError(Throwable error) {
-        this.error.set(error);
+        this.error.set(error instanceof RuntimeException e ? e : new RuntimeException(error));
     }
 
+    @SuppressWarnings("unchecked")
     public <T> T getRequest() {
         return (T) request.get();
     }
 
     public void reset() {
-        wasInvoked.set(false);
         request.set(null);
         response.set(null);
         error.set(null);
     }
-
 }

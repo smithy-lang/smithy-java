@@ -1,0 +1,130 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package software.amazon.smithy.java.server.core;
+
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import software.amazon.smithy.java.http.api.HttpHeaders;
+import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.http.api.HttpResponse;
+import software.amazon.smithy.java.http.api.HttpVersion;
+import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.server.ConnectionInfo;
+
+/**
+ * An exchange over an in-memory HTTP request, with no sockets: for tests, and for adapters that already hold a
+ * complete request, such as Lambda.
+ *
+ * <pre>{@code
+ * HttpResponse response = InProcessExchange.call(pipeline, request);
+ * }</pre>
+ */
+public final class InProcessExchange implements ServerExchange {
+
+    private final HttpRequest request;
+    private final String path;
+    private final String rawQuery;
+    private HttpResponse response;
+
+    public InProcessExchange(HttpRequest request) {
+        this.request = request;
+        var uri = request.uri();
+        var p = uri.getPath();
+        this.path = p == null || p.isEmpty() ? "/" : p;
+        this.rawQuery = uri.getQuery();
+    }
+
+    /** Runs a request through the pipeline on the calling thread and returns the response. */
+    public static HttpResponse call(ExchangeHandler handler, HttpRequest request) {
+        var exchange = new InProcessExchange(request);
+        handler.handle(exchange);
+        if (exchange.response == null) {
+            throw new IllegalStateException("The handler did not respond");
+        }
+        return exchange.response;
+    }
+
+    /** The committed response, or null. */
+    public HttpResponse response() {
+        return response;
+    }
+
+    @Override
+    public String method() {
+        return request.method();
+    }
+
+    @Override
+    public String path() {
+        return path;
+    }
+
+    @Override
+    public String rawQuery() {
+        return rawQuery;
+    }
+
+    @Override
+    public HttpHeaders headers() {
+        return request.headers();
+    }
+
+    @Override
+    public HttpVersion version() {
+        return request.httpVersion() == null ? HttpVersion.HTTP_1_1 : request.httpVersion();
+    }
+
+    @Override
+    public ConnectionInfo connection() {
+        return ConnectionInfo.UNKNOWN;
+    }
+
+    @Override
+    public long contentLength() {
+        var body = request.body();
+        return body == null ? 0 : body.contentLength();
+    }
+
+    @Override
+    public ByteBuffer readBody(long maxBytes) {
+        var body = request.body();
+        if (body == null) {
+            return ByteBuffer.allocate(0);
+        }
+        if (body.contentLength() > maxBytes) {
+            throw new ServerHttpException(413, "Request body too large");
+        }
+        var buffer = body.asByteBuffer();
+        if (buffer.remaining() > maxBytes) {
+            throw new ServerHttpException(413, "Request body too large");
+        }
+        return buffer;
+    }
+
+    @Override
+    public InputStream bodyStream() {
+        var body = request.body();
+        return body == null ? InputStream.nullInputStream() : body.asInputStream();
+    }
+
+    @Override
+    public void respond(int status, HttpHeaders headers, ByteBuffer body) {
+        respond(status, headers, DataStream.ofByteBuffer(body, headers.contentType()));
+    }
+
+    @Override
+    public void respond(int status, HttpHeaders headers, DataStream body) {
+        if (response != null) {
+            throw new IllegalStateException("Response already committed");
+        }
+        response = HttpResponse.of(version(), status, headers, body);
+    }
+
+    @Override
+    public boolean isCommitted() {
+        return response != null;
+    }
+}

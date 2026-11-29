@@ -7,7 +7,7 @@ package software.amazon.smithy.java.client.http.mock;
 
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.http.api.HttpResponse;
-import software.amazon.smithy.java.server.core.ServerProtocol;
+import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
  * A mocked result to return from a {@link MockPlugin}.
@@ -17,9 +17,10 @@ public sealed interface MockedResult {
      * Return a serialized output shape using the given protocol.
      *
      * @param output   Shape to serialize.
-     * @param protocol Custom and optional protocol used to serialize the shape.
+     * @param protocol Optional ID of the protocol used to serialize the shape. A server implementation of the
+     *                 protocol must be on the classpath.
      */
-    record Output(SerializableStruct output, ServerProtocol protocol) implements MockedResult {
+    record Output(SerializableStruct output, ShapeId protocol) implements MockedResult {
         /**
          * Serializes the output by dynamically detecting the protocol used when a call is made.
          *

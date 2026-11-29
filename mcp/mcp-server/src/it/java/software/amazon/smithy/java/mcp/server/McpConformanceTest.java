@@ -39,13 +39,8 @@ import software.amazon.smithy.java.mcp.conformance.model.TestMissingCapabilityOu
 import software.amazon.smithy.java.mcp.conformance.model.TestSimpleTextOutput;
 import software.amazon.smithy.java.mcp.conformance.model.TestStreamingElicitationOutput;
 import software.amazon.smithy.java.mcp.conformance.service.ConformanceService;
-import software.amazon.smithy.java.mcp.conformance.service.TestCustomHeaderOperation;
-import software.amazon.smithy.java.mcp.conformance.service.TestErrorHandlingOperation;
-import software.amazon.smithy.java.mcp.conformance.service.TestLoggingToolOperation;
-import software.amazon.smithy.java.mcp.conformance.service.TestMissingCapabilityOperation;
-import software.amazon.smithy.java.mcp.conformance.service.TestSimpleTextOperation;
-import software.amazon.smithy.java.mcp.conformance.service.TestStreamingElicitationOperation;
 import software.amazon.smithy.java.mcp.model.JsonRpcRequest;
+import software.amazon.smithy.java.server.Service;
 
 @Tag("conformance")
 class McpConformanceTest {
@@ -88,29 +83,29 @@ class McpConformanceTest {
         proxyServerUrl = serverUrl(proxyServer);
     }
 
-    private static ConformanceService createConformanceService() {
+    private static Service createConformanceService() {
         return ConformanceService.builder()
-                .addTestCustomHeaderOperation(
-                        (TestCustomHeaderOperation) (input, context) -> TestCustomHeaderOutput.builder()
+                .testCustomHeader(
+                        (input, context) -> TestCustomHeaderOutput.builder()
                                 .text("Custom header accepted: " + input.getValue())
                                 .build())
-                .addTestErrorHandlingOperation(
-                        (TestErrorHandlingOperation) (input, context) -> {
+                .testErrorHandling(
+                        (input, context) -> {
                             throw new RuntimeException("This tool intentionally returns an error for testing");
                         })
-                .addTestLoggingToolOperation(
-                        (TestLoggingToolOperation) (input, context) -> TestLoggingToolOutput.builder()
+                .testLoggingTool(
+                        (input, context) -> TestLoggingToolOutput.builder()
                                 .text("Logging completed.")
                                 .build())
-                .addTestMissingCapabilityOperation(
-                        (TestMissingCapabilityOperation) (input, context) -> TestMissingCapabilityOutput.builder()
+                .testMissingCapability(
+                        (input, context) -> TestMissingCapabilityOutput.builder()
                                 .text("Capability available.")
                                 .build())
-                .addTestSimpleTextOperation((TestSimpleTextOperation) (input, context) -> TestSimpleTextOutput.builder()
+                .testSimpleText((input, context) -> TestSimpleTextOutput.builder()
                         .text("This is a simple text response for testing.")
                         .build())
-                .addTestStreamingElicitationOperation(
-                        (TestStreamingElicitationOperation) (input, context) -> TestStreamingElicitationOutput.builder()
+                .testStreamingElicitation(
+                        (input, context) -> TestStreamingElicitationOutput.builder()
                                 .text("Streaming elicitation completed.")
                                 .build())
                 .build();

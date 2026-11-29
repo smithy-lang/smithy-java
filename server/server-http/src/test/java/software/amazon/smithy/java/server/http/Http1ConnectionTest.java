@@ -1,0 +1,429 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package software.amazon.smithy.java.server.http;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import software.amazon.smithy.java.http.api.HttpHeaders;
+import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.server.ServerConfig;
+import software.amazon.smithy.java.server.core.ExchangeHandler;
+import software.amazon.smithy.java.server.core.ServerHttpException;
+
+class Http1ConnectionTest {
+
+    private static final HttpHeaders TEXT = HttpHeaders.of(Map.of("content-type", List.of("text/plain")));
+
+    private HttpServer server;
+    private Socket socket;
+
+    @AfterEach
+    void stop() throws Exception {
+        if (socket != null) {
+            socket.close();
+        }
+        if (server != null) {
+            server.shutdown().get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /** Echoes "METHOD path?query|header x-test|body". */
+    private static final ExchangeHandler ECHO = exchange -> {
+        var body = exchange.readBody(1024);
+        String text = exchange.method() + " " + exchange.path()
+                + (exchange.rawQuery() == null ? "" : "?" + exchange.rawQuery())
+                + "|" + exchange.headers().firstValue("x-test")
+                + "|" + StandardCharsets.UTF_8.decode(body);
+        exchange.respond(200, TEXT, ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8)));
+    };
+
+    private void start(ExchangeHandler handler) throws IOException {
+        start(handler, Duration.ofSeconds(60), Duration.ofSeconds(30), Duration.ofSeconds(5));
+    }
+
+    private void start(ExchangeHandler handler, Duration idle, Duration read, Duration grace) throws IOException {
+        var config = new ServerConfig(
+                List.of(),
+                List.of(),
+                List.of(),
+                List.of(),
+                true,
+                null,
+                Set.of(),
+                List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)),
+                1024,
+                1024,
+                idle,
+                read,
+                null,
+                100,
+                0,
+                grace);
+        server = new HttpServer(config, handler);
+        server.start();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        socket.setSoTimeout(10_000);
+    }
+
+    private void send(String request) throws IOException {
+        socket.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));
+        socket.getOutputStream().flush();
+    }
+
+    private record Response(int status, Map<String, String> headers, String body) {}
+
+    private Response read() throws IOException {
+        return read(false);
+    }
+
+    private Response read(boolean headOnly) throws IOException {
+        InputStream in = socket.getInputStream();
+        var head = new ByteArrayOutputStream();
+        int state = 0;
+        while (state < 4) {
+            int c = in.read();
+            if (c < 0) {
+                throw new IOException("Connection closed after: " + head);
+            }
+            head.write(c);
+            state = (c == '\r' && (state == 0 || state == 2)) || (c == '\n' && (state == 1 || state == 3))
+                    ? state + 1
+                    : (c == '\r' ? 1 : 0);
+        }
+        String[] lines = head.toString(StandardCharsets.ISO_8859_1).split("\r\n");
+        int status = Integer.parseInt(lines[0].split(" ")[1]);
+        var headers = new HashMap<String, String>();
+        for (int i = 1; i < lines.length; i++) {
+            int colon = lines[i].indexOf(':');
+            headers.put(lines[i].substring(0, colon).toLowerCase(), lines[i].substring(colon + 1).trim());
+        }
+        String body = "";
+        if (headOnly || status == 100) {
+            return new Response(status, headers, body);
+        }
+        if (headers.containsKey("content-length")) {
+            body = new String(in.readNBytes(Integer.parseInt(headers.get("content-length"))), StandardCharsets.UTF_8);
+        } else if ("chunked".equals(headers.get("transfer-encoding"))) {
+            var out = new ByteArrayOutputStream();
+            while (true) {
+                var line = new StringBuilder();
+                int c;
+                while ((c = in.read()) != '\r') {
+                    line.append((char) c);
+                }
+                in.read();
+                int size = Integer.parseInt(line.toString(), 16);
+                out.write(in.readNBytes(size));
+                in.readNBytes(2);
+                if (size == 0) {
+                    break;
+                }
+            }
+            body = out.toString(StandardCharsets.UTF_8);
+        }
+        return new Response(status, headers, body);
+    }
+
+    private boolean closed() throws IOException {
+        return socket.getInputStream().read() < 0;
+    }
+
+    @Test
+    void servesKeepAliveRequestsAndReusesTheConnection() throws Exception {
+        start(ECHO);
+        for (int i = 0; i < 3; i++) {
+            send("POST /a/b?x=" + i + " HTTP/1.1\r\nHost: h\r\nX-Test: v" + i + "\r\nContent-Length: 3\r\n\r\nabc");
+            var response = read();
+            assertThat(response.status()).isEqualTo(200);
+            assertThat(response.body()).isEqualTo("POST /a/b?x=" + i + "|v" + i + "|abc");
+            assertThat(response.headers()).containsEntry("content-type", "text/plain").doesNotContainKey("connection");
+        }
+    }
+
+    @Test
+    void servesPipelinedRequestsInOrder() throws Exception {
+        start(ECHO);
+        send("GET /1 HTTP/1.1\r\nHost: h\r\n\r\nPOST /2 HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nhiGET /3 HTTP/1.1\r\n"
+                + "Host: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /1|null|");
+        assertThat(read().body()).isEqualTo("POST /2|null|hi");
+        assertThat(read().body()).isEqualTo("GET /3|null|");
+    }
+
+    @Test
+    void readsARequestThatArrivesInPieces() throws Exception {
+        start(ECHO);
+        String request = "POST /slow HTTP/1.1\r\nHost: h\r\nX-Test: split\r\nContent-Length: 5\r\n\r\nhello";
+        for (char c : request.toCharArray()) {
+            send(String.valueOf(c));
+        }
+        assertThat(read().body()).isEqualTo("POST /slow|split|hello");
+    }
+
+    @Test
+    void decodesChunkedRequestBodies() throws Exception {
+        start(ECHO);
+        send("POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\nX-Trailer: t\r\n\r\n");
+        assertThat(read().body()).isEqualTo("POST /c|null|abcde");
+        // The connection is still in sync after the trailers.
+        send("GET /next HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /next|null|");
+    }
+
+    @Test
+    void theBodyBufferIsNotReusedByLaterRequests() throws Exception {
+        List<ByteBuffer> bodies = new ArrayList<>();
+        start(exchange -> {
+            bodies.add(exchange.readBody(1024));
+            exchange.respond(200, TEXT, ByteBuffer.allocate(0));
+        });
+        send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\none");
+        read();
+        send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\ntwo");
+        read();
+        assertThat(StandardCharsets.UTF_8.decode(bodies.get(0)).toString()).isEqualTo("one");
+        assertThat(StandardCharsets.UTF_8.decode(bodies.get(1)).toString()).isEqualTo("two");
+    }
+
+    @Test
+    void rejectsABodyOverTheLimitBeforeReadingIt() throws Exception {
+        start(exchange -> {
+            try {
+                exchange.readBody(4);
+            } catch (ServerHttpException e) {
+                exchange.respond(e.statusCode(), TEXT, ByteBuffer.allocate(0));
+            }
+        });
+        send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 100000\r\n\r\n");
+        var response = read();
+        assertThat(response.status()).isEqualTo(413);
+        assertThat(closed()).isTrue();
+    }
+
+    @Test
+    void discardsASmallUnreadBodyAndKeepsTheConnection() throws Exception {
+        start(exchange -> exchange.respond(200, TEXT, ByteBuffer.wrap("ok".getBytes(StandardCharsets.UTF_8))));
+        send("POST /1 HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nbodyGET /2 HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("ok");
+        assertThat(read().body()).isEqualTo("ok");
+    }
+
+    @Test
+    void rejectsContentLengthWithTransferEncoding() throws Exception {
+        start(ECHO);
+        send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+        assertThat(closed()).isTrue();
+    }
+
+    @Test
+    void rejectsConflictingContentLengths() throws Exception {
+        start(ECHO);
+        send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+    }
+
+    @Test
+    void rejectsWhitespaceBeforeTheColon() throws Exception {
+        start(ECHO);
+        send("GET / HTTP/1.1\r\nHost : h\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+    }
+
+    @Test
+    void rejectsFoldedHeaders() throws Exception {
+        start(ECHO);
+        send("GET / HTTP/1.1\r\nHost: h\r\nX-Test: a\r\n b\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+    }
+
+    @Test
+    void rejectsBareLineFeeds() throws Exception {
+        start(ECHO);
+        send("GET / HTTP/1.1\r\nHost: h\nX-Test: a\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+    }
+
+    @Test
+    void rejectsAMissingOrRepeatedHost() throws Exception {
+        start(ECHO);
+        send("GET / HTTP/1.1\r\nX-Test: a\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+        socket.close();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        send("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+    }
+
+    @Test
+    void rejectsUnsupportedVersionsAndEncodings() throws Exception {
+        start(ECHO);
+        send("GET / HTTP/2.0\r\nHost: h\r\n\r\n");
+        assertThat(read().status()).isEqualTo(505);
+        socket.close();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n");
+        assertThat(read().status()).isEqualTo(501);
+    }
+
+    @Test
+    void rejectsAHeadOverTheLimit() throws Exception {
+        start(ECHO);
+        send("GET / HTTP/1.1\r\nHost: h\r\nX-Test: " + "a".repeat(2000) + "\r\n\r\n");
+        assertThat(read().status()).isEqualTo(431);
+        socket.close();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        send("GET /" + "a".repeat(2000) + " HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().status()).isEqualTo(414);
+    }
+
+    @Test
+    void honoursConnectionCloseAndHttp10() throws Exception {
+        start(ECHO);
+        send("GET /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+        var response = read();
+        assertThat(response.headers()).containsEntry("connection", "close");
+        assertThat(closed()).isTrue();
+        socket.close();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        send("GET /b HTTP/1.0\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /b|null|");
+        assertThat(closed()).isTrue();
+    }
+
+    @Test
+    void answersExpectContinueOnlyWhenTheBodyIsRead() throws Exception {
+        start(ECHO);
+        send("POST /e HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n");
+        assertThat(read().status()).isEqualTo(100);
+        send("ok");
+        assertThat(read().body()).isEqualTo("POST /e|null|ok");
+    }
+
+    @Test
+    void headResponsesCarryTheLengthButNoBody() throws Exception {
+        start(ECHO);
+        send("HEAD /h HTTP/1.1\r\nHost: h\r\n\r\nGET /after HTTP/1.1\r\nHost: h\r\n\r\n");
+        var head = read(true);
+        assertThat(head.headers()).containsEntry("content-length", "13");
+        assertThat(read().body()).isEqualTo("GET /after|null|");
+    }
+
+    @Test
+    void streamsAResponseOfUnknownLengthInChunks() throws Exception {
+        byte[] payload = "x".repeat(40_000).getBytes(StandardCharsets.UTF_8);
+        start(exchange -> exchange.respond(200, TEXT, DataStream.ofInputStream(new ByteArrayInputStream(payload))));
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = read();
+        assertThat(response.headers()).containsEntry("transfer-encoding", "chunked");
+        assertThat(response.body()).hasSize(payload.length);
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).hasSize(payload.length);
+    }
+
+    @Test
+    void streamsARequestBody() throws Exception {
+        start(exchange -> {
+            try (var stream = exchange.bodyStream()) {
+                int total = stream.readAllBytes().length;
+                exchange.respond(200, TEXT, ByteBuffer.wrap(String.valueOf(total).getBytes(StandardCharsets.UTF_8)));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+        send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 50000\r\n\r\n" + "y".repeat(50_000));
+        assertThat(read().body()).isEqualTo("50000");
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n");
+        assertThat(read().body()).isEqualTo("4");
+    }
+
+    @Test
+    void sendsLargeBodiesWithoutCopyingThemIntoTheHeadBuffer() throws Exception {
+        byte[] payload = "z".repeat(200_000).getBytes(StandardCharsets.UTF_8);
+        start(exchange -> exchange.respond(200, TEXT, ByteBuffer.wrap(payload)));
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).hasSize(payload.length);
+    }
+
+    @Test
+    void aHandlerThatDoesNotRespondGetsA500() throws Exception {
+        start(exchange -> {
+            throw new IllegalStateException("boom");
+        });
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().status()).isEqualTo(500);
+        assertThat(closed()).isTrue();
+    }
+
+    @Test
+    void closesIdleConnections() throws Exception {
+        start(ECHO, Duration.ofSeconds(1), Duration.ofSeconds(30), Duration.ofSeconds(5));
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        read();
+        long start = System.nanoTime();
+        assertThat(closed()).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isBetween(Duration.ofMillis(500),
+                Duration.ofSeconds(5));
+    }
+
+    @Test
+    void closesConnectionsThatStallMidRequest() throws Exception {
+        start(ECHO, Duration.ofSeconds(60), Duration.ofSeconds(1), Duration.ofSeconds(5));
+        send("GET / HTTP/1.1\r\nHost:");
+        assertThat(closed()).isTrue();
+    }
+
+    @Test
+    void shutdownLetsTheRequestInFlightFinish() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        start(exchange -> {
+            entered.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.respond(200, TEXT, ByteBuffer.wrap("done".getBytes(StandardCharsets.UTF_8)));
+        });
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        var shutdown = server.shutdown();
+        Thread.sleep(100);
+        assertThat(shutdown).isNotDone();
+        release.countDown();
+        var response = read();
+        assertThat(response.body()).isEqualTo("done");
+        assertThat(response.headers()).containsEntry("connection", "close");
+        shutdown.get(5, TimeUnit.SECONDS);
+        assertThat(closed()).isTrue();
+    }
+}

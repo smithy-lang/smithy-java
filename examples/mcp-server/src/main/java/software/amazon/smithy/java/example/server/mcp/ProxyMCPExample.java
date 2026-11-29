@@ -14,12 +14,11 @@ public class ProxyMCPExample {
     public static void main(String[] args) {
 
         var service = EmployeeService.builder()
-                .addGetCodingStatisticsOperation(new GetCodingStatistics())
-                .addGetEmployeeDetailsOperation(new GetEmployeeDetails())
+                .getCodingStatistics(new GetCodingStatistics())
+                .getEmployeeDetails(new GetEmployeeDetails())
                 .build();
         Server server = Server.builder()
-                .numberOfWorkers(10)
-                .endpoints(8080)
+                .listen(8080)
                 .addService(service)
                 .build();
 

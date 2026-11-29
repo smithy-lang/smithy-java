@@ -52,7 +52,7 @@ Each case runs at every rate the rate table has for it, with the id `<case id>@r
 and at every closed-loop connection count, with the id `<case id>@c<connections>`.
 
 A target can list cases it is known not to handle. Such a case is skipped only if its checked call
-fails, and is recorded under `metadata.skipped_cases`. `current-netty` lists none.
+fails, and is recorded under `metadata.skipped_cases`. `smithy-http` lists none.
 
 ## Run
 
@@ -65,7 +65,7 @@ java -Xbatch -jar benchmarks/server-benchmarks/build/libs/smithy-java-server-ben
 | Option | Default | Purpose |
 |---|---|---|
 | `--mode http` | `http` | HTTP/1.1 plaintext. `https`, `h2` and `stub` are not implemented |
-| `--target NAME` | `current-netty` | Server implementation under test |
+| `--target NAME` | `smithy-http` | Server implementation under test |
 | `--protocol NAMES` | all | `rpcv2Cbor`, `restJson1` |
 | `--load MODEL` | `both` | `open`, `closed` or `both` |
 | `--rates RATES` | the rate table | Open loop: requests per second for every case, for experiments |

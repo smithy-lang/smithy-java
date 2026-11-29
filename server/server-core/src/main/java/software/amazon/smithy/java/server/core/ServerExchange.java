@@ -1,0 +1,94 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package software.amazon.smithy.java.server.core;
+
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import software.amazon.smithy.java.http.api.HttpHeaders;
+import software.amazon.smithy.java.http.api.HttpVersion;
+import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.server.ConnectionInfo;
+
+/**
+ * One request and its response, as seen by the service. This is the only interface between the request pipeline and
+ * whatever delivers requests: an HTTP engine, a Lambda adapter or an in-process test transport.
+ *
+ * <h2>Threading</h2>
+ * An exchange is used by one thread at a time. {@link ExchangeHandler#handle} is called on a thread that may block,
+ * and every method here may block.
+ *
+ * <h2>Ownership</h2>
+ * <ul>
+ *     <li>The request head ({@link #method}, {@link #path}, {@link #rawQuery}, {@link #headers}) is immutable and
+ *     valid until the handler returns. Strings obtained from it may be kept.</li>
+ *     <li>A buffer returned by {@link #readBody} belongs to the caller. The transport never reuses or modifies it,
+ *     so values deserialized as views of it stay valid after the exchange ends.</li>
+ *     <li>A stream returned by {@link #bodyStream} is valid until the handler returns.</li>
+ *     <li>Buffers passed to {@code respond} are read before {@code respond} returns and not retained.</li>
+ * </ul>
+ *
+ * <h2>Body</h2>
+ * The transport cannot know whether an operation streams before the request is routed, so the pipeline chooses how
+ * to read the body after routing: {@link #readBody} for a non-streaming input, {@link #bodyStream} for a streaming
+ * one. Only one of the two may be used. A body that is not read is discarded by the transport.
+ *
+ * <h2>Response</h2>
+ * Exactly one {@code respond} method must be called. It commits the response. It returns once the response has been
+ * handed to the transport, or throws if the peer has gone away.
+ */
+public interface ServerExchange {
+
+    String method();
+
+    /** The request path as sent, percent-encoded, without the query string. */
+    String path();
+
+    /** The query string as sent, without the leading {@code ?}, or null if there is none. */
+    String rawQuery();
+
+    HttpHeaders headers();
+
+    HttpVersion version();
+
+    ConnectionInfo connection();
+
+    /** The declared length of the request body: 0 if there is none, -1 if it is not known in advance. */
+    long contentLength();
+
+    /**
+     * Reads the whole request body.
+     *
+     * @param maxBytes largest body to accept
+     * @return the body; empty if there is none. The caller owns it.
+     * @throws ServerHttpException with status 413 if the body is larger than {@code maxBytes}
+     */
+    ByteBuffer readBody(long maxBytes);
+
+    /** The request body as a stream, for streaming inputs. */
+    InputStream bodyStream();
+
+    /**
+     * Commits a complete response.
+     *
+     * @param status status code
+     * @param headers response headers; the transport adds framing headers such as {@code content-length}
+     * @param body response body; may be empty
+     */
+    void respond(int status, HttpHeaders headers, ByteBuffer body);
+
+    /**
+     * Commits a response whose body is streamed. Blocks until the body has been written.
+     */
+    void respond(int status, HttpHeaders headers, DataStream body);
+
+    /** Whether a response has been committed. */
+    boolean isCommitted();
+
+    /** Whether the peer is known to have gone away. */
+    default boolean isCancelled() {
+        return false;
+    }
+}

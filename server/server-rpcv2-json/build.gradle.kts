@@ -14,7 +14,7 @@ dependencies {
     implementation(project(":codecs:json-codec", configuration = "shadow"))
 
     itImplementation(project(":server:server-api"))
-    itImplementation(project(":server:server-netty"))
+    itImplementation(project(":server:server-http"))
     itImplementation(project(":client:client-rpcv2-json"))
 
     // Protocol test dependencies

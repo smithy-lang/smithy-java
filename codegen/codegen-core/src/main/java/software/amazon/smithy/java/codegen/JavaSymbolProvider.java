@@ -339,28 +339,10 @@ public class JavaSymbolProvider implements ShapeVisitor<Symbol>, SymbolProvider 
     public Symbol operationShape(OperationShape operationShape) {
         var baseSymbol = getJavaClassSymbol(operationShape);
         if (modes.contains(CodegenMode.SERVER)) {
-            String stubName = baseSymbol.getName() + "Operation";
-            String asyncStubName = stubName + "Async";
             String operationFieldName = StringUtils.uncapitalize(baseSymbol.getName());
-            var stubSymbol = Symbol.builder()
-                    .name(stubName)
-                    .putProperty(SymbolProperties.IS_PRIMITIVE, false)
-                    .namespace(format("%s.service", packageNamespace), ".")
-                    .declarationFile(
-                            CodegenUtils.getJavaFilePath(packageNamespace, "service", stubName))
-                    .build();
-            var asyncStubSymbol = Symbol.builder()
-                    .name(asyncStubName)
-                    .putProperty(SymbolProperties.IS_PRIMITIVE, false)
-                    .namespace(format("%s.service", packageNamespace), ".")
-                    .declarationFile(
-                            CodegenUtils.getJavaFilePath(packageNamespace, "service", asyncStubName))
-                    .build();
             return baseSymbol.toBuilder()
                     .putProperty(SymbolProperties.IS_PRIMITIVE, false)
                     .putProperty(ServerSymbolProperties.OPERATION_FIELD_NAME, operationFieldName)
-                    .putProperty(ServerSymbolProperties.ASYNC_STUB_OPERATION, asyncStubSymbol)
-                    .putProperty(ServerSymbolProperties.STUB_OPERATION, stubSymbol)
                     .putProperty(ServerSymbolProperties.API_OPERATION, baseSymbol)
                     .build();
         }

@@ -9,15 +9,15 @@ import java.util.UUID;
 import software.amazon.smithy.java.example.etoe.model.CreateOrderInput;
 import software.amazon.smithy.java.example.etoe.model.CreateOrderOutput;
 import software.amazon.smithy.java.example.etoe.model.OrderStatus;
-import software.amazon.smithy.java.example.etoe.service.CreateOrderOperation;
+import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.RequestContext;
 
 /**
  * Create an order for a coffee.
  */
-final class CreateOrder implements CreateOrderOperation {
+final class CreateOrder implements OperationHandler<CreateOrderInput, CreateOrderOutput> {
     @Override
-    public CreateOrderOutput createOrder(CreateOrderInput input, RequestContext context) {
+    public CreateOrderOutput handle(CreateOrderInput input, RequestContext context) {
         var id = UUID.randomUUID();
 
         OrderTracker.putOrder(new Order(id, input.getCoffeeType(), OrderStatus.IN_PROGRESS));

@@ -61,6 +61,7 @@ include(":client:client-metrics-otel")
 // Server
 include(":server:server-api")
 include(":server:server-core")
+include(":server:server-http")
 include(":server:server-netty")
 include(":server:server-rpcv2")
 include(":server:server-rpcv2-cbor")

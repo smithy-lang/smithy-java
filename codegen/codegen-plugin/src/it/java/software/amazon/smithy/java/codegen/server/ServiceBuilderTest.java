@@ -8,10 +8,7 @@ package software.amazon.smithy.java.codegen.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.lang.reflect.InvocationTargetException;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.Test;
 import smithy.java.codegen.server.only.test.model.Beer;
 import smithy.java.codegen.server.only.test.model.EchoInput;
@@ -21,88 +18,91 @@ import smithy.java.codegen.server.only.test.model.GetBeerInput;
 import smithy.java.codegen.server.only.test.model.GetBeerOutput;
 import smithy.java.codegen.server.only.test.model.GetErrorInput;
 import smithy.java.codegen.server.only.test.model.GetErrorOutput;
-import smithy.java.codegen.server.only.test.service.EchoOperation;
-import smithy.java.codegen.server.only.test.service.GetBeerOperationAsync;
-import smithy.java.codegen.server.only.test.service.GetErrorOperationAsync;
 import smithy.java.codegen.server.only.test.service.TestService;
-import software.amazon.smithy.java.core.error.ModeledException;
-import software.amazon.smithy.java.framework.model.InternalFailureException;
-import software.amazon.smithy.java.framework.model.UnknownOperationException;
 import software.amazon.smithy.java.server.Operation;
 import software.amazon.smithy.java.server.RequestContext;
+import software.amazon.smithy.java.server.Service;
 
 public class ServiceBuilderTest {
 
-    private static final class EchoImpl implements EchoOperation {
+    /** One class implements the whole generated service interface. */
+    private static final class TestServiceImpl implements TestService {
         @Override
         public EchoOutput echo(EchoInput input, RequestContext context) {
             var output = input.getValue().toBuilder().echoCount(input.getValue().getEchoCount() + 1).build();
             return EchoOutput.builder().value(output).build();
         }
-    }
 
-    private static final class GetBeerImpl implements GetBeerOperationAsync {
         @Override
-        public CompletableFuture<GetBeerOutput> getBeer(GetBeerInput input, RequestContext context) {
-            return CompletableFuture.completedFuture(
-                    GetBeerOutput.builder()
-                            .value(List.of(Beer.builder().id(input.getId()).name("TestBeer").build()))
-                            .build());
+        public GetBeerOutput getBeer(GetBeerInput input, RequestContext context) {
+            return GetBeerOutput.builder()
+                    .value(List.of(Beer.builder().id(input.getId()).name("TestBeer").build()))
+                    .build();
+        }
+
+        @Override
+        public GetErrorOutput getError(GetErrorInput input, RequestContext context) {
+            throw new IllegalStateException(input.getMessage());
         }
     }
 
-    private static final class GetErrorImpl implements GetErrorOperationAsync {
-        @Override
-        public CompletableFuture<GetErrorOutput> getError(GetErrorInput input, RequestContext context) {
-            Throwable exception;
-            try {
-                Class<?> clazz = Class.forName(input.getExceptionClass());
-                if (ModeledException.class.isAssignableFrom(clazz)) {
-                    Object builderInstance = clazz.getDeclaredMethod("builder").invoke(null);
-                    builderInstance = builderInstance.getClass()
-                            .getMethod("message")
-                            .invoke(builderInstance, input.getMessage());
-                    exception = (Throwable) builderInstance.getClass().getMethod("build").invoke(builderInstance);
-                } else {
-                    exception = (Throwable) clazz.getConstructor().newInstance(input.getMessage());
-                }
-            } catch (ClassNotFoundException
-                    | NoSuchMethodException
-                    | IllegalAccessException
-                    | InvocationTargetException
-                    | InstantiationException e) {
-                exception = InternalFailureException.builder().message("Exception class not found").build();
-            }
-            return CompletableFuture.failedFuture(exception);
-        }
-    }
-
-    private final TestService service = TestService.builder()
-            .addEchoOperation(new EchoImpl())
-            .addGetBeerOperation(new GetBeerImpl())
-            .addGetErrorOperation(new GetErrorImpl())
-            .build();
-
-    @Test
-    void testRouting() throws ExecutionException, InterruptedException {
+    private static void assertRoutes(Service service) {
         Operation<GetBeerInput, GetBeerOutput> getBeer = service.getOperation("GetBeer");
-        assertThat("GetBeer").isEqualTo(getBeer.name());
-        var output = getBeer.asyncFunction().apply(GetBeerInput.builder().id(1).build(), null);
-        assertThat(output.get().getValue())
+        assertThat(getBeer.name()).isEqualTo("GetBeer");
+        var output = getBeer.handler().handle(GetBeerInput.builder().id(1).build(), null);
+        assertThat(output.getValue())
                 .hasSize(1)
                 .containsExactly(Beer.builder().id(1L).name("TestBeer").build());
 
         Operation<EchoInput, EchoOutput> echo = service.getOperation("Echo");
-        assertThat("Echo").isEqualTo(echo.name());
-        var echoOutput = echo.function()
-                .apply(EchoInput.builder().value(EchoPayload.builder().string("A").build()).build(), null);
+        assertThat(echo.name()).isEqualTo("Echo");
+        var echoOutput = echo.handler()
+                .handle(EchoInput.builder().value(EchoPayload.builder().string("A").build()).build(), null);
         assertThat(echoOutput.getValue().getEchoCount()).isEqualTo(1);
         assertThat(echoOutput.getValue().getString()).isEqualTo("A");
+        assertThat(service.getAllOperations()).hasSize(3);
+        assertThat(service.schema()).isSameAs(TestService.$SCHEMA);
+    }
+
+    @Test
+    void createBindsAnImplementationOfTheInterface() {
+        assertRoutes(TestService.create(new TestServiceImpl()));
+    }
+
+    @Test
+    void builderBindsOneHandlerPerOperation() {
+        var impl = new TestServiceImpl();
+        assertRoutes(TestService.builder()
+                .echo(impl::echo)
+                .getBeer((input, context) -> impl.getBeer(input, context))
+                .getError(impl::getError)
+                .build());
+    }
+
+    @Test
+    void buildListsOperationsWithoutAHandler() {
+        assertThatThrownBy(() -> TestService.builder().echo((input, context) -> null).build())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("GetBeer")
+                .hasMessageContaining("GetError")
+                .hasMessageContaining("unimplemented");
+    }
+
+    @Test
+    void unimplementedOperationsFailWhenCalled() {
+        var service = TestService.builder()
+                .echo((input, context) -> null)
+                .unimplemented("GetBeer", "GetError")
+                .build();
+        Operation<GetBeerInput, GetBeerOutput> getBeer = service.getOperation("GetBeer");
+        assertThatThrownBy(() -> getBeer.handler().handle(GetBeerInput.builder().id(1).build(), null))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("GetBeer");
     }
 
     @Test
     void unknownOperation() {
-        assertThatThrownBy(() -> service.getOperation("UnknownOperation"))
-                .isInstanceOf(UnknownOperationException.class);
+        assertThatThrownBy(() -> TestService.create(new TestServiceImpl()).getOperation("UnknownOperation"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

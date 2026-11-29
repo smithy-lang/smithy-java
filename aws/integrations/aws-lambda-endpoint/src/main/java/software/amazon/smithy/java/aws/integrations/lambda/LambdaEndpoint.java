@@ -7,32 +7,24 @@ package software.amazon.smithy.java.aws.integrations.lambda;
 
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestHandler;
-import java.net.URI;
 import java.net.URLEncoder;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
-import java.util.concurrent.ExecutionException;
 import software.amazon.smithy.java.http.api.HttpHeaders;
+import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.http.api.ModifiableHttpHeaders;
+import software.amazon.smithy.java.io.ByteBufferUtils;
 import software.amazon.smithy.java.io.datastream.DataStream;
-import software.amazon.smithy.java.logging.InternalLogger;
-import software.amazon.smithy.java.server.Route;
+import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.io.uri.URLEncoding;
+import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.Service;
-import software.amazon.smithy.java.server.core.Handler;
-import software.amazon.smithy.java.server.core.HandlerAssembler;
-import software.amazon.smithy.java.server.core.HttpJob;
-import software.amazon.smithy.java.server.core.HttpRequest;
-import software.amazon.smithy.java.server.core.HttpResponse;
-import software.amazon.smithy.java.server.core.Orchestrator;
-import software.amazon.smithy.java.server.core.ProtocolResolver;
-import software.amazon.smithy.java.server.core.ServiceMatcher;
-import software.amazon.smithy.java.server.core.ServiceProtocolResolutionRequest;
-import software.amazon.smithy.java.server.core.ServiceProtocolResolutionResult;
-import software.amazon.smithy.java.server.core.SingleThreadOrchestrator;
+import software.amazon.smithy.java.server.core.InProcessExchange;
+import software.amazon.smithy.java.server.core.ServerPipeline;
 import software.amazon.smithy.utils.SmithyUnstableApi;
 
 /**
@@ -46,61 +38,42 @@ import software.amazon.smithy.utils.SmithyUnstableApi;
 @SmithyUnstableApi
 public final class LambdaEndpoint implements RequestHandler<ProxyRequest, ProxyResponse> {
 
-    private static final InternalLogger LOGGER = InternalLogger.getLogger(LambdaEndpoint.class);
-    private static final ServiceLoader<SmithyServiceProvider> LOADER;
-    private static final List<Service> SERVICES;
-    private static final Orchestrator ORCHESTRATOR;
-    private static final ProtocolResolver RESOLVER;
+    private static final ServerPipeline PIPELINE;
 
     static {
-        LOADER = ServiceLoader.load(SmithyServiceProvider.class);
-        SERVICES = LOADER.stream().map(s -> s.get().get()).toList();
-        if (SERVICES.isEmpty()) {
+        List<Service> services = ServiceLoader.load(SmithyServiceProvider.class)
+                .stream()
+                .map(s -> s.get().get())
+                .toList();
+        if (services.isEmpty()) {
             throw new IllegalStateException("At least one service must be provided.");
         }
-        // TODO: Actual multi-service handling (?)
-        ORCHESTRATOR = buildOrchestrator(SERVICES);
-        RESOLVER = buildProtocolResolver(SERVICES);
         // TODO: Add some kind of configuration object
+        var builder = Server.builder();
+        services.forEach(builder::addService);
+        // Requests are authenticated in front of the function (for example by API Gateway), not by the endpoint.
+        PIPELINE = ServerPipeline.create(builder.disableAuthentication().toConfig());
     }
 
     public LambdaEndpoint() {}
 
     @Override
     public ProxyResponse handleRequest(ProxyRequest proxyRequest, Context context) {
-        // TODO: Improve error handling
-        HttpRequest request = getRequest(proxyRequest);
-        HttpJob job = getJob(request, RESOLVER);
-        try {
-            ORCHESTRATOR.enqueue(job).get();
-        } catch (InterruptedException | ExecutionException e) {
-            // TODO: Handle modeled errors (pending error serialization?)
-            LOGGER.error("Job failed: ", e);
-        }
-        ProxyResponse response = getResponse(job.response(), proxyRequest.getIsBase64Encoded());
-        return response;
-    }
-
-    private static Orchestrator buildOrchestrator(List<Service> services) {
-        List<Handler> handlers = new HandlerAssembler().assembleHandlers(services);
-        return new SingleThreadOrchestrator(handlers);
-    }
-
-    private static ProtocolResolver buildProtocolResolver(List<Service> services) {
-        Route route = Route.builder().pathPrefix("/").services(services).build();
-        return new ProtocolResolver(new ServiceMatcher(List.of(route)));
+        // Failures of the request, including modeled errors, are rendered as responses by the pipeline.
+        HttpResponse response = InProcessExchange.call(PIPELINE, getRequest(proxyRequest));
+        return getResponse(response, proxyRequest.getIsBase64Encoded());
     }
 
     private static HttpRequest getRequest(ProxyRequest proxyRequest) {
         String method = proxyRequest.getHttpMethod();
-        String encodedUri = URLEncoder.encode(proxyRequest.getPath(), StandardCharsets.UTF_8);
+        String encodedPath = URLEncoding.encodeUnreserved(proxyRequest.getPath(), true);
         ModifiableHttpHeaders headers = HttpHeaders.ofModifiable();
         if (proxyRequest.getMultiValueHeaders() != null && !proxyRequest.getMultiValueHeaders().isEmpty()) {
             // TODO: handle single-value headers?
             // -- APIGW puts the actual headers in both, but only the latest header per key
             headers.addHeaders(proxyRequest.getMultiValueHeaders());
         }
-        URI uri;
+        String query = null;
         if (proxyRequest.getMultiValueQueryStringParameters() != null && !proxyRequest
                 .getMultiValueQueryStringParameters()
                 .isEmpty()) {
@@ -117,12 +90,13 @@ public final class LambdaEndpoint implements RequestHandler<ProxyRequest, ProxyR
                 }
             }
             encodedParams.setLength(encodedParams.length() - 1);
-            uri = URI.create(encodedUri + "?" + encodedParams);
-        } else {
-            // TODO: handle stage?
-            uri = URI.create(encodedUri);
+            query = encodedParams.toString();
         }
-        HttpRequest request = new HttpRequest(headers, uri, method);
+        // TODO: handle stage?
+        var request = HttpRequest.create()
+                .setMethod(method)
+                .setUri(SmithyUri.of(null, null, -1, encodedPath, query))
+                .setHeaders(headers);
         if (proxyRequest.getBody() != null) {
             // TODO: handle content-type intelligently?
             String contentType = headers.firstValue("content-type");
@@ -133,44 +107,28 @@ public final class LambdaEndpoint implements RequestHandler<ProxyRequest, ProxyR
             } else {
                 bytes = proxyRequest.getBody().getBytes(StandardCharsets.UTF_8);
             }
-            request.setDataStream(DataStream.ofBytes(bytes, contentType));
+            request.setBody(DataStream.ofBytes(bytes, contentType));
         }
         return request;
     }
 
-    private static HttpJob getJob(HttpRequest request, ProtocolResolver resolver) {
-        ServiceProtocolResolutionResult resolutionResult = resolver.resolve(
-                new ServiceProtocolResolutionRequest(request.uri(),
-                        request.headers(),
-                        request.context(),
-                        request.method()));
-        HttpResponse response = new HttpResponse((ModifiableHttpHeaders) request.headers());
-        HttpJob job = new HttpJob(resolutionResult.operation(), resolutionResult.protocol(), request, response);
-        return job;
-    }
-
     private static ProxyResponse getResponse(HttpResponse httpResponse, boolean shouldBase64Encode) {
-        // TODO: Add response headers
         ProxyResponse.Builder builder = ProxyResponse.builder()
                 .multiValueHeaders(httpResponse.headers().map())
-                .statusCode(httpResponse.getStatusCode());
+                .statusCode(httpResponse.statusCode());
 
-        DataStream val = httpResponse.getSerializedValue();
+        DataStream val = httpResponse.body();
         if (val != null) {
-            ByteBuffer buf = val.asByteBuffer();
-            String body;
+            var buf = val.asByteBuffer();
             // TODO: handle base64 encoding better
             if (shouldBase64Encode) {
                 builder.isBase64Encoded(true);
-                // TODO: don't use array(), or determine if we can just *not* use `String` for the body
-                body = Base64.getEncoder().encodeToString(buf.array());
+                builder.body(ByteBufferUtils.base64Encode(buf));
             } else {
-                body = StandardCharsets.UTF_8.decode(buf).toString();
+                builder.body(StandardCharsets.UTF_8.decode(buf).toString());
             }
-            builder.body(body);
         }
 
-        ProxyResponse response = builder.build();
-        return response;
+        return builder.build();
     }
 }

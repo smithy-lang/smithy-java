@@ -46,7 +46,7 @@ class ServerBenchmarkTest {
 
     @BeforeAll
     static void start() throws Exception {
-        target = ServerTarget.create("current-netty");
+        target = ServerTarget.create("smithy-http");
         address = target.start(ServerDataPlaneService.create(CURRENT));
         cborClient = new CaseClient(ServerProtocol.RPC_V2_CBOR, address);
         restClient = new CaseClient(ServerProtocol.REST_JSON_1, address);
@@ -78,7 +78,7 @@ class ServerBenchmarkTest {
             checked++;
         }
         assertThat(checked).isEqualTo(29 - knownFailures.size());
-        assertThat(knownFailures).as("current-netty runs every canonical case").isEmpty();
+        assertThat(knownFailures).as("smithy-http runs every canonical case").isEmpty();
     }
 
     @Test

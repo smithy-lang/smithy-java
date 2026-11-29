@@ -42,7 +42,7 @@ class BirdWatcherServiceTest {
             new EventPublisher(new FakeSnsClient(published), "arn:aws:sns:us-west-2:1:sightings"));
 
     private String report() {
-        return handlers.reportSighting().reportSighting(
+        return handlers.reportSighting(
                 ReportSightingInput.builder()
                         .birdId(BIRD)
                         .sightedAt(Instant.parse("2026-08-05T14:32:00Z"))
@@ -53,7 +53,7 @@ class BirdWatcherServiceTest {
     }
 
     @Test
-    void buildsAServiceFromTheGeneratedInterfaces() {
+    void buildsAServiceFromTheGeneratedInterface() {
         assertThat(BirdWatcherService.create(handlers)).isInstanceOf(Service.class);
     }
 
@@ -61,12 +61,10 @@ class BirdWatcherServiceTest {
     void reportingASightingStoresItAndPublishesAnEvent() {
         String id = report();
 
-        assertThat(handlers.getSighting()
-                .getSighting(GetSightingInput.builder().sightingId(id).build(), null)
+        assertThat(handlers.getSighting(GetSightingInput.builder().sightingId(id).build(), null)
                 .getBirdId())
                 .isEqualTo(BIRD);
-        assertThat(handlers.listSightings()
-                .listSightings(ListSightingsInput.builder().build(), null)
+        assertThat(handlers.listSightings(ListSightingsInput.builder().build(), null)
                 .getSightings())
                 .hasSize(1);
 
@@ -81,14 +79,12 @@ class BirdWatcherServiceTest {
         String id = report();
         published.clear();
 
-        handlers.withdrawSighting()
-                .withdrawSighting(WithdrawSightingInput.builder().sightingId(id).build(), null);
+        handlers.withdrawSighting(WithdrawSightingInput.builder().sightingId(id).build(), null);
 
         assertThat(decode(SightingWithdrawn.builder()).getSightingId()).isEqualTo(id);
 
         // Gone. Subscribers learn about it from the event.
-        assertThatThrownBy(() -> handlers.getSighting()
-                .getSighting(GetSightingInput.builder().sightingId(id).build(), null))
+        assertThatThrownBy(() -> handlers.getSighting(GetSightingInput.builder().sightingId(id).build(), null))
                 .isInstanceOf(SightingNotFound.class);
     }
 

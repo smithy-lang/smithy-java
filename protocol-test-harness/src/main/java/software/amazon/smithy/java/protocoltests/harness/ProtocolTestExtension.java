@@ -31,6 +31,7 @@ import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.schema.ShapeBuilder;
 import software.amazon.smithy.java.logging.InternalLogger;
+import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.model.Model;
@@ -139,32 +140,26 @@ public final class ProtocolTestExtension implements BeforeAllCallback, AfterAllC
                                 serviceId.getNamespace(),
                                 serviceId.getName(),
                                 Set.of(CodegenMode.SERVER)));
-                Map<Class<?>, MockOperation> mockOperationMap = new HashMap<>();
+                Map<String, MockOperation> mockOperationMap = new HashMap<>();
                 var serverTestOperations = new ArrayList<ServerTestOperation>();
                 for (var testOperation : testOperations) {
                     var operationShape = serviceModel.expectShape(testOperation.id());
-                    var operationClassName = symbolProvider.toSymbol(operationShape)
-                            .expectProperty(ServerSymbolProperties.STUB_OPERATION)
-                            .toString();
-                    var operationClass = Class.forName(operationClassName);
-                    MockOperation mockOperation = new MockOperation(operationClass);
-                    mockOperationMap.put(operationClass, mockOperation);
+                    var methodName = symbolProvider.toSymbol(operationShape)
+                            .expectProperty(ServerSymbolProperties.OPERATION_FIELD_NAME);
+                    MockOperation mockOperation = new MockOperation();
+                    mockOperationMap.put(methodName, mockOperation);
                     serverTestOperations.add(new ServerTestOperation(testOperation, mockOperation));
                 }
                 Class<?> serviceClass = Class.forName(symbolProvider.toSymbol(service).toString());
                 Object builder = serviceClass.getDeclaredMethod("builder").invoke(null);
-                Class<?> builderStageClass = serviceClass.getDeclaredMethod("builder").getReturnType();
-                while (!builderStageClass.getSimpleName().endsWith("BuildStage")) {
-                    var addMethod = Arrays.stream(builderStageClass.getDeclaredMethods())
-                            .filter(m -> m.getParameterCount() == 1)
-                            .filter(m -> mockOperationMap.containsKey(m.getParameterTypes()[0]))
-                            .findFirst()
-                            .orElseThrow();
-                    addMethod.invoke(builder, mockOperationMap.get(addMethod.getParameterTypes()[0]).getMock());
-                    builderStageClass = addMethod.getReturnType();
+                // Every operation needs a handler; operations without tests get a mock that is never configured.
+                for (var method : builder.getClass().getDeclaredMethods()) {
+                    if (method.getParameterCount() == 1 && method.getParameterTypes()[0] == OperationHandler.class) {
+                        var mock = mockOperationMap.get(method.getName());
+                        method.invoke(builder, mock != null ? mock : new MockOperation());
+                    }
                 }
-
-                Service createdService = (Service) builderStageClass.getMethod("build").invoke(builder);
+                Service createdService = (Service) builder.getClass().getMethod("build").invoke(builder);
 
                 var endpoint = URI.create("http://localhost:" + getFreePort());
 
@@ -179,6 +174,8 @@ public final class ProtocolTestExtension implements BeforeAllCallback, AfterAllC
                 var server = Server.builder()
                         .endpoints(endpoint)
                         .addService(createdService)
+                        .additionalProtocols(ProtocolTestProtocolProvider.ID)
+                        .disableAuthentication()
                         .build();
                 server.start();
                 afterAll = () -> {

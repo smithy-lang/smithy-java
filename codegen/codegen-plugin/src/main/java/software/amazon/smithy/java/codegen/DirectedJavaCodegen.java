@@ -39,7 +39,6 @@ import software.amazon.smithy.java.codegen.generators.ServiceExceptionGenerator;
 import software.amazon.smithy.java.codegen.generators.SharedSerdeGenerator;
 import software.amazon.smithy.java.codegen.generators.StructureGenerator;
 import software.amazon.smithy.java.codegen.generators.UnionGenerator;
-import software.amazon.smithy.java.codegen.server.generators.OperationInterfaceGenerator;
 import software.amazon.smithy.java.codegen.server.generators.ServiceGenerator;
 import software.amazon.smithy.model.knowledge.TopDownIndex;
 import software.amazon.smithy.model.shapes.ShapeId;
@@ -145,9 +144,6 @@ final class DirectedJavaCodegen
         // the wrong service.
         if (notBoundToPrimaryService(directive)) {
             return;
-        }
-        if (modes.contains(CodegenMode.SERVER)) {
-            new OperationInterfaceGenerator().accept(directive);
         }
         new OperationGenerator().accept(directive);
     }

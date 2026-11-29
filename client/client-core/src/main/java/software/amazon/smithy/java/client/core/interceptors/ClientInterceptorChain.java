@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.List;
 import software.amazon.smithy.java.client.core.ClientConfig;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
+import software.amazon.smithy.java.core.util.MethodOverrides;
 import software.amazon.smithy.java.logging.InternalLogger;
 
 final class ClientInterceptorChain implements ClientInterceptor {
@@ -133,12 +134,7 @@ final class ClientInterceptorChain implements ClientInterceptor {
     }
 
     private static boolean overrides(Class<?> type, Method hook) {
-        try {
-            return type.getMethod(hook.getName(), hook.getParameterTypes())
-                    .getDeclaringClass() != ClientInterceptor.class;
-        } catch (NoSuchMethodException e) {
-            throw new IllegalStateException(type.getName() + " has no " + hook.getName(), e);
-        }
+        return MethodOverrides.overrides(type, ClientInterceptor.class, hook);
     }
 
     private static ClientInterceptor[] overriding(ClientInterceptor[] all, long[] overrides, Hook hook) {

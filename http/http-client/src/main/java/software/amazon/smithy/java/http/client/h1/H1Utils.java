@@ -7,6 +7,7 @@ package software.amazon.smithy.java.http.client.h1;
 
 import java.nio.charset.StandardCharsets;
 import software.amazon.smithy.java.http.api.HeaderName;
+import software.amazon.smithy.java.http.api.Http1Syntax;
 import software.amazon.smithy.java.http.api.ModifiableHttpHeaders;
 
 /**
@@ -63,7 +64,7 @@ final class H1Utils {
 
     static int headerValueStart(byte[] buf, int colon, int len) {
         int valueStart = colon + 1;
-        while (valueStart < len && isOWS(buf[valueStart])) {
+        while (valueStart < len && Http1Syntax.isOws(buf[valueStart])) {
             valueStart++;
         }
         return valueStart;
@@ -71,16 +72,10 @@ final class H1Utils {
 
     static int headerValueEnd(byte[] buf, int valueStart, int len) {
         int valueEnd = len;
-        while (valueEnd > valueStart && isOWS(buf[valueEnd - 1])) {
+        while (valueEnd > valueStart && Http1Syntax.isOws(buf[valueEnd - 1])) {
             valueEnd--;
         }
         return valueEnd;
     }
 
-    /**
-     * Check if byte is optional whitespace (OWS) per RFC 9110: SP or HTAB.
-     */
-    private static boolean isOWS(byte b) {
-        return b == ' ' || b == '\t';
-    }
 }

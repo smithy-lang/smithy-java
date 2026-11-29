@@ -17,7 +17,7 @@ import software.amazon.smithy.java.server.Service;
  */
 interface ServerTarget extends AutoCloseable {
 
-    /** The name recorded in results, such as {@code current-netty}. */
+    /** The name recorded in results, such as {@code smithy-http}. */
     String name();
 
     String description();
@@ -37,9 +37,11 @@ interface ServerTarget extends AutoCloseable {
     void close() throws Exception;
 
     static ServerTarget create(String name) {
-        if (CurrentNettyTarget.NAME.equals(name)) {
-            return new CurrentNettyTarget();
-        }
-        throw new IllegalArgumentException("Unknown target '" + name + "'. Expected: " + CurrentNettyTarget.NAME);
+        return switch (name) {
+            case EngineTarget.SMITHY_HTTP -> new EngineTarget(EngineTarget.SMITHY_HTTP, "smithy");
+            case EngineTarget.NETTY -> new EngineTarget(EngineTarget.NETTY, "netty");
+            default -> throw new IllegalArgumentException("Unknown target '" + name + "'. Expected: "
+                    + EngineTarget.SMITHY_HTTP + ", " + EngineTarget.NETTY);
+        };
     }
 }

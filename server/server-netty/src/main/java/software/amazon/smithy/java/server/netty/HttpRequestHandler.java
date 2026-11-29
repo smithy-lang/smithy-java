@@ -5,111 +5,164 @@
 
 package software.amazon.smithy.java.server.netty;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
-import io.netty.channel.Channel;
-import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.HttpContent;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
-import java.io.ByteArrayOutputStream;
-import java.net.URI;
-import software.amazon.smithy.java.framework.model.UnknownOperationException;
-import software.amazon.smithy.java.http.api.HttpHeaders;
-import software.amazon.smithy.java.io.datastream.DataStream;
-import software.amazon.smithy.java.server.core.CorsHeaders;
-import software.amazon.smithy.java.server.core.HttpJob;
-import software.amazon.smithy.java.server.core.HttpResponse;
-import software.amazon.smithy.java.server.core.Orchestrator;
-import software.amazon.smithy.java.server.core.ProtocolResolver;
-import software.amazon.smithy.java.server.core.ServiceProtocolResolutionRequest;
+import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.util.ReferenceCountUtil;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.concurrent.Executor;
+import software.amazon.smithy.java.logging.InternalLogger;
+import software.amazon.smithy.java.server.ServerConfig;
+import software.amazon.smithy.java.server.core.ExchangeHandler;
 
-final class HttpRequestHandler extends ChannelDuplexHandler {
+/**
+ * Collects each request and its body on the event loop, then runs the pipeline for it on a virtual thread.
+ * Requests on one connection are handled one at a time, in order, so responses cannot overtake each other.
+ */
+final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
 
-    private final Orchestrator orchestrator;
-    private final ProtocolResolver resolver;
-    private HttpJob job;
-    private ByteArrayOutputStream bodyAccumulator;
+    private static final InternalLogger LOGGER = InternalLogger.getLogger(HttpRequestHandler.class);
+    private static final int PREALLOCATION_CAP = 64 * 1024;
 
-    HttpRequestHandler(Orchestrator orchestrator, ProtocolResolver resolver) {
-        this.orchestrator = orchestrator;
-        this.resolver = resolver;
+    private final NettyServer server;
+    private final ExchangeHandler handler;
+    private final Executor executor;
+    private final long maxBodyBytes;
+
+    // Event-loop state.
+    private HttpRequest head;
+    private byte[] body;
+    private int bodyLength;
+    private boolean discarding;
+    private boolean running;
+    private final ArrayDeque<NettyExchange> pending = new ArrayDeque<>(2);
+
+    HttpRequestHandler(NettyServer server, ExchangeHandler handler, Executor executor, ServerConfig config) {
+        this.server = server;
+        this.handler = handler;
+        this.executor = executor;
+        this.maxBodyBytes = config.maxRequestBodyBytes();
     }
 
     @Override
-    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-        Channel channel = ctx.channel();
-        if (msg instanceof HttpRequest httpRequest) {
-            URI uri = URI.create(httpRequest.uri());
-            HttpHeaders requestHeaders = new NettyHttpHeaders(httpRequest.headers());
-
-            software.amazon.smithy.java.server.core.HttpRequest request =
-                    new software.amazon.smithy.java.server.core.HttpRequest(
-                            requestHeaders,
-                            uri,
-                            httpRequest.method().name());
-
-            try {
-                var resolutionResult = resolver.resolve(
-                        new ServiceProtocolResolutionRequest(uri, requestHeaders, request.context(), request.method()));
-                var response = new HttpResponse(new NettyHttpHeaders());
-                this.job = new HttpJob(resolutionResult.operation(), resolutionResult.protocol(), request, response);
-                this.bodyAccumulator = new ByteArrayOutputStream();
-            } catch (UnknownOperationException e) {
-                var response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.NOT_FOUND);
-                ctx.writeAndFlush(response);
-                channel.close();
-                reset(channel);
-            }
-        } else if (msg instanceof HttpContent content) {
-            // if the job is null, we either failed to select a protocol or prepare the job. in either case,
-            // swallow the remaining request payload.
-            // TODO: set a max swallow size and just terminate the connection if there's too much to read
-            if (job == null) {
-                content.release();
-                return;
-            }
-
-            boolean isLast = content instanceof LastHttpContent;
-            content.content().readBytes(bodyAccumulator, content.content().readableBytes());
-            content.release();
-            if (isLast) {
-                job.request()
-                        .setDataStream(
-                                DataStream.ofBytes(bodyAccumulator.toByteArray(),
-                                        job.request().headers().contentType()));
-                orchestrator.enqueue(job).whenCompleteAsync((r, t) -> writeResponse(channel, job), channel.eventLoop());
-            }
-
-        }
-    }
-
-    private void reset(Channel channel) {
-        this.job = null;
-    }
-
-    private void writeResponse(Channel channel, HttpJob job) {
-        var serializedValue = job.response().getSerializedValue();
-        DefaultFullHttpResponse response = null;
+    public void channelRead(ChannelHandlerContext ctx, Object msg) {
         try {
-            response = new DefaultFullHttpResponse(
-                    HttpVersion.HTTP_1_1,
-                    HttpResponseStatus.valueOf(job.response().getStatusCode()),
-                    Unpooled.wrappedBuffer(serializedValue.asByteBuffer()));
-            CorsHeaders.addCorsHeaders(job);
-            response.headers().set(((NettyHttpHeaders) job.response().headers()).getNettyHeaders());
-            response.headers().set("content-length", serializedValue.contentLength());
-            if (serializedValue.contentType() != null) {
-                response.headers().set("content-type", serializedValue.contentType());
+            if (msg instanceof HttpRequest request) {
+                if (request.decoderResult().isFailure()) {
+                    reject(ctx, HttpResponseStatus.BAD_REQUEST);
+                    return;
+                }
+                long length = HttpUtil.getContentLength(request, -1L);
+                if (length > maxBodyBytes) {
+                    reject(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
+                    return;
+                }
+                if (HttpUtil.is100ContinueExpected(request)) {
+                    ctx.writeAndFlush(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE));
+                }
+                head = request;
+                body = new byte[(int) Math.min(Math.max(length, 0), PREALLOCATION_CAP)];
+                bodyLength = 0;
             }
-        } catch (Throwable e) {
-            response = new DefaultFullHttpResponse(
-                    HttpVersion.HTTP_1_1,
-                    HttpResponseStatus.INTERNAL_SERVER_ERROR);
+            if (msg instanceof HttpContent content) {
+                if (head == null || discarding) {
+                    return;
+                }
+                ByteBuf buf = content.content();
+                int readable = buf.readableBytes();
+                if (readable > 0) {
+                    if ((long) bodyLength + readable > maxBodyBytes) {
+                        reject(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
+                        return;
+                    }
+                    if (bodyLength + readable > body.length) {
+                        body = Arrays.copyOf(body, Math.max(bodyLength + readable, body.length * 2));
+                    }
+                    buf.readBytes(body, bodyLength, readable);
+                    bodyLength += readable;
+                }
+                if (content instanceof LastHttpContent) {
+                    // The array belongs to the request from here on: it is never reused.
+                    var exchange = new NettyExchange(this, ctx, head, body, bodyLength);
+                    head = null;
+                    body = null;
+                    if (running) {
+                        pending.add(exchange);
+                    } else {
+                        running = true;
+                        dispatch(exchange);
+                    }
+                }
+            }
+        } finally {
+            ReferenceCountUtil.release(msg);
         }
-        channel.writeAndFlush(response);
+    }
+
+    private void dispatch(NettyExchange exchange) {
+        executor.execute(() -> {
+            try {
+                handler.handle(exchange);
+            } catch (Throwable t) {
+                LOGGER.error("Request handling failed", t);
+            }
+            if (!exchange.isCommitted()) {
+                exchange.fail();
+            }
+        });
+    }
+
+    /** Called on the event loop when an exchange's response has been written. */
+    void exchangeDone(ChannelHandlerContext ctx, boolean keepAlive) {
+        if (!keepAlive || server.draining) {
+            ctx.close();
+            return;
+        }
+        var next = pending.poll();
+        if (next != null) {
+            dispatch(next);
+        } else {
+            running = false;
+        }
+    }
+
+    boolean draining() {
+        return server.draining;
+    }
+
+    private void reject(ChannelHandlerContext ctx, HttpResponseStatus status) {
+        discarding = true;
+        var response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, Unpooled.EMPTY_BUFFER);
+        response.headers().set(HttpHeaderNames.CONTENT_LENGTH, 0);
+        response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+        ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
+        if (event instanceof IdleStateEvent && !running) {
+            ctx.close();
+        } else {
+            ctx.fireUserEventTriggered(event);
+        }
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        LOGGER.debug("Connection failed", cause);
+        ctx.close();
     }
 }
