@@ -112,7 +112,12 @@ public final class InProcessExchange implements ServerExchange {
 
     @Override
     public void respond(int status, HttpHeaders headers, ByteBuffer body) {
-        respond(status, headers, DataStream.ofByteBuffer(body, headers.contentType()));
+        // The caller may reuse its buffer once this returns, and the response outlives the call.
+        byte[] copy = new byte[body == null ? 0 : body.remaining()];
+        if (body != null) {
+            body.get(body.position(), copy);
+        }
+        respond(status, headers, DataStream.ofBytes(copy, headers.contentType()));
     }
 
     @Override

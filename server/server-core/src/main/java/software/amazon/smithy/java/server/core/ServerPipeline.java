@@ -209,8 +209,9 @@ public final class ServerPipeline implements ExchangeHandler {
                 : interceptorSets.computeIfAbsent(applicable, InterceptorSet::new);
 
         var schemes = api.effectiveAuthSchemes();
-        boolean anonymousAllowed =
-                schemes.isEmpty() || schemes.contains(NO_AUTH) || api.schema().hasTrait(OPTIONAL_AUTH);
+        // The model itself says the operation needs no credentials.
+        boolean unauthenticated = schemes.isEmpty() || schemes.contains(NO_AUTH);
+        boolean anonymousAllowed = unauthenticated || api.schema().hasTrait(OPTIONAL_AUTH);
         var selected = new ArrayList<Authenticator>();
         if (!config.authenticationDisabled()) {
             for (var scheme : schemes) {
@@ -219,7 +220,9 @@ public final class ServerPipeline implements ExchangeHandler {
                     selected.add(authenticator);
                 }
             }
-            if (selected.isEmpty() && !anonymousAllowed) {
+            // Optional auth still needs an authenticator: credentials that are presented must be verified, not
+            // ignored, or a request with bad credentials would run as anonymous.
+            if (selected.isEmpty() && !unauthenticated) {
                 missingAuth.add(api.schema().id() + " " + schemes);
             }
         } else {
@@ -255,7 +258,6 @@ public final class ServerPipeline implements ExchangeHandler {
     public void handle(ServerExchange exchange) {
         var call = new ServerCall(this, exchange, timed ? System.nanoTime() : 0);
         OperationPlan<?, ?> plan;
-        boolean admitted = false;
         try {
             var early = serverInterceptors;
             if ((early.mask & (Hook.READ_BEFORE_EXECUTION.bit | Hook.MODIFY_BEFORE_ROUTING.bit)) != 0) {
@@ -265,16 +267,6 @@ public final class ServerPipeline implements ExchangeHandler {
             if (timed) {
                 call.routedNanos = System.nanoTime();
             }
-            if (inFlight != null) {
-                if (inFlight.incrementAndGet() > maxConcurrentRequests) {
-                    inFlight.decrementAndGet();
-                    throw ThrottlingException.builder()
-                            .withoutStackTrace()
-                            .message("Too many concurrent requests")
-                            .build();
-                }
-                admitted = true;
-            }
         } catch (Throwable t) {
             failBeforeOperation(call, t);
             return;
@@ -282,9 +274,15 @@ public final class ServerPipeline implements ExchangeHandler {
         try {
             execute(plan, call);
         } finally {
-            if (admitted) {
-                inFlight.decrementAndGet();
-            }
+            // Normally released when the exchange terminates; this covers a failure nothing else caught.
+            releasePermit(call);
+        }
+    }
+
+    private void releasePermit(ServerCall call) {
+        if (call.admitted) {
+            call.admitted = false;
+            inFlight.decrementAndGet();
         }
     }
 
@@ -318,14 +316,13 @@ public final class ServerPipeline implements ExchangeHandler {
         throw new ServerHttpException(404, "No operation matches the request");
     }
 
-    /** A failure with no operation: before routing, during it, or at admission. */
+    /** A failure with no operation: before routing or during it. */
     private void failBeforeOperation(ServerCall call, Throwable error) {
         try {
             renderError(null, call, error);
         } catch (Throwable t) {
             renderMinimalFailure(null, call, t);
         }
-        // Admission failures have a plan, but the request never entered the operation: use the server-wide hooks.
         finish(serverInterceptors, call, null, null, error);
     }
 
@@ -338,8 +335,19 @@ public final class ServerPipeline implements ExchangeHandler {
         I input = null;
         O output = null;
         Throwable error = null;
-        boolean invoked = false;
         try {
+            // Admission. A rejected request is routed, so it fails through the operation's own hooks.
+            if (inFlight != null) {
+                if (inFlight.incrementAndGet() > maxConcurrentRequests) {
+                    inFlight.decrementAndGet();
+                    throw ThrottlingException.builder()
+                            .withoutStackTrace()
+                            .message("Too many concurrent requests")
+                            .build();
+                }
+                call.admitted = true;
+            }
+
             if (mask != 0 && interceptors.has(Hook.READ_AFTER_ROUTING)) {
                 var hook = operationHook(plan, call);
                 for (var interceptor : interceptors.of(Hook.READ_AFTER_ROUTING)) {
@@ -362,7 +370,16 @@ public final class ServerPipeline implements ExchangeHandler {
                 }
             }
 
-            input = plan.protocol.deserializeInput(plan, call);
+            try {
+                input = plan.protocol.deserializeInput(plan, call);
+            } catch (SerializationException e) {
+                // Only a failure to parse the request is the caller's fault. The same exception type thrown later,
+                // by a handler or a hook, is an internal failure and must not reach the caller.
+                throw MalformedRequestException.builder()
+                        .withoutStackTrace()
+                        .message(e.getMessage())
+                        .build();
+            }
 
             if ((mask & INPUT_HOOKS_BEFORE_VALIDATION) != 0) {
                 input = beforeValidation(plan, call, input);
@@ -380,8 +397,8 @@ public final class ServerPipeline implements ExchangeHandler {
                 afterValidation(plan, call, input);
             }
 
-            invoked = true;
             if ((mask & InterceptorSet.INTERCEPT_CALL) == 0) {
+                call.handlerInvoked = true;
                 output = plan.handler.handle(input, call);
             } else {
                 output = new CallChain<>(plan, call, interceptors.wrappers).proceed(input);
@@ -403,7 +420,7 @@ public final class ServerPipeline implements ExchangeHandler {
                     call,
                     input,
                     error == null ? Outcome.success(output) : Outcome.failure(error),
-                    invoked);
+                    call.handlerInvoked);
             output = outcome.output();
             error = outcome.error();
         }
@@ -452,9 +469,10 @@ public final class ServerPipeline implements ExchangeHandler {
             }
         }
         Identity identity = null;
+        var request = plan.authenticators.length == 0 ? null : call.authenticationRequest();
         for (var authenticator : plan.authenticators) {
             try {
-                identity = authenticator.authenticate(call);
+                identity = authenticator.authenticate(request);
             } catch (ModeledException e) {
                 throw e;
             } catch (RuntimeException e) {
@@ -610,11 +628,6 @@ public final class ServerPipeline implements ExchangeHandler {
                 return modeled;
             }
             LOGGER.error("The handler threw {}, which is not an error of the operation", id, error);
-        } else if (error instanceof SerializationException) {
-            return MalformedRequestException.builder()
-                    .withoutStackTrace()
-                    .message(error.getMessage())
-                    .build();
         } else {
             LOGGER.error("Request failed with an unmodeled error", error);
         }
@@ -654,7 +667,6 @@ public final class ServerPipeline implements ExchangeHandler {
         long mask = interceptors.mask;
         ResponseHook<I, O, HttpRequest, HttpResponse> hook = null;
         Throwable transmitError = null;
-        boolean complete = false;
         var exchange = call.exchange();
         try {
             if (plan != null && plan.cors) {
@@ -670,7 +682,6 @@ public final class ServerPipeline implements ExchangeHandler {
             } else {
                 exchange.respond(call.status, call.responseHeaders, call.responseBody);
             }
-            complete = true;
         } catch (Throwable t) {
             transmitError = t;
             if (!exchange.isCommitted()) {
@@ -685,7 +696,6 @@ public final class ServerPipeline implements ExchangeHandler {
                 LOGGER.debug("The response could not be completed", t);
             }
         }
-        long transmittedNanos = timed ? System.nanoTime() : 0;
 
         if (hook != null) {
             for (var interceptor : interceptors.of(Hook.READ_AFTER_TRANSMIT)) {
@@ -697,13 +707,34 @@ public final class ServerPipeline implements ExchangeHandler {
             }
         }
 
+        // Terminate the exchange: the rest of the request body is discarded, the response is on the wire or has
+        // failed, and the permit is free. Only then is the request reported as complete, and only if something
+        // is listening does the transport have to wait for the write.
+        boolean reported = (mask & Hook.READ_AFTER_EXECUTION.bit) != 0 || observers.length != 0;
+        boolean complete = false;
+        try {
+            complete = exchange.terminate(reported) && transmitError == null;
+        } catch (Throwable t) {
+            LOGGER.debug("Could not terminate the exchange", t);
+            if (transmitError == null) {
+                transmitError = t;
+            }
+        }
+        releasePermit(call);
+        if (!reported) {
+            return;
+        }
+        long endNanos = timed ? System.nanoTime() : 0;
         Throwable error = failure != null ? failure : transmitError;
+        // A snapshot with no reference to the exchange, its buffers or the connection.
+        var context = new CompletedContext(call);
+        int status = exchange.isCommitted() ? call.status : 0;
         if ((mask & Hook.READ_AFTER_EXECUTION.bit) != 0) {
             var completion = new CompletionHook(
-                    call,
+                    context,
                     plan == null ? null : plan.apiOperation(),
                     call.protocol == null ? null : call.protocol.id(),
-                    exchange.isCommitted() ? call.status : 0,
+                    status,
                     error,
                     complete);
             for (var interceptor : interceptors.of(Hook.READ_AFTER_EXECUTION)) {
@@ -715,7 +746,7 @@ public final class ServerPipeline implements ExchangeHandler {
             }
         }
         if (observers.length != 0) {
-            observe(call, plan, failure, transmitError, transmittedNanos);
+            observe(call, context, plan, status, failure, transmitError, endNanos);
         }
     }
 
@@ -743,8 +774,13 @@ public final class ServerPipeline implements ExchangeHandler {
                 input,
                 outcome,
                 response);
+        boolean failed = !outcome.isSuccess();
         for (var interceptor : interceptors.of(Hook.READ_AFTER_SERIALIZATION)) {
-            interceptor.readAfterSerialization(hook);
+            try {
+                interceptor.readAfterSerialization(hook);
+            } catch (Throwable t) {
+                responseReadHookFailed("readAfterSerialization", interceptor, failed, t);
+            }
         }
         for (var interceptor : interceptors.of(Hook.MODIFY_BEFORE_TRANSMIT)) {
             response = interceptor.modifyBeforeTransmit(hook.withResponse(response));
@@ -773,17 +809,48 @@ public final class ServerPipeline implements ExchangeHandler {
             }
         }
         for (var interceptor : interceptors.of(Hook.READ_BEFORE_TRANSMIT)) {
-            interceptor.readBeforeTransmit(hook);
+            try {
+                interceptor.readBeforeTransmit(hook);
+            } catch (Throwable t) {
+                responseReadHookFailed("readBeforeTransmit", interceptor, failed, t);
+            }
         }
         return hook;
     }
 
+    /**
+     * A response read hook threw. If the request had already failed, its error response stands and the hook's
+     * failure is only logged; otherwise the hook's failure fails the request.
+     */
+    private static void responseReadHookFailed(
+            String hook,
+            ServerInterceptor interceptor,
+            boolean alreadyFailed,
+            Throwable thrown
+    ) {
+        if (!alreadyFailed) {
+            if (thrown instanceof RuntimeException e) {
+                throw e;
+            }
+            if (thrown instanceof Error e) {
+                throw e;
+            }
+            throw new IllegalStateException(thrown);
+        }
+        LOGGER.warn("{}.{} failed after the request had already failed; keeping the first failure",
+                interceptor.getClass().getName(),
+                hook,
+                thrown);
+    }
+
     private void observe(
             ServerCall call,
+            CompletedContext context,
             OperationPlan<?, ?> plan,
+            int status,
             Throwable failure,
             Throwable transmitError,
-            long transmittedNanos
+            long endNanos
     ) {
         long start = call.startNanos;
         long routed = call.routedNanos == 0 ? start : call.routedNanos;
@@ -793,19 +860,19 @@ public final class ServerPipeline implements ExchangeHandler {
         long serialized = call.serializedNanos == 0 ? invoked : call.serializedNanos;
         Throwable error = failure != null ? failure : transmitError;
         var record = new RequestRecord(
-                call,
+                context,
                 plan == null ? null : plan.apiOperation(),
                 call.protocol == null ? null : call.protocol.id(),
                 classify(plan, failure, transmitError),
                 error,
-                call.exchange().isCommitted() ? call.status : 0,
+                status,
                 routed - start,
                 authenticated - routed,
                 deserialized - authenticated,
                 invoked - deserialized,
                 serialized - invoked,
-                transmittedNanos - serialized,
-                transmittedNanos - start);
+                endNanos - serialized,
+                endNanos - start);
         for (var observer : observers) {
             try {
                 observer.onRequest(record);
@@ -821,9 +888,6 @@ public final class ServerPipeline implements ExchangeHandler {
         }
         if (error instanceof ServerHttpException http) {
             return http.statusCode() < 500 ? RequestOutcome.CLIENT_ERROR : RequestOutcome.FRAMEWORK_FAILURE;
-        }
-        if (error instanceof SerializationException) {
-            return RequestOutcome.CLIENT_ERROR;
         }
         if (error instanceof ModeledException modeled && !(error instanceof InternalFailureException)) {
             var id = modeled.schema().id();
@@ -887,6 +951,7 @@ public final class ServerPipeline implements ExchangeHandler {
             }
             next = index + 1;
             if (index == wrappers.length) {
+                call.handlerInvoked = true;
                 return plan.handler.handle(input, call);
             }
             var hook = new InputHook<>(call, call.httpRequest(), plan.apiOperation(), plan.protocolId(), input);

@@ -25,7 +25,8 @@ import software.amazon.smithy.utils.SmithyInternalApi;
  * <p>Subclasses provide the codec, media type and protocol id that distinguish the wire format (CBOR or JSON).
  * Claiming, routing, deserialization and serialization are handled here.
  *
- * <p>A request is claimed on its {@code smithy-protocol} header. Routing is one map lookup on the request path:
+ * <p>A request is claimed on its {@code smithy-protocol} header alone; one with the wrong method or an unknown
+ * path is this protocol's to reject. Routing is one map lookup on the request path:
  * every path the protocol accepts for an operation is computed when the protocol is created.
  */
 @SmithyInternalApi
@@ -83,12 +84,15 @@ public abstract class AbstractRpcV2ServerProtocol implements ServerProtocol {
 
     @Override
     public final boolean claim(ServerCall call) {
-        return smithyProtocolValue.equals(call.headers().firstValue(HeaderName.SMITHY_PROTOCOL))
-                && "POST".equals(call.method());
+        // The header alone decides: a request that carries it is never left for another protocol to claim.
+        return smithyProtocolValue.equals(call.headers().firstValue(HeaderName.SMITHY_PROTOCOL));
     }
 
     @Override
     public final OperationPlan<?, ?> route(ServerCall call) {
+        if (!"POST".equals(call.method())) {
+            return null;
+        }
         String path = call.path();
         var plan = plansByPath.get(path);
         if (plan == null) {

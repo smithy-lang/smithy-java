@@ -43,7 +43,7 @@ final class RequestBodyStream implements DataStream {
 
     @Override
     public ByteBuffer asByteBuffer() {
-        return call.body();
+        return call.readOnlyBody();
     }
 
     @Override

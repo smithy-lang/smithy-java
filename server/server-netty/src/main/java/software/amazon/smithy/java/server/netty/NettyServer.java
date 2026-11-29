@@ -42,6 +42,10 @@ import software.amazon.smithy.java.server.core.ExchangeHandler;
  *
  * <p>Request bodies are buffered whole before the pipeline sees them, so a streaming input is limited by the
  * server's body limit on this engine.
+ *
+ * <p>Timeouts are coarser than on the built-in engine: a connection is closed when nothing has been read or
+ * written for the idle timeout, which also bounds a request head that stalls and a response the peer stops
+ * reading. The separate head-read timeout is not applied.
  */
 final class NettyServer implements Server {
 

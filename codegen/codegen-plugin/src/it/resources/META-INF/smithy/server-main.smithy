@@ -8,7 +8,38 @@ service TestService {
         GetBeer
         Echo,
         GetError
+        // Names that collide with identifiers the generated builder uses internally.
+        EchoHandler
+        Missing
+        Unimplemented
     ]
+}
+
+operation EchoHandler {
+    input := {
+        value: EchoPayload
+    }
+    output := {
+        value: EchoPayload
+    }
+}
+
+operation Missing {
+    input := {
+        value: EchoPayload
+    }
+    output := {
+        value: EchoPayload
+    }
+}
+
+operation Unimplemented {
+    input := {
+        value: EchoPayload
+    }
+    output := {
+        value: EchoPayload
+    }
 }
 
 operation GetBeer {

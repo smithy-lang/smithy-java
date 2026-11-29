@@ -87,6 +87,19 @@ public interface ServerExchange {
     /** Whether a response has been committed. */
     boolean isCommitted();
 
+    /**
+     * Ends the exchange. The transport discards whatever is left of the request body and, if asked, waits until the
+     * response has been written or has failed. After this the exchange and everything obtained from it must not be
+     * used. The pipeline calls it once, after responding.
+     *
+     * @param awaitTransmission whether the caller needs the result. A transport that writes asynchronously may
+     *        return at once when it is false.
+     * @return false if the response is known not to have been written completely
+     */
+    default boolean terminate(boolean awaitTransmission) {
+        return true;
+    }
+
     /** Whether the peer is known to have gone away. */
     default boolean isCancelled() {
         return false;

@@ -402,6 +402,63 @@ class Http1ConnectionTest {
     }
 
     @Test
+    void aHeadThatTricklesInIsClosedAtTheHeadDeadline() throws Exception {
+        start(ECHO, Duration.ofSeconds(60), Duration.ofSeconds(1), Duration.ofSeconds(5));
+        long start = System.nanoTime();
+        boolean closed = false;
+        try {
+            // One byte every 300 ms never lets a per-read timeout expire.
+            for (char c : "GET / HTTP/1.1\r\nHost: h\r\nX-Test: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".toCharArray()) {
+                send(String.valueOf(c));
+                Thread.sleep(300);
+            }
+        } catch (IOException e) {
+            closed = true;
+        }
+        assertThat(closed || closed()).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(8));
+    }
+
+    @Test
+    void absoluteFormTargetsKeepTheirQuery() throws Exception {
+        start(ECHO);
+        send("GET http://h?next=/admin HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /?next=/admin|null|");
+        send("GET http://h/a/b?x=y HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /a/b?x=y|null|");
+        send("GET http://h HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /|null|");
+    }
+
+    @Test
+    void aStreamLongerThanItsDeclaredLengthNeverSendsTheExcess() throws Exception {
+        byte[] payload = "123456789".getBytes(StandardCharsets.UTF_8);
+        start(exchange -> {
+            try {
+                exchange.respond(200, TEXT, DataStream.ofInputStream(new ByteArrayInputStream(payload), null, 3));
+            } catch (RuntimeException e) {
+                // expected: the stream broke its declared length
+            }
+        });
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        var all = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+        assertThat(all).contains("content-length: 3").doesNotContain("123456789").doesNotContain("456");
+    }
+
+    @Test
+    void terminateDiscardsTheUnreadBodyBeforeTheExchangeIsReportedComplete() throws Exception {
+        List<String> events = new ArrayList<>();
+        start(exchange -> {
+            exchange.respond(200, TEXT, ByteBuffer.wrap("ok".getBytes(StandardCharsets.UTF_8)));
+            events.add("terminated:" + exchange.terminate(true));
+        });
+        send("POST /1 HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nbodyGET /2 HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("ok");
+        assertThat(read().body()).isEqualTo("ok");
+        assertThat(events).containsExactly("terminated:true", "terminated:true");
+    }
+
+    @Test
     void shutdownLetsTheRequestInFlightFinish() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);

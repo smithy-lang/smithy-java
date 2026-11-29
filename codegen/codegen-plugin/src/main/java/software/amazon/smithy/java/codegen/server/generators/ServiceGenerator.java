@@ -172,7 +172,7 @@ public final class ServiceGenerator implements
                                 private static final ${moduleVersion:T} CODEGEN_VERSION = new ${moduleVersion:T}("codegen", ${major:L}, ${minor:L}, ${patch:L});
 
                                 ${fields:C|}
-                                private final ${set:T}<String> unimplemented = new ${hashSet:T}<>();
+                                private final ${set:T}<String> $$unimplemented = new ${hashSet:T}<>();
 
                                 private Builder() {}
 
@@ -183,16 +183,16 @@ public final class ServiceGenerator implements
                                  * as an internal failure.
                                  */
                                 public Builder unimplemented(String... operationNames) {
-                                    unimplemented.addAll(${list:T}.of(operationNames));
+                                    $$unimplemented.addAll(${list:T}.of(operationNames));
                                     return this;
                                 }
 
                                 public ${serviceType:T} build() {
                                     ${versionCheck:T}.check(CODEGEN_VERSION);
-                                    var missing = new ${arrayList:T}<String>();
+                                    var $$missing = new ${arrayList:T}<String>();
                                     ${resolve:C|}
-                                    if (!missing.isEmpty()) {
-                                        throw new IllegalStateException("No handler for operations " + missing
+                                    if (!$$missing.isEmpty()) {
+                                        throw new IllegalStateException("No handler for operations " + $$missing
                                                 + " of ${service:T}. Add a handler for each, or name them in unimplemented().");
                                     }
                                     return ${serviceType:T}.builder($$SCHEMA, TYPE_REGISTRY, SCHEMA_INDEX)
@@ -250,24 +250,27 @@ public final class ServiceGenerator implements
                             java.util.Objects.class);
                 }
             }));
+            // Locals are numbered, and fields are read through "this", so no operation name can collide with them.
             writer.putContext("resolve", writer.consumer(w -> {
-                for (var operation : operations) {
+                for (int i = 0; i < operations.size(); i++) {
+                    var operation = operations.get(i);
                     w.write("""
-                            var $1LHandler = $1L;
-                            if ($1LHandler == null) {
-                                if (unimplemented.contains($2S)) {
-                                    $1LHandler = notImplemented($2S);
+                            var $$h$3L = this.$1L;
+                            if ($$h$3L == null) {
+                                if ($$unimplemented.contains($2S)) {
+                                    $$h$3L = notImplemented($2S);
                                 } else {
-                                    missing.add($2S);
+                                    $$missing.add($2S);
                                 }
-                            }""", operation.methodName(), operation.symbol.getName());
+                            }""", operation.methodName(), operation.symbol.getName(), i);
                 }
             }));
             writer.putContext("bind", writer.consumer(w -> {
-                for (var operation : operations) {
-                    w.write(".operation($T.instance(), $LHandler)",
+                for (int i = 0; i < operations.size(); i++) {
+                    var operation = operations.get(i);
+                    w.write(".operation($T.instance(), $$h$L)",
                             operation.symbol.expectProperty(ServerSymbolProperties.API_OPERATION),
-                            operation.methodName());
+                            i);
                 }
             }));
             writer.write(template);

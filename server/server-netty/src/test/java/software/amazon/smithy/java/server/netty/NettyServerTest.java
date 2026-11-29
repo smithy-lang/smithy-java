@@ -1,0 +1,291 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package software.amazon.smithy.java.server.netty;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import software.amazon.smithy.java.http.api.HttpHeaders;
+import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.server.ServerConfig;
+import software.amazon.smithy.java.server.core.ExchangeHandler;
+
+class NettyServerTest {
+
+    private static final HttpHeaders TEXT = HttpHeaders.of(Map.of("content-type", List.of("text/plain")));
+
+    private NettyServer server;
+    private Socket socket;
+
+    @AfterEach
+    void stop() throws Exception {
+        if (socket != null) {
+            socket.close();
+        }
+        if (server != null) {
+            server.shutdown().get(20, TimeUnit.SECONDS);
+        }
+    }
+
+    private static final ExchangeHandler ECHO = exchange -> {
+        var body = exchange.readBody(1024);
+        String text = exchange.method() + " " + exchange.path()
+                + (exchange.rawQuery() == null ? "" : "?" + exchange.rawQuery())
+                + "|" + StandardCharsets.UTF_8.decode(body);
+        exchange.respond(200, TEXT, ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8)));
+    };
+
+    private void start(ExchangeHandler handler) throws IOException {
+        var config = new ServerConfig(
+                List.of(),
+                List.of(),
+                List.of(),
+                List.of(),
+                true,
+                null,
+                Set.of(),
+                List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)),
+                1024,
+                1024,
+                Duration.ofSeconds(60),
+                Duration.ofSeconds(30),
+                null,
+                100,
+                0,
+                Duration.ofSeconds(2));
+        server = new NettyServer(config, handler);
+        server.start();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        socket.setSoTimeout(10_000);
+    }
+
+    private void send(String request) throws IOException {
+        socket.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));
+        socket.getOutputStream().flush();
+    }
+
+    private record Response(int status, Map<String, String> headers, String body) {}
+
+    private Response read() throws IOException {
+        InputStream in = socket.getInputStream();
+        var head = new ByteArrayOutputStream();
+        int state = 0;
+        while (state < 4) {
+            int c = in.read();
+            if (c < 0) {
+                throw new IOException("Connection closed after: " + head);
+            }
+            head.write(c);
+            state = (c == '\r' && (state == 0 || state == 2)) || (c == '\n' && (state == 1 || state == 3))
+                    ? state + 1
+                    : (c == '\r' ? 1 : 0);
+        }
+        String[] lines = head.toString(StandardCharsets.ISO_8859_1).split("\r\n");
+        int status = Integer.parseInt(lines[0].split(" ")[1]);
+        var headers = new HashMap<String, String>();
+        for (int i = 1; i < lines.length; i++) {
+            int colon = lines[i].indexOf(':');
+            headers.put(lines[i].substring(0, colon).toLowerCase(), lines[i].substring(colon + 1).trim());
+        }
+        String body = "";
+        if (headers.containsKey("content-length")) {
+            body = new String(in.readNBytes(Integer.parseInt(headers.get("content-length"))), StandardCharsets.UTF_8);
+        } else if ("chunked".equals(headers.get("transfer-encoding"))) {
+            var out = new ByteArrayOutputStream();
+            while (true) {
+                var line = new StringBuilder();
+                int c;
+                while ((c = in.read()) != '\r') {
+                    line.append((char) c);
+                }
+                in.read();
+                int size = Integer.parseInt(line.toString(), 16);
+                out.write(in.readNBytes(size));
+                in.readNBytes(2);
+                if (size == 0) {
+                    break;
+                }
+            }
+            body = out.toString(StandardCharsets.UTF_8);
+        }
+        return new Response(status, headers, body);
+    }
+
+    private boolean closed() throws IOException {
+        try {
+            return socket.getInputStream().read() < 0;
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    @Test
+    void servesKeepAliveAndPipelinedRequestsInOrder() throws Exception {
+        start(ECHO);
+        send("POST /a?x=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc");
+        assertThat(read().body()).isEqualTo("POST /a?x=1|abc");
+        send("GET /1 HTTP/1.1\r\nHost: h\r\n\r\nGET /2 HTTP/1.1\r\nHost: h\r\n\r\nGET /3 HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /1|");
+        assertThat(read().body()).isEqualTo("GET /2|");
+        assertThat(read().body()).isEqualTo("GET /3|");
+    }
+
+    @Test
+    void absoluteFormTargetsKeepTheirQuery() throws Exception {
+        start(ECHO);
+        send("GET http://h?next=/admin HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /?next=/admin|");
+    }
+
+    @Test
+    void aMalformedChunkedBodyNeverReachesTheHandler() throws Exception {
+        var calls = new AtomicInteger();
+        start(exchange -> {
+            calls.incrementAndGet();
+            ECHO.handle(exchange);
+        });
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\nZZZ\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+        assertThat(closed()).isTrue();
+        assertThat(calls).hasValue(0);
+    }
+
+    @Test
+    void aRejectionNeverOvertakesTheResponseToAnEarlierRequest() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        start(exchange -> {
+            entered.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ECHO.handle(exchange);
+        });
+        // The second request declares a body over the limit while the first is still running.
+        send("GET /first HTTP/1.1\r\nHost: h\r\n\r\nPOST /second HTTP/1.1\r\nHost: h\r\nContent-Length: 999999\r\n\r\n");
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(200);
+        release.countDown();
+        var first = read();
+        assertThat(first.status()).isEqualTo(200);
+        assertThat(first.body()).isEqualTo("GET /first|");
+        assertThat(read().status()).isEqualTo(413);
+        assertThat(closed()).isTrue();
+    }
+
+    @Test
+    void pipelinedRequestsBeyondTheQueueCloseTheConnection() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        start(exchange -> {
+            calls.incrementAndGet();
+            entered.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ECHO.handle(exchange);
+        });
+        // All in one write, so the decoder has them before reading stops.
+        send("GET /x HTTP/1.1\r\nHost: h\r\n\r\n".repeat(200));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(closed()).isTrue();
+        release.countDown();
+        assertThat(calls.get()).isLessThanOrEqualTo(1);
+    }
+
+    @Test
+    void theResponseBufferMayBeReusedAfterRespondReturns() throws Exception {
+        start(exchange -> {
+            byte[] bytes = "original".getBytes(StandardCharsets.UTF_8);
+            exchange.respond(200, TEXT, ByteBuffer.wrap(bytes));
+            Arrays.fill(bytes, (byte) 'X');
+        });
+        for (int i = 0; i < 20; i++) {
+            send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+            assertThat(read().body()).isEqualTo("original");
+        }
+    }
+
+    @Test
+    void anInvalidStatusFailsBeforeCommitAndTheConnectionIsNotLeftHanging() throws Exception {
+        List<String> seen = Collections.synchronizedList(new ArrayList<>());
+        start(exchange -> {
+            try {
+                exchange.respond(-1, TEXT, ByteBuffer.allocate(0));
+            } catch (RuntimeException e) {
+                seen.add("committed:" + exchange.isCommitted());
+                exchange.respond(500, TEXT, ByteBuffer.allocate(0));
+            }
+        });
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().status()).isEqualTo(500);
+        assertThat(seen).containsExactly("committed:false");
+    }
+
+    @Test
+    void terminateWaitsForTheWriteAndReportsIt() throws Exception {
+        List<Boolean> results = Collections.synchronizedList(new ArrayList<>());
+        start(exchange -> {
+            exchange.respond(200, TEXT, ByteBuffer.wrap("ok".getBytes(StandardCharsets.UTF_8)));
+            results.add(exchange.terminate(true));
+        });
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("ok");
+        send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("ok");
+        assertThat(results).containsExactly(true, true);
+    }
+
+    @Test
+    void streamsAResponseAndEnforcesItsDeclaredLength() throws Exception {
+        byte[] payload = "x".repeat(40_000).getBytes(StandardCharsets.UTF_8);
+        start(exchange -> {
+            if (exchange.path().equals("/bad")) {
+                try {
+                    exchange.respond(200, TEXT, DataStream.ofInputStream(new ByteArrayInputStream(payload), null, 3));
+                } catch (RuntimeException e) {
+                    // expected
+                }
+            } else {
+                exchange.respond(200, TEXT, DataStream.ofInputStream(new ByteArrayInputStream(payload)));
+            }
+        });
+        send("GET /ok HTTP/1.1\r\nHost: h\r\n\r\n");
+        var response = read();
+        assertThat(response.headers()).containsEntry("transfer-encoding", "chunked");
+        assertThat(response.body()).hasSize(payload.length);
+        send("GET /bad HTTP/1.1\r\nHost: h\r\n\r\n");
+        var all = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+        assertThat(all.length()).isLessThan(1000);
+    }
+}

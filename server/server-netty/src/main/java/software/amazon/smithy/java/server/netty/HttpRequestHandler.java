@@ -10,6 +10,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.handler.codec.DecoderResultProvider;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
@@ -30,12 +31,20 @@ import software.amazon.smithy.java.server.core.ExchangeHandler;
 
 /**
  * Collects each request and its body on the event loop, then runs the pipeline for it on a virtual thread.
- * Requests on one connection are handled one at a time, in order, so responses cannot overtake each other.
+ *
+ * <p>Requests on one connection are handled one at a time, in order, and every response, including the
+ * transport's own rejections, leaves in request order. While a request is being handled the channel stops reading;
+ * requests that had already been decoded wait in a small bounded queue.
  */
 final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
 
     private static final InternalLogger LOGGER = InternalLogger.getLogger(HttpRequestHandler.class);
     private static final int PREALLOCATION_CAP = 64 * 1024;
+    /** Most complete requests that may wait behind the one being handled. */
+    private static final int MAX_PENDING = 16;
+
+    /** A response the transport itself must send, in its turn, before closing the connection. */
+    private record Rejection(HttpResponseStatus status) {}
 
     private final NettyServer server;
     private final ExchangeHandler handler;
@@ -48,7 +57,8 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
     private int bodyLength;
     private boolean discarding;
     private boolean running;
-    private final ArrayDeque<NettyExchange> pending = new ArrayDeque<>(2);
+    private final ArrayDeque<Object> pending = new ArrayDeque<>(2);
+    private long pendingBytes;
 
     HttpRequestHandler(NettyServer server, ExchangeHandler handler, Executor executor, ServerConfig config) {
         this.server = server;
@@ -60,17 +70,22 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         try {
+            if (discarding) {
+                return;
+            }
+            // Every part of a message can carry a framing failure, not only its head.
+            if (msg instanceof DecoderResultProvider decoded && decoded.decoderResult().isFailure()) {
+                reject(ctx, HttpResponseStatus.BAD_REQUEST);
+                return;
+            }
             if (msg instanceof HttpRequest request) {
-                if (request.decoderResult().isFailure()) {
-                    reject(ctx, HttpResponseStatus.BAD_REQUEST);
-                    return;
-                }
                 long length = HttpUtil.getContentLength(request, -1L);
                 if (length > maxBodyBytes) {
                     reject(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
                     return;
                 }
-                if (HttpUtil.is100ContinueExpected(request)) {
+                // An interim response may only be sent when no earlier response is still owed.
+                if (HttpUtil.is100ContinueExpected(request) && !running && pending.isEmpty()) {
                     ctx.writeAndFlush(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE));
                 }
                 head = request;
@@ -78,7 +93,7 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                 bodyLength = 0;
             }
             if (msg instanceof HttpContent content) {
-                if (head == null || discarding) {
+                if (head == null) {
                     return;
                 }
                 ByteBuf buf = content.content();
@@ -99,11 +114,16 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                     var exchange = new NettyExchange(this, ctx, head, body, bodyLength);
                     head = null;
                     body = null;
-                    if (running) {
-                        pending.add(exchange);
+                    if (!running) {
+                        start(ctx, exchange);
+                    } else if (pending.size() >= MAX_PENDING || pendingBytes + bodyLength > maxBodyBytes) {
+                        // More pipelined requests than the connection may hold in memory.
+                        LOGGER.debug("Closing a connection with too many pipelined requests");
+                        discarding = true;
+                        ctx.close();
                     } else {
-                        running = true;
-                        dispatch(exchange);
+                        pendingBytes += bodyLength;
+                        pending.add(exchange);
                     }
                 }
             }
@@ -112,7 +132,10 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
         }
     }
 
-    private void dispatch(NettyExchange exchange) {
+    private void start(ChannelHandlerContext ctx, NettyExchange exchange) {
+        running = true;
+        // Nothing more is read from the socket until this request is done.
+        ctx.channel().config().setAutoRead(false);
         executor.execute(() -> {
             try {
                 handler.handle(exchange);
@@ -125,17 +148,21 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
         });
     }
 
-    /** Called on the event loop when an exchange's response has been written. */
+    /** Called on the event loop when an exchange's response has been written or has failed. */
     void exchangeDone(ChannelHandlerContext ctx, boolean keepAlive) {
         if (!keepAlive || server.draining) {
             ctx.close();
             return;
         }
         var next = pending.poll();
-        if (next != null) {
-            dispatch(next);
+        if (next instanceof NettyExchange exchange) {
+            pendingBytes -= exchange.contentLength();
+            start(ctx, exchange);
+        } else if (next instanceof Rejection rejection) {
+            writeRejection(ctx, rejection.status());
         } else {
             running = false;
+            ctx.channel().config().setAutoRead(true);
         }
     }
 
@@ -143,8 +170,22 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
         return server.draining;
     }
 
+    /**
+     * Refuses the request being read and stops reading. The refusal is sent after the responses to the requests
+     * ahead of it, never before them.
+     */
     private void reject(ChannelHandlerContext ctx, HttpResponseStatus status) {
         discarding = true;
+        head = null;
+        body = null;
+        if (running || !pending.isEmpty()) {
+            pending.add(new Rejection(status));
+        } else {
+            writeRejection(ctx, status);
+        }
+    }
+
+    private void writeRejection(ChannelHandlerContext ctx, HttpResponseStatus status) {
         var response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, status, Unpooled.EMPTY_BUFFER);
         response.headers().set(HttpHeaderNames.CONTENT_LENGTH, 0);
         response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
@@ -153,8 +194,13 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
-        if (event instanceof IdleStateEvent && !running) {
-            ctx.close();
+        if (event instanceof IdleStateEvent) {
+            // Idle between requests, or a response the peer has stopped reading. A handler that is still working
+            // has nothing waiting to be written and is left alone.
+            var outbound = ctx.channel().unsafe().outboundBuffer();
+            if (!running || (outbound != null && !outbound.isEmpty())) {
+                ctx.close();
+            }
         } else {
             ctx.fireUserEventTriggered(event);
         }

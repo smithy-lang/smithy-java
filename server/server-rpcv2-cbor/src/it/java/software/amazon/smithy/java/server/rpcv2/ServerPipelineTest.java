@@ -35,6 +35,7 @@ import software.amazon.smithy.java.core.schema.ApiService;
 import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.schema.ShapeBuilder;
+import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
@@ -503,6 +504,153 @@ class ServerPipelineTest {
         assertThat(stringValue(InProcessExchange.call(pipeline, scalars("original")))).isEqualTo("replaced");
     }
 
+    // ---- review findings
+
+    @Test
+    void aSerializationExceptionFromTheHandlerIsAnInternalFailureNotAClientError() {
+        var pipeline = pipeline(service((input, context) -> {
+            throw new SerializationException("secret detail");
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()), b -> b);
+        var response = InProcessExchange.call(pipeline, scalars("x"));
+        assertThat(response.statusCode()).isEqualTo(500);
+        assertThat(StandardCharsets.ISO_8859_1.decode(response.body().asByteBuffer()).toString())
+                .doesNotContain("secret");
+    }
+
+    @Test
+    void aResponseReadHookThatThrowsKeepsTheErrorResponseAlreadyRendered() {
+        var noisy = new ServerInterceptor() {
+            @Override
+            public void readAfterSerialization(ResponseHook<?, ?, ?, ?> hook) {
+                throw new IllegalStateException("after serialization");
+            }
+
+            @Override
+            public void readBeforeTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                throw new IllegalStateException("before transmit");
+            }
+        };
+        var pipeline = pipeline(service(),
+                b -> b.addInterceptor(noisy, InterceptorScope.forOperations("GreetingWithErrors")));
+        // The modeled 400 is what the caller gets, not a 500 from the hook.
+        assertThat(InProcessExchange.call(pipeline, greeting()).statusCode()).isEqualTo(400);
+
+        var always = pipeline(service(), b -> b.interceptors(noisy));
+        // With no earlier failure, the hook's failure fails the request.
+        assertThat(InProcessExchange.call(always, scalars("x")).statusCode()).isEqualTo(500);
+    }
+
+    @Test
+    void readAfterInvocationRunsOnlyIfTheHandlerWasEntered() {
+        var shortCircuit = new ServerInterceptor() {
+            @Override
+            public boolean interceptCalls() {
+                return true;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <I extends SerializableStruct, O extends SerializableStruct> O interceptCall(
+                    InputHook<I, O, ?> hook,
+                    NextCall<I, O> next
+            ) {
+                // A cache hit: the handler is never called.
+                return (O) SimpleScalarPropertiesOutput.builder().stringValue("cached").build();
+            }
+        };
+        var recorder = new Recorder();
+        var pipeline = pipeline(service(), b -> b.interceptors(shortCircuit, recorder));
+        assertThat(stringValue(InProcessExchange.call(pipeline, scalars("x")))).isEqualTo("cached");
+        assertThat(recorder.calls).doesNotContain("readAfterInvocation", "interceptCall")
+                .contains("modifyBeforeSerialization");
+    }
+
+    @Test
+    void aRequestRejectedAtAdmissionFailsThroughItsOperationsHooks() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var scoped = new Recorder();
+        var other = new Recorder();
+        var pipeline = pipeline(service((input, context) -> {
+            entered.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
+                b -> b.maxConcurrentRequests(1)
+                        .addInterceptor(scoped, InterceptorScope.forOperations("GreetingWithErrors"))
+                        .addInterceptor(other, InterceptorScope.forOperations("RecursiveShapes")));
+        var thread = Thread.ofVirtual().start(() -> InProcessExchange.call(pipeline, scalars("x")));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        scoped.calls.clear();
+        other.calls.clear();
+        assertThat(InProcessExchange.call(pipeline, greeting()).statusCode()).isEqualTo(429);
+        release.countDown();
+        thread.join();
+        assertThat(scoped.calls).containsExactly(
+                "readBeforeExecution",
+                "modifyBeforeRouting",
+                "modifyBeforeSerialization",
+                "readBeforeSerialization",
+                "readAfterSerialization",
+                "modifyBeforeTransmit",
+                "readBeforeTransmit",
+                "readAfterTransmit",
+                "readAfterExecution");
+        // An interceptor scoped to another operation sees only the unscoped hooks.
+        assertThat(other.calls).containsExactly("readBeforeExecution", "modifyBeforeRouting");
+    }
+
+    @Test
+    void theRequestIsFrozenAfterRouting() {
+        var seen = new ArrayList<Object>();
+        var rewrite = new ServerInterceptor() {
+            @Override
+            public <RequestT> RequestT modifyBeforeRouting(RequestHook<RequestT> hook) {
+                return hook.asRequestType(hook.mapRequest(HttpRequest.class).toModifiableCopy().setHeader("x-a", "1"));
+            }
+
+            @Override
+            public void readAfterAuthentication(OperationRequestHook<?, ?, ?> hook) {
+                seen.add(hook.request());
+            }
+        };
+        var pipeline = pipeline(service(), b -> b.interceptors(rewrite));
+        assertThat(InProcessExchange.call(pipeline, scalars("x")).statusCode()).isEqualTo(200);
+        assertThat(seen).hasSize(1);
+        assertThat(seen.get(0)).isNotInstanceOf(software.amazon.smithy.java.http.api.ModifiableHttpRequest.class);
+        var request = (HttpRequest) seen.get(0);
+        assertThat(request.headers().firstValue("x-a")).isEqualTo("1");
+        assertThat(request.headers()).isNotInstanceOf(software.amazon.smithy.java.http.api.ModifiableHttpHeaders.class);
+        assertThat(request.body().asByteBuffer().isReadOnly()).isTrue();
+    }
+
+    @Test
+    void theProtocolMarkerClaimsARequestWhateverItsMethod() {
+        var pipeline = pipeline(service(), b -> b);
+        var get = scalars("x").toModifiableCopy().setMethod("GET");
+        var response = InProcessExchange.call(pipeline, get);
+        // Claimed by rpcv2Cbor on the header, then rejected by it: not left for another protocol.
+        assertThat(response.statusCode()).isEqualTo(404);
+        assertThat(response.headers().firstValue("content-type")).isEqualTo("application/cbor");
+    }
+
+    @Test
+    void theCompletionSnapshotHoldsNoLiveRequestState() {
+        var recorder = new Recorder();
+        var records = new ArrayList<RequestRecord>();
+        var pipeline = pipeline(service(), b -> b.interceptors(recorder).addObserver(records::add));
+        InProcessExchange.call(pipeline, scalars("x"));
+        var context = recorder.completion.context();
+        assertThat(context).isNotInstanceOf(software.amazon.smithy.java.server.core.ServerCall.class);
+        assertThat(context.requestId()).hasSize(32);
+        assertThat(context.operation()).isSameAs(SimpleScalarProperties.instance());
+        assertThat(records.get(0).context()).isNotInstanceOf(software.amazon.smithy.java.server.core.ServerCall.class);
+    }
+
     // ---- authentication
 
     private record Caller(String name) implements Identity {}
@@ -614,6 +762,24 @@ class ServerPipelineTest {
 
         // No credentials: unauthenticated.
         assertThat(InProcessExchange.call(pipeline, scalars("x")).statusCode()).isEqualTo(401);
+        // The body an authenticator sees cannot be modified.
+        var bodies = new ArrayList<ByteBuffer>();
+        var inspecting = pipeline(authenticatedService(new ArrayList<>()), b -> b.addAuthenticator(new Authenticator() {
+            @Override
+            public ShapeId schemeId() {
+                return BEARER;
+            }
+
+            @Override
+            public Identity authenticate(AuthenticationRequest request) {
+                bodies.add(request.body());
+                return new Caller("bob");
+            }
+        }));
+        assertThat(InProcessExchange.call(inspecting, scalars("x")).statusCode()).isEqualTo(200);
+        assertThat(bodies.get(0).isReadOnly()).isTrue();
+        assertThat(bodies.get(0).hasRemaining()).isTrue();
+
         // Invalid credentials: unauthenticated, and the body is never parsed.
         var garbage = request("SimpleScalarProperties", ByteBuffer.wrap(new byte[] {(byte) 0xFF}));
         assertThat(InProcessExchange.call(pipeline, withAuthorization(garbage, "Bearer bad")).statusCode())

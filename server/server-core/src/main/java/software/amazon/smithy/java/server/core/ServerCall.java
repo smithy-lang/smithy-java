@@ -33,7 +33,7 @@ import software.amazon.smithy.java.server.auth.AuthenticationRequest;
  * <p>One object carries everything so a request allocates as little as possible. It is confined to the request's
  * thread.
  */
-public final class ServerCall implements RequestContext, AuthenticationRequest {
+public final class ServerCall implements RequestContext {
 
     private static final int BUFFERED_STREAM_MAX = 64 * 1024;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
@@ -55,6 +55,10 @@ public final class ServerCall implements RequestContext, AuthenticationRequest {
     ServerProtocol protocol;
     OperationPlan<?, ?> plan;
     private Object routeState;
+    /** Holds a concurrency permit that must be released when the exchange terminates. */
+    boolean admitted;
+    /** Set at the moment the handler is entered, so hooks can tell a handler error from an earlier one. */
+    boolean handlerInvoked;
 
     private Identity identity;
     private String requestId;
@@ -114,7 +118,6 @@ public final class ServerCall implements RequestContext, AuthenticationRequest {
      * The whole request body, buffered up to the server's body limit on first use. The buffer is owned by this
      * request and never reused, so values deserialized as views of it remain valid.
      */
-    @Override
     public ByteBuffer body() {
         var result = body;
         if (result == null) {
@@ -282,16 +285,35 @@ public final class ServerCall implements RequestContext, AuthenticationRequest {
         return result;
     }
 
-    // ---- AuthenticationRequest
-
-    @Override
-    public RequestContext context() {
-        return this;
+    /** A read-only view of the buffered body, for authenticators and interceptors. */
+    ByteBuffer readOnlyBody() {
+        return body().asReadOnlyBuffer();
     }
 
-    @Override
-    public Object request() {
-        return httpRequest();
+    /** What an authenticator sees. Created only for operations that have authenticators. */
+    AuthenticationRequest authenticationRequest() {
+        return new AuthenticationRequest() {
+            @Override
+            public RequestContext context() {
+                return ServerCall.this;
+            }
+
+            @Override
+            public ApiOperation<?, ?> operation() {
+                return ServerCall.this.operation();
+            }
+
+            @Override
+            public Object request() {
+                return httpRequest();
+            }
+
+            @Override
+            public ByteBuffer body() {
+                var p = plan;
+                return p != null && p.streamingInput() && !bodyBuffered() ? null : readOnlyBody();
+            }
+        };
     }
 
     // ---- hook support
@@ -339,16 +361,19 @@ public final class ServerCall implements RequestContext, AuthenticationRequest {
         if (replacement == httpRequest) {
             return;
         }
-        this.method = replacement.method();
-        this.path = replacement.uri().getPath();
-        this.rawQuery = replacement.uri().getQuery();
-        this.headers = replacement.headers();
-        var newBody = replacement.body();
+        // Freeze it: nothing after routing may change what authentication is about to verify.
+        var frozen = replacement.toUnmodifiable();
+        this.method = frozen.method();
+        var newPath = frozen.uri().getPath();
+        this.path = newPath == null || newPath.isEmpty() ? "/" : newPath;
+        this.rawQuery = frozen.uri().getQuery();
+        this.headers = frozen.headers();
+        var newBody = frozen.body();
         if (newBody != null && !(newBody instanceof RequestBodyStream)) {
             this.replacedBody = newBody;
             this.body = null;
         }
-        this.httpRequest = replacement;
+        this.httpRequest = frozen;
     }
 
     boolean bodyBuffered() {

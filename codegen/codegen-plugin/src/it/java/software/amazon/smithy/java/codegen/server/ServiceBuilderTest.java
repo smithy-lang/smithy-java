@@ -11,6 +11,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import smithy.java.codegen.server.only.test.model.Beer;
+import smithy.java.codegen.server.only.test.model.EchoHandlerInput;
+import smithy.java.codegen.server.only.test.model.EchoHandlerOutput;
 import smithy.java.codegen.server.only.test.model.EchoInput;
 import smithy.java.codegen.server.only.test.model.EchoOutput;
 import smithy.java.codegen.server.only.test.model.EchoPayload;
@@ -18,6 +20,10 @@ import smithy.java.codegen.server.only.test.model.GetBeerInput;
 import smithy.java.codegen.server.only.test.model.GetBeerOutput;
 import smithy.java.codegen.server.only.test.model.GetErrorInput;
 import smithy.java.codegen.server.only.test.model.GetErrorOutput;
+import smithy.java.codegen.server.only.test.model.MissingInput;
+import smithy.java.codegen.server.only.test.model.MissingOutput;
+import smithy.java.codegen.server.only.test.model.UnimplementedInput;
+import smithy.java.codegen.server.only.test.model.UnimplementedOutput;
 import smithy.java.codegen.server.only.test.service.TestService;
 import software.amazon.smithy.java.server.Operation;
 import software.amazon.smithy.java.server.RequestContext;
@@ -44,6 +50,25 @@ public class ServiceBuilderTest {
         public GetErrorOutput getError(GetErrorInput input, RequestContext context) {
             throw new IllegalStateException(input.getMessage());
         }
+
+        @Override
+        public EchoHandlerOutput echoHandler(EchoHandlerInput input, RequestContext context) {
+            return EchoHandlerOutput.builder().value(tagged("echoHandler")).build();
+        }
+
+        @Override
+        public MissingOutput missing(MissingInput input, RequestContext context) {
+            return MissingOutput.builder().value(tagged("missing")).build();
+        }
+
+        @Override
+        public UnimplementedOutput unimplemented(UnimplementedInput input, RequestContext context) {
+            return UnimplementedOutput.builder().value(tagged("unimplemented")).build();
+        }
+    }
+
+    private static EchoPayload tagged(String tag) {
+        return EchoPayload.builder().string(tag).build();
     }
 
     private static void assertRoutes(Service service) {
@@ -60,8 +85,19 @@ public class ServiceBuilderTest {
                 .handle(EchoInput.builder().value(EchoPayload.builder().string("A").build()).build(), null);
         assertThat(echoOutput.getValue().getEchoCount()).isEqualTo(1);
         assertThat(echoOutput.getValue().getString()).isEqualTo("A");
-        assertThat(service.getAllOperations()).hasSize(3);
+        assertThat(service.getAllOperations()).hasSize(6);
         assertThat(service.schema()).isSameAs(TestService.$SCHEMA);
+
+        // Operations whose names collide with the builder's own identifiers still get their own handlers.
+        Operation<EchoHandlerInput, EchoHandlerOutput> echoHandler = service.getOperation("EchoHandler");
+        assertThat(echoHandler.handler().handle(EchoHandlerInput.builder().build(), null).getValue().getString())
+                .isEqualTo("echoHandler");
+        Operation<MissingInput, MissingOutput> missing = service.getOperation("Missing");
+        assertThat(missing.handler().handle(MissingInput.builder().build(), null).getValue().getString())
+                .isEqualTo("missing");
+        Operation<UnimplementedInput, UnimplementedOutput> unimplemented = service.getOperation("Unimplemented");
+        assertThat(unimplemented.handler().handle(UnimplementedInput.builder().build(), null).getValue().getString())
+                .isEqualTo("unimplemented");
     }
 
     @Test
@@ -76,6 +112,9 @@ public class ServiceBuilderTest {
                 .echo(impl::echo)
                 .getBeer((input, context) -> impl.getBeer(input, context))
                 .getError(impl::getError)
+                .echoHandler(impl::echoHandler)
+                .missing(impl::missing)
+                .unimplemented(impl::unimplemented)
                 .build());
     }
 
@@ -92,7 +131,7 @@ public class ServiceBuilderTest {
     void unimplementedOperationsFailWhenCalled() {
         var service = TestService.builder()
                 .echo((input, context) -> null)
-                .unimplemented("GetBeer", "GetError")
+                .unimplemented("GetBeer", "GetError", "EchoHandler", "Missing", "Unimplemented")
                 .build();
         Operation<GetBeerInput, GetBeerOutput> getBeer = service.getOperation("GetBeer");
         assertThatThrownBy(() -> getBeer.handler().handle(GetBeerInput.builder().id(1).build(), null))

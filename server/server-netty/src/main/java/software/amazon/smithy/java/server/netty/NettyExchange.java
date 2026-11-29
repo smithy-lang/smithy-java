@@ -5,7 +5,9 @@
 
 package software.amazon.smithy.java.server.netty;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpContent;
@@ -49,6 +51,8 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
     private final boolean keepAlive;
     private NettyHttpHeaders headers;
     private volatile boolean committed;
+    private ChannelFuture lastWrite;
+    private boolean aborted;
 
     NettyExchange(HttpRequestHandler owner, ChannelHandlerContext ctx, HttpRequest request, byte[] body, int length) {
         this.owner = owner;
@@ -59,8 +63,12 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
         String uri = request.uri();
         int scheme = uri.startsWith("/") ? -1 : uri.indexOf("://");
         if (scheme >= 0) {
-            int slash = uri.indexOf('/', scheme + 3);
-            uri = slash < 0 ? "/" : uri.substring(slash);
+            // absolute-form: the authority ends at the first '/' or '?', and a missing path is "/".
+            int end = scheme + 3;
+            while (end < uri.length() && uri.charAt(end) != '/' && uri.charAt(end) != '?') {
+                end++;
+            }
+            uri = end < uri.length() && uri.charAt(end) == '/' ? uri.substring(end) : "/" + uri.substring(end);
         }
         int query = uri.indexOf('?');
         this.path = query < 0 ? uri : uri.substring(0, query);
@@ -143,32 +151,52 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
 
     @Override
     public void respond(int status, HttpHeaders responseHeaders, ByteBuffer responseBody) {
-        commit();
+        if (committed) {
+            throw new IllegalStateException("Response already committed");
+        }
+        // Everything that can fail is built before the response is committed.
         boolean hasBody = !HttpMethod.HEAD.equals(request.method()) && status != 204 && status != 304;
         int length = responseBody == null ? 0 : responseBody.remaining();
-        var content = hasBody && length > 0 ? Unpooled.wrappedBuffer(responseBody.duplicate()) : Unpooled.EMPTY_BUFFER;
-        var response = new DefaultFullHttpResponse(
-                io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
-                HttpResponseStatus.valueOf(status),
-                content);
-        var target = response.headers();
-        responseHeaders.forEachEntry(target, COPY_HEADER);
-        target.remove(HttpHeaderNames.TRANSFER_ENCODING);
-        if (status != 204 && status != 304) {
-            target.set(HttpHeaderNames.CONTENT_LENGTH, length);
+        var nettyStatus = HttpResponseStatus.valueOf(status);
+        ByteBuf content = Unpooled.EMPTY_BUFFER;
+        if (hasBody && length > 0) {
+            // Copied: the caller may reuse its buffer as soon as this returns, and the write happens later.
+            content = ctx.alloc().buffer(length);
+            content.writeBytes(responseBody.duplicate());
         }
         boolean keep = keepAlive && !owner.draining();
-        if (!keep) {
-            target.set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
-        } else if (request.protocolVersion().minorVersion() == 0) {
-            target.set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
+        DefaultFullHttpResponse response;
+        try {
+            response = new DefaultFullHttpResponse(
+                    io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
+                    nettyStatus,
+                    content);
+            var target = response.headers();
+            responseHeaders.forEachEntry(target, COPY_HEADER);
+            target.remove(HttpHeaderNames.TRANSFER_ENCODING);
+            if (status != 204 && status != 304) {
+                target.set(HttpHeaderNames.CONTENT_LENGTH, length);
+            }
+            if (!keep) {
+                target.set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+            } else if (request.protocolVersion().minorVersion() == 0) {
+                target.set(HttpHeaderNames.CONNECTION, HttpHeaderValues.KEEP_ALIVE);
+            }
+        } catch (RuntimeException e) {
+            content.release();
+            throw e;
         }
-        ctx.writeAndFlush(response).addListener(f -> owner.exchangeDone(ctx, keep && f.isSuccess()));
+        committed = true;
+        var write = ctx.writeAndFlush(response);
+        lastWrite = write;
+        write.addListener(f -> owner.exchangeDone(ctx, keep && f.isSuccess()));
     }
 
     @Override
     public void respond(int status, HttpHeaders responseHeaders, DataStream responseBody) {
-        commit();
+        if (committed) {
+            throw new IllegalStateException("Response already committed");
+        }
         boolean hasBody = !HttpMethod.HEAD.equals(request.method()) && status != 204 && status != 304;
         long length = responseBody.contentLength();
         boolean http10 = request.protocolVersion().minorVersion() == 0;
@@ -188,9 +216,11 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
         if (!keep) {
             target.set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
         }
+        committed = true;
         boolean ok = false;
         try (InputStream stream = responseBody.asInputStream()) {
             ctx.write(response);
+            long written = 0;
             if (hasBody) {
                 while (true) {
                     byte[] chunk = new byte[16 * 1024];
@@ -199,9 +229,18 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
                         break;
                     }
                     if (n > 0) {
+                        written += n;
+                        if (length >= 0 && written > length) {
+                            // Never send a byte past the declared length: the peer would read it as the next
+                            // response.
+                            throw new IOException("Response body is longer than its declared " + length + " bytes");
+                        }
                         // Wait for each chunk so a slow reader holds the producer back.
                         ctx.writeAndFlush(new DefaultHttpContent(Unpooled.wrappedBuffer(chunk, 0, n))).sync();
                     }
+                }
+                if (length >= 0 && written != length) {
+                    throw new IOException("Response body was " + written + " bytes, declared " + length);
                 }
             }
             ok = true;
@@ -211,14 +250,31 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
             Thread.currentThread().interrupt();
             throw new UncheckedIOException(new IOException("Interrupted while writing the response", e));
         } finally {
-            boolean reuse = keep && ok;
             if (ok) {
-                ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT)
-                        .addListener(f -> owner.exchangeDone(ctx, reuse && f.isSuccess()));
+                var write = ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT);
+                lastWrite = write;
+                write.addListener(f -> owner.exchangeDone(ctx, keep && f.isSuccess()));
             } else {
+                // The framing is broken: the connection cannot carry another response.
+                aborted = true;
                 ctx.channel().eventLoop().execute(() -> owner.exchangeDone(ctx, false));
             }
         }
+    }
+
+    @Override
+    public boolean terminate(boolean awaitTransmission) {
+        if (aborted) {
+            return false;
+        }
+        var write = lastWrite;
+        if (write == null) {
+            return false;
+        }
+        if (!awaitTransmission) {
+            return true;
+        }
+        return write.awaitUninterruptibly().isSuccess();
     }
 
     /** The pipeline returned without responding: answer 500 and close. */
@@ -231,12 +287,5 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
         response.headers().set(HttpHeaderNames.CONTENT_LENGTH, 0);
         response.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
         ctx.writeAndFlush(response).addListener(f -> owner.exchangeDone(ctx, false));
-    }
-
-    private void commit() {
-        if (committed) {
-            throw new IllegalStateException("Response already committed");
-        }
-        committed = true;
     }
 }
