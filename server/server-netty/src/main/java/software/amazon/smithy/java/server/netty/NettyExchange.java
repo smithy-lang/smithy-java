@@ -12,6 +12,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpContent;
 import io.netty.handler.codec.http.DefaultHttpResponse;
+import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpMethod;
@@ -215,6 +216,23 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
         }
         if (!keep) {
             target.set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+        }
+        if (!hasBody) {
+            // No body follows (HEAD, 204, 304), so no body framing may either: a chunked terminator here would
+            // be read as the start of the next response.
+            target.remove(HttpHeaderNames.TRANSFER_ENCODING);
+            var headOnly = new DefaultFullHttpResponse(
+                    io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
+                    response.status(),
+                    Unpooled.EMPTY_BUFFER,
+                    target,
+                    EmptyHttpHeaders.INSTANCE);
+            committed = true;
+            responseBody.close();
+            var write = ctx.writeAndFlush(headOnly);
+            lastWrite = write;
+            write.addListener(f -> owner.exchangeDone(ctx, keep && f.isSuccess()));
+            return;
         }
         committed = true;
         boolean ok = false;

@@ -925,49 +925,54 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         if (digits == 0) {
             throw new MalformedBodyException("Malformed chunk size");
         }
-        // chunk-ext = *( ";" name [ "=" ( token / quoted-string ) ] ), skipped but checked, within a bound.
+        // chunk-ext = *( ";" name [ "=" ( token / quoted-string ) ] ), skipped but checked. Every byte of the
+        // line counts against a small budget as it is read, so a peer cannot keep a request open by trickling
+        // an endless extension.
         int consumed = 0;
         while (c == ';') {
             int nameLength = 0;
-            while (Http1Syntax.isTokenChar(c = bodyByte())) {
+            while (Http1Syntax.isTokenChar(c = chunkLineByte(++consumed))) {
                 nameLength++;
-                consumed++;
             }
             if (nameLength == 0) {
                 throw new MalformedBodyException("Malformed chunk extension");
             }
             if (c == '=') {
-                c = bodyByte();
+                c = chunkLineByte(++consumed);
                 if (c == '"') {
-                    while ((c = bodyByte()) != '"') {
+                    while ((c = chunkLineByte(++consumed)) != '"') {
                         if (c == '\\') {
-                            c = bodyByte();
+                            c = chunkLineByte(++consumed);
                         }
-                        if (c < 0x20 && c != '\t' || c == 0x7F || ++consumed > MAX_CHUNK_LINE) {
+                        if (c < 0x20 && c != '\t' || c == 0x7F) {
                             throw new MalformedBodyException("Malformed chunk extension");
                         }
                     }
-                    c = bodyByte();
+                    c = chunkLineByte(++consumed);
                 } else {
                     int valueLength = 0;
                     while (Http1Syntax.isTokenChar(c)) {
                         valueLength++;
-                        consumed++;
-                        c = bodyByte();
+                        c = chunkLineByte(++consumed);
                     }
                     if (valueLength == 0) {
                         throw new MalformedBodyException("Malformed chunk extension");
                     }
                 }
             }
-            if (consumed > MAX_CHUNK_LINE) {
-                throw new MalformedBodyException("Malformed chunk extension");
-            }
         }
         if (c != '\r' || bodyByte() != '\n') {
             throw new MalformedBodyException("Malformed chunk size");
         }
         return size;
+    }
+
+    /** Reads one byte of a chunk-size line's extensions, failing once the line is over its budget. */
+    private int chunkLineByte(int consumed) throws IOException {
+        if (consumed > MAX_CHUNK_LINE) {
+            throw new MalformedBodyException("Chunk extensions too long");
+        }
+        return bodyByte();
     }
 
     /** Reads and discards the trailer section. Each line must be a well-formed field line. */
@@ -978,7 +983,8 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
             int c = bodyByte();
             total++;
             if (c == '\r') {
-                if (bodyByte() != '\n') {
+                // The blank line that ends the section counts too.
+                if (bodyByte() != '\n' || ++total > MAX_TRAILER_BYTES) {
                     throw new MalformedBodyException("Malformed trailers");
                 }
                 return;

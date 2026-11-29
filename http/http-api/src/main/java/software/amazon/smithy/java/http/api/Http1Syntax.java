@@ -111,21 +111,9 @@ public final class Http1Syntax {
         if (b[start] == '[') {
             int close = start + 1;
             while (close < end && b[close] != ']') {
-                int c = b[close];
-                if (hexDigit(c) < 0 && c != ':' && c != '.') {
-                    return false;
-                }
                 close++;
             }
-            // At least "[::]", and it must contain a colon to be an IPv6 literal.
-            if (close == end || close - start < 3) {
-                return false;
-            }
-            boolean colon = false;
-            for (int i = start + 1; i < close; i++) {
-                colon |= b[i] == ':';
-            }
-            if (!colon) {
+            if (close == end || !isIpv6Address(b, start + 1, close)) {
                 return false;
             }
             hostEnd = close + 1;
@@ -166,6 +154,87 @@ public final class Http1Syntax {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether bytes are an IPv6 address as written inside brackets: groups of one to four hex digits separated
+     * by colons, at most one {@code ::} standing for one or more zero groups, eight groups in all, optionally
+     * ending in a dotted IPv4 address that takes the place of the last two groups.
+     */
+    static boolean isIpv6Address(byte[] b, int start, int end) {
+        int groups = 0;
+        boolean compressed = false;
+        int i = start;
+        if (i + 1 < end && b[i] == ':' && b[i + 1] == ':') {
+            compressed = true;
+            i += 2;
+        }
+        while (i < end) {
+            int groupStart = i;
+            while (i < end && hexDigit(b[i]) >= 0) {
+                i++;
+            }
+            int length = i - groupStart;
+            if (i < end && b[i] == '.') {
+                // A trailing IPv4 address: it must run to the end.
+                if (!isIpv4Address(b, groupStart, end)) {
+                    return false;
+                }
+                groups += 2;
+                i = end;
+                break;
+            }
+            if (length == 0 || length > 4) {
+                return false;
+            }
+            groups++;
+            if (i == end) {
+                break;
+            }
+            if (b[i] != ':') {
+                return false;
+            }
+            i++;
+            if (i < end && b[i] == ':') {
+                if (compressed) {
+                    return false;
+                }
+                compressed = true;
+                i++;
+            } else if (i == end) {
+                // A single trailing colon.
+                return false;
+            }
+        }
+        return compressed ? groups < 8 : groups == 8;
+    }
+
+    private static boolean isIpv4Address(byte[] b, int start, int end) {
+        int parts = 0;
+        int i = start;
+        while (i < end) {
+            int value = 0;
+            int digits = 0;
+            while (i < end && b[i] >= '0' && b[i] <= '9') {
+                value = value * 10 + (b[i] - '0');
+                if (++digits > 3) {
+                    return false;
+                }
+                i++;
+            }
+            if (digits == 0 || value > 255) {
+                return false;
+            }
+            parts++;
+            if (i == end) {
+                break;
+            }
+            if (b[i] != '.' || i + 1 == end) {
+                return false;
+            }
+            i++;
+        }
+        return parts == 4;
     }
 
     /** The value of a hexadecimal digit, or -1 if the byte is not one. */

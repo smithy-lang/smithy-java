@@ -377,4 +377,49 @@ class NettyServerTest {
         assertThat(HttpRequestHandler.validTarget("http://[bad]/admin")).isFalse();
         assertThat(HttpRequestHandler.validTarget("http://[::1]:8080/a")).isTrue();
     }
+
+    @Test
+    void aStreamedHeadResponseCarriesNoBodyFraming() throws Exception {
+        byte[] payload = "hello".getBytes(StandardCharsets.UTF_8);
+        start(exchange -> exchange.respond(200, TEXT, DataStream.ofInputStream(new ByteArrayInputStream(payload))));
+        // A HEAD whose response would be chunked, then a GET on the same connection, in one write.
+        send("HEAD / HTTP/1.1\r\nHost: h\r\n\r\nGET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        var head = new ByteArrayOutputStream();
+        InputStream in = socket.getInputStream();
+        // Read exactly the HEAD response's head.
+        int state = 0;
+        while (state < 4) {
+            int c = in.read();
+            head.write(c);
+            state = (c == '\r' && (state == 0 || state == 2)) || (c == '\n' && (state == 1 || state == 3))
+                    ? state + 1
+                    : (c == '\r' ? 1 : 0);
+        }
+        assertThat(head.toString(StandardCharsets.ISO_8859_1)).startsWith("HTTP/1.1 200")
+                .doesNotContainIgnoringCase("transfer-encoding");
+        // What follows must be the GET's response, not a chunk terminator left over from the HEAD.
+        var get = read();
+        assertThat(get.status()).isEqualTo(200);
+        assertThat(get.body()).isEqualTo("hello");
+    }
+
+    @Test
+    void aHeadWhoseLinesWereConsumedButNeverCompletedIsHeldToTheDeadline() throws Exception {
+        start(ECHO, Duration.ofSeconds(1));
+        // Complete lines, which the decoder consumes, but no blank line to end the head.
+        send("GET / HTTP/1.1\r\nHost: h\r\n");
+        long start = System.nanoTime();
+        assertThat(closed()).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(8));
+    }
+
+    @Test
+    void aPipelinedHeadEndingAfterALineIsHeldToTheDeadline() throws Exception {
+        start(ECHO, Duration.ofSeconds(1));
+        send("GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n");
+        assertThat(read().body()).isEqualTo("GET /a|");
+        long start = System.nanoTime();
+        assertThat(closed()).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(8));
+    }
 }

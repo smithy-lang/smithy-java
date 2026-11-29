@@ -25,6 +25,7 @@ import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.ReferenceCountUtil;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
 import software.amazon.smithy.java.http.api.Http1Syntax;
@@ -239,20 +240,48 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
 
     // ---- head deadline
 
-    /** The request decoder, exposing how many bytes it holds that it has not yet turned into a message. */
+    /**
+     * The request decoder, tracking whether it is part-way through a request head. That is the case when it holds
+     * bytes it has not decoded, and also when it has consumed bytes (complete header lines, say) without yet
+     * producing the request: the count of unread bytes alone would miss the second.
+     */
     static final class RequestDecoder extends HttpRequestDecoder {
+        private boolean inBody;
+        private boolean headConsumed;
+
         RequestDecoder(int maxInitialLineLength, int maxHeaderSize) {
             super(maxInitialLineLength, maxHeaderSize, 8192);
         }
 
-        int buffered() {
-            return actualReadableBytes();
+        @Override
+        protected void decode(ChannelHandlerContext ctx, ByteBuf buffer, List<Object> out)
+                throws Exception {
+            int before = buffer.readableBytes();
+            int produced = out.size();
+            super.decode(ctx, buffer, out);
+            for (int i = produced; i < out.size(); i++) {
+                Object message = out.get(i);
+                if (message instanceof HttpRequest) {
+                    inBody = true;
+                    headConsumed = false;
+                }
+                if (message instanceof LastHttpContent) {
+                    inBody = false;
+                }
+            }
+            if (!inBody && out.size() == produced && buffer.readableBytes() < before) {
+                headConsumed = true;
+            }
+        }
+
+        /** Whether a request head has started to arrive and is not complete. */
+        boolean headIncomplete() {
+            return !inBody && (headConsumed || actualReadableBytes() > 0);
         }
     }
 
     /**
-     * Starts the head deadline if the decoder is holding the beginning of a request head: bytes it has not
-     * decoded, with no request in progress. Checked whenever a read finishes and whenever reads resume, so a
+     * Starts the head deadline if the decoder is part-way through a request head. Checked whenever a read finishes and whenever reads resume, so a
      * partial head that arrived behind a complete request is timed too. While an earlier request is being
      * handled the channel is not reading, and the client is not charged for that time. A head that arrives whole
      * never starts a timer.
@@ -262,12 +291,12 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                 || discarding
                 || head != null
                 || !ctx.channel().isActive()
-                || decoder.buffered() == 0) {
+                || !decoder.headIncomplete()) {
             return;
         }
         headTimer = ctx.executor().schedule(() -> {
             headTimer = null;
-            if (head == null && !running && !discarding && decoder.buffered() > 0) {
+            if (head == null && !running && !discarding && decoder.headIncomplete()) {
                 LOGGER.debug("Closing a connection whose request head did not arrive in time");
                 ctx.close();
             }

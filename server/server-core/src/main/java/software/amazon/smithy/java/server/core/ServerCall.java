@@ -49,6 +49,7 @@ public final class ServerCall implements RequestContext {
     private HttpHeaders headers;
     private ByteBuffer body;
     private DataStream replacedBody;
+    private InputStream replacedStream;
     private boolean bodyStreamed;
     private HttpRequest httpRequest;
 
@@ -156,6 +157,15 @@ public final class ServerCall implements RequestContext {
 
     /** Releases a body supplied by an interceptor. Called once, when the exchange ends. */
     void releaseReplacement() {
+        var stream = replacedStream;
+        if (stream != null) {
+            replacedStream = null;
+            try {
+                stream.close();
+            } catch (IOException e) {
+                // Nothing to do: the request is over.
+            }
+        }
         var replacement = replacedBody;
         if (replacement != null) {
             replacedBody = null;
@@ -169,7 +179,13 @@ public final class ServerCall implements RequestContext {
             return ByteBufferUtils.byteBufferInputStream(body.duplicate());
         }
         bodyStreamed = true;
-        return replacedBody != null ? replacedBody.asInputStream() : exchange.bodyStream();
+        if (replacedBody != null) {
+            // Kept so it can be closed when the exchange ends, whether or not the handler reads or closes it.
+            var stream = replacedBody.asInputStream();
+            replacedStream = stream;
+            return stream;
+        }
+        return exchange.bodyStream();
     }
 
     /**
@@ -405,7 +421,8 @@ public final class ServerCall implements RequestContext {
             this.replacedBody = newBody;
             this.body = null;
             var rebuilt = replacement.toModifiableCopy().setBody(new RequestBodyStream(this));
-            // The head describes the body the request now has.
+            // The head describes the body the request now has: its length, and no transfer coding from the wire.
+            rebuilt.headers().removeHeader(HeaderName.TRANSFER_ENCODING);
             long length = newBody.contentLength();
             if (length >= 0) {
                 rebuilt.setHeader(HeaderName.CONTENT_LENGTH, Long.toString(length));

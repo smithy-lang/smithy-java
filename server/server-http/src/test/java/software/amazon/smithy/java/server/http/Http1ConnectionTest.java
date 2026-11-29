@@ -630,6 +630,30 @@ class Http1ConnectionTest {
     }
 
     @Test
+    void anEndlessChunkExtensionIsRejectedAtTheLineBudgetNotAtItsDelimiter() throws Exception {
+        start(ECHO_OR_STATUS);
+        for (String prefix : List.of("1;", "1;a=", "1;a=\"")) {
+            // No delimiter is ever sent: the server must give up after a few hundred bytes, not wait for one.
+            send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" + prefix + "x".repeat(1000));
+            assertThat(read().status()).as(prefix).isEqualTo(400);
+            reconnect();
+        }
+    }
+
+    @Test
+    void theTrailerBudgetCountsEveryByteIncludingTheFinalLine() throws Exception {
+        start(ECHO_OR_STATUS);
+        // "A:\r\n" is four bytes: 2047 of them plus the final blank line is 8190, within the 8192 budget.
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n"
+                + "A:\r\n".repeat(2047) + "\r\n");
+        assertThat(read().status()).isEqualTo(200);
+        // One more line takes it to 8194, over the budget.
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n"
+                + "A:\r\n".repeat(2048) + "\r\n");
+        assertThat(read().status()).isEqualTo(400);
+    }
+
+    @Test
     void shutdownLetsTheRequestInFlightFinish() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
