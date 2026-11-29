@@ -12,6 +12,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.channels.ClosedChannelException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -95,5 +96,76 @@ class EpollRuntimeTest {
                 runtime,
                 new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
                 16)).isInstanceOf(Exception.class);
+    }
+
+    private static long pollers(String name) {
+        return Thread.getAllStackTraces().keySet().stream().filter(t -> t.getName().startsWith(name)).count();
+    }
+
+    @Test
+    void everyCallerOfCloseReturnsAfterThePollersHaveExited() throws Exception {
+        for (int round = 0; round < 50; round++) {
+            String name = "test-epoll-close-" + round;
+            var runtime = EpollRuntime.create(name, 2, 1 << 16);
+            assertThat(pollers(name)).isEqualTo(2);
+            var start = new CountDownLatch(1);
+            var observed = new ConcurrentLinkedQueue<Long>();
+            var closers = new Thread[4];
+            for (int i = 0; i < closers.length; i++) {
+                closers[i] = Thread.ofPlatform().start(() -> {
+                    try {
+                        start.await();
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    runtime.close();
+                    // Whichever caller this is, the pollers are gone by the time close() returns.
+                    observed.add(pollers(name));
+                });
+            }
+            start.countDown();
+            for (var closer : closers) {
+                closer.join();
+            }
+            assertThat(observed).hasSize(4).containsOnly(0L);
+        }
+    }
+
+    @Test
+    void everyCallerOfChannelCloseReturnsAfterTheSocketIsClosed() throws Exception {
+        try (var runtime = EpollRuntime.create("test-epoll", 2, 1 << 16);
+                var server = EpollServerChannel.listen(
+                        runtime,
+                        new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
+                        64)) {
+            for (int round = 0; round < 200; round++) {
+                try (var client = new Socket(InetAddress.getLoopbackAddress(), server.localAddress().getPort())) {
+                    client.setSoTimeout(5_000);
+                    var channel = server.accept(OPTIONS);
+                    var start = new CountDownLatch(1);
+                    var eof = new ConcurrentLinkedQueue<Integer>();
+                    var closers = new Thread[3];
+                    for (int i = 0; i < closers.length; i++) {
+                        closers[i] = Thread.ofPlatform().start(() -> {
+                            try {
+                                start.await();
+                                channel.close();
+                                // The socket is closed by now for every caller, so the peer is at end of stream
+                                // without waiting.
+                                eof.add(client.getInputStream().available() == 0 && !channel.isOpen() ? -1 : 0);
+                            } catch (Exception e) {
+                                eof.add(1);
+                            }
+                        });
+                    }
+                    start.countDown();
+                    for (var closer : closers) {
+                        closer.join();
+                    }
+                    assertThat(eof).hasSize(3).containsOnly(-1);
+                    assertThat(client.getInputStream().read()).isEqualTo(-1);
+                }
+            }
+        }
     }
 }

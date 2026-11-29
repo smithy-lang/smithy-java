@@ -352,20 +352,22 @@ final class HttpServer implements Server {
                 for (var connection : connections) {
                     connection.forceClose();
                 }
-                // Nothing else may be closing a socket when the pollers stop: end the sweeper, then give the
-                // connection threads, which were all just released, time to finish closing theirs.
+                // forceClose returns only when the socket is closed, whoever closed it, so every descriptor is
+                // gone now. End the sweeper, the only other thread that closes sockets, before the pollers stop.
                 stopped = true;
                 var sweeperThread = sweeper;
                 if (sweeperThread != null) {
                     LockSupport.unpark(sweeperThread);
                     joinAll(List.of(sweeperThread));
                 }
+                // The connection threads were all just released. Give them a moment to unwind; a handler that
+                // is still running holds no socket any more and cannot touch the pollers.
                 long closeDeadline = System.nanoTime() + CLOSE_WAIT_NANOS;
                 while (!connections.isEmpty() && System.nanoTime() - closeDeadline < 0) {
                     LockSupport.parkNanos(1_000_000L);
                 }
                 if (!connections.isEmpty()) {
-                    LOGGER.warn("{} connection(s) had not finished closing at shutdown", connections.size());
+                    LOGGER.warn("{} request(s) were still running at shutdown", connections.size());
                 }
                 closeEpoll();
                 result.complete(null);

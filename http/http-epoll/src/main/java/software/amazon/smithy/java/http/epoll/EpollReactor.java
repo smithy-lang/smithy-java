@@ -10,6 +10,7 @@ import io.netty.channel.epoll.EpollEventArray;
 import io.netty.channel.unix.FileDescriptor;
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import software.amazon.smithy.java.logging.InternalLogger;
 
 final class EpollReactor implements AutoCloseable {
@@ -28,6 +29,10 @@ final class EpollReactor implements AutoCloseable {
     private final Thread poller;
     private volatile boolean running = true;
     private volatile boolean started;
+    private final ReentrantReadWriteLock lifecycle =
+            new ReentrantReadWriteLock();
+    // Guarded by lifecycle: true once the descriptors and the event array have been given back.
+    private boolean released;
 
     EpollReactor(String name, int maxFds, int eventArrayLen) throws IOException {
         this.channels = new AtomicReferenceArray<>(maxFds);
@@ -70,8 +75,17 @@ final class EpollReactor implements AutoCloseable {
     }
 
     void start() {
+        // Marked first: once the thread may be running, only it releases the native resources. If it cannot be
+        // started at all, they are released here.
         started = true;
-        poller.start();
+        try {
+            poller.start();
+        } catch (Throwable t) {
+            started = false;
+            running = false;
+            releaseNative();
+            throw t;
+        }
     }
 
     int epfd() {
@@ -86,21 +100,44 @@ final class EpollReactor implements AutoCloseable {
         if (fd >= channels.length()) {
             throw new IOException("fd " + fd + " exceeds map capacity " + channels.length());
         }
-        channels.set(fd, ch);
-        EpollAccess.epollCtlAdd(epfd, fd, flags);
+        lifecycle.readLock().lock();
+        try {
+            if (released) {
+                throw new IOException("epoll runtime is closed");
+            }
+            channels.set(fd, ch);
+            EpollAccess.epollCtlAdd(epfd, fd, flags);
+        } finally {
+            lifecycle.readLock().unlock();
+        }
     }
 
     /** Change interest flags for an already-registered fd (e.g. arm/disarm EPOLLOUT). */
     void ctlMod(int fd, int flags) throws IOException {
-        EpollAccess.epollCtlMod(epfd, fd, flags);
+        lifecycle.readLock().lock();
+        try {
+            if (released) {
+                throw new IOException("epoll runtime is closed");
+            }
+            EpollAccess.epollCtlMod(epfd, fd, flags);
+        } finally {
+            lifecycle.readLock().unlock();
+        }
     }
 
     /** Remove an fd from epoll and clear its slot. Safe to call once per fd before close(). */
     void deregister(int fd) {
+        lifecycle.readLock().lock();
         try {
-            EpollAccess.epollCtlDel(epfd, fd);
-        } catch (IOException ignore) {
-            // fd may already be gone (e.g. closed); DEL on a closed fd is harmless here.
+            if (!released) {
+                try {
+                    EpollAccess.epollCtlDel(epfd, fd);
+                } catch (IOException ignore) {
+                    // fd may already be gone (e.g. closed); DEL on a closed fd is harmless here.
+                }
+            }
+        } finally {
+            lifecycle.readLock().unlock();
         }
         if (fd < channels.length()) {
             channels.set(fd, null);
@@ -140,24 +177,32 @@ final class EpollReactor implements AutoCloseable {
         }
     }
 
-    /** Wake the poller (used to unblock epoll_wait during shutdown). */
+    /** Wake the poller (used to unblock epoll_wait during shutdown). A no-op once the poller has exited. */
     void wakeup() {
-        EpollAccess.eventFdWrite(evfd, 1L);
+        lifecycle.readLock().lock();
+        try {
+            if (!released) {
+                EpollAccess.eventFdWrite(evfd, 1L);
+            }
+        } finally {
+            lifecycle.readLock().unlock();
+        }
     }
 
     /**
-     * Stop the poller. The epoll and event descriptors and the native event array are released by the poller
-     * thread itself as it exits, never while it may still be using them, so this is safe even if the caller is
-     * interrupted or the poller is slow to stop. Idempotent.
+     * Stop the poller and wait until it has exited and released its descriptors and native event array.
+     *
+     * <p>The descriptors are released by the poller itself, under the write side of the lifecycle lock; every
+     * operation that names them by number (the wakeup here, and the epoll_ctl calls) runs under the read side and
+     * checks that they are still held. So nothing can act on a descriptor number after it has been given back to
+     * the kernel, whatever the interleaving of the closing thread and the poller. Every caller, not only the
+     * first, returns after teardown is complete. Safe if the caller is interrupted; idempotent.
      */
     @Override
     public void close() {
-        if (!running) {
-            return;
-        }
         running = false;
-        if (!poller.isAlive() && !started) {
-            // Never started: nothing else will release these.
+        if (!started) {
+            // The poller thread never ran, so nothing else will release these.
             releaseNative();
             return;
         }
@@ -167,7 +212,7 @@ final class EpollReactor implements AutoCloseable {
             try {
                 poller.join();
             } catch (InterruptedException e) {
-                // Keep waiting: the poller owns the native memory until it has exited.
+                // Keep waiting: the poller owns the descriptors and native memory until it has exited.
                 interrupted = true;
             }
         }
@@ -177,17 +222,26 @@ final class EpollReactor implements AutoCloseable {
     }
 
     private void releaseNative() {
+        lifecycle.writeLock().lock();
         try {
-            epollFd.close();
-        } catch (IOException ignore) {
-            // best effort
+            if (released) {
+                return;
+            }
+            released = true;
+            try {
+                epollFd.close();
+            } catch (IOException ignore) {
+                // best effort
+            }
+            try {
+                eventFd.close();
+            } catch (IOException ignore) {
+                // best effort
+            }
+            EpollAccess.free(events);
+        } finally {
+            lifecycle.writeLock().unlock();
         }
-        try {
-            eventFd.close();
-        } catch (IOException ignore) {
-            // best effort
-        }
-        EpollAccess.free(events);
     }
 
 }

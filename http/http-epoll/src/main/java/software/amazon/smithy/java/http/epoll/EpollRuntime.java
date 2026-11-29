@@ -128,8 +128,17 @@ public final class EpollRuntime implements AutoCloseable {
     }
 
     private void start() {
-        for (EpollReactor r : reactors) {
-            r.start();
+        boolean ok = false;
+        try {
+            for (EpollReactor r : reactors) {
+                r.start();
+            }
+            ok = true;
+        } finally {
+            if (!ok) {
+                // A poller thread could not be started: stop the ones that were, release the rest.
+                close();
+            }
         }
     }
 

@@ -670,28 +670,32 @@ public final class EpollChannel {
         return fd;
     }
 
+    /**
+     * Close the channel. Returns only once the descriptor has been deregistered and closed, whichever caller
+     * does it: a second caller waits for the first, so "close() returned" always means the socket is gone.
+     */
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
-        }
-        // `closed` is now set, so any syscall helper that has not yet taken the read lock will see it and
-        // bail. Wake parked waiters first (this never blocks): a thread parked in awaitReadable/Writable
-        // holds no lock, so it can wake, observe `closed`, and release without contending for the fd lock.
-        readReady = true;
-        writeReady = true;
-        Thread r = reader;
-        Thread w = writer;
-        if (r != null) {
-            LockSupport.unpark(r);
-        }
-        if (w != null) {
-            LockSupport.unpark(w);
-        }
-        // Take the write lock to release the fd. This drains any syscall already in flight under the read
-        // lock and blocks new ones, so socket.close() (which returns the fd number to the kernel) cannot
-        // overlap a recv/send/writev. The non-blocking syscalls return promptly, so this wait is bounded.
+        // The write lock is taken first. It waits for any syscall in flight under the read lock (they are
+        // non-blocking, so this is brief) and holds off new ones, so socket.close(), which returns the fd number
+        // to the kernel, cannot overlap a recv/send/writev/epoll_ctl on that number. It also makes close
+        // complete for every caller: one that loses the race blocks here until the winner has finished.
         fdLock.writeLock().lock();
         try {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            // Wake parked waiters. They hold no lock while parked; on waking they see `closed`, either directly
+            // or after taking the read lock once this method has released the write lock.
+            readReady = true;
+            writeReady = true;
+            Thread r = reader;
+            Thread w = writer;
+            if (r != null) {
+                LockSupport.unpark(r);
+            }
+            if (w != null) {
+                LockSupport.unpark(w);
+            }
             runtime.deregister(fd);
             socket.close();
         } catch (IOException ignore) {
