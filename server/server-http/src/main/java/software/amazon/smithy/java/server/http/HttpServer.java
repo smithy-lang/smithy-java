@@ -177,7 +177,11 @@ final class HttpServer implements Server {
         };
     }
 
-    /** Poller threads: a quarter of the processors, between 1 and 8, unless set by system property. */
+    /**
+     * Poller threads: an eighth of the processors, between 1 and 4, unless set by system property. Measured on a
+     * 32-processor server at 256 connections, throughput and CPU per request did not depend on the count, and p99
+     * got worse with more pollers (16 worse than 8, 8 worse than 4).
+     */
     private static int epollShards() {
         Integer configured = Integer.getInteger(SHARDS_PROPERTY);
         if (configured != null) {
@@ -186,7 +190,7 @@ final class HttpServer implements Server {
             }
             return configured;
         }
-        return Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() / 4));
+        return Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 8));
     }
 
     /**
