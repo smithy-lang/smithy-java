@@ -38,9 +38,11 @@ final class ServerChannelInitializer extends ChannelInitializer<Channel> {
         channel.closeFuture().addListener(f -> server.connectionCount.decrementAndGet());
         server.register(channel);
         int maxHead = config.maxHeaderBytes();
+        var requests = new HttpRequestHandler(server, handler, requestExecutor, config);
         channel.pipeline()
+                .addLast("headWatch", requests.new HeadWatch())
                 .addLast("http1Codec", new HttpServerCodec(maxHead, maxHead, 8192))
                 .addLast("idle", new IdleStateHandler(0, 0, config.idleTimeout().toMillis(), TimeUnit.MILLISECONDS))
-                .addLast("requests", new HttpRequestHandler(server, handler, requestExecutor, config));
+                .addLast("requests", requests);
     }
 }

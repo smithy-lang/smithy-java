@@ -49,6 +49,7 @@ public final class ServerCall implements RequestContext {
     private HttpHeaders headers;
     private ByteBuffer body;
     private DataStream replacedBody;
+    private boolean bodyReplaced;
     private boolean bodyStreamed;
     private HttpRequest httpRequest;
 
@@ -178,7 +179,10 @@ public final class ServerCall implements RequestContext {
         if (body != null) {
             return body.remaining();
         }
-        return replacedBody != null ? replacedBody.contentLength() : exchange.contentLength();
+        if (replacedBody != null) {
+            return replacedBody.contentLength();
+        }
+        return bodyReplaced ? 0 : exchange.contentLength();
     }
 
     /** What the claiming protocol remembered about this request while claiming or routing it. */
@@ -368,10 +372,23 @@ public final class ServerCall implements RequestContext {
         this.path = newPath == null || newPath.isEmpty() ? "/" : newPath;
         this.rawQuery = frozen.uri().getQuery();
         this.headers = frozen.headers();
-        var newBody = frozen.body();
+        var newBody = replacement.body();
         if (newBody != null && !(newBody instanceof RequestBodyStream)) {
-            this.replacedBody = newBody;
-            this.body = null;
+            if (newBody.hasKnownLength() && newBody.isReplayable()) {
+                // Take a private copy now: the interceptor may keep and change the bytes it supplied, and what
+                // authentication verifies must be what is deserialized.
+                var supplied = newBody.asByteBuffer();
+                byte[] copy = new byte[supplied.remaining()];
+                supplied.get(supplied.position(), copy);
+                this.body = ByteBuffer.wrap(copy);
+                this.replacedBody = null;
+            } else {
+                this.replacedBody = newBody;
+                this.body = null;
+            }
+            this.bodyReplaced = true;
+            // Later hooks see the body only through the same read-only facade as an original body.
+            frozen = replacement.toModifiableCopy().setBody(new RequestBodyStream(this)).toUnmodifiable();
         }
         this.httpRequest = frozen;
     }

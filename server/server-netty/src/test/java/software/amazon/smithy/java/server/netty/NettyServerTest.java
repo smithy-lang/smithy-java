@@ -60,6 +60,10 @@ class NettyServerTest {
     };
 
     private void start(ExchangeHandler handler) throws IOException {
+        start(handler, Duration.ofSeconds(30));
+    }
+
+    private void start(ExchangeHandler handler, Duration headTimeout) throws IOException {
         var config = new ServerConfig(
                 List.of(),
                 List.of(),
@@ -72,7 +76,7 @@ class NettyServerTest {
                 1024,
                 1024,
                 Duration.ofSeconds(60),
-                Duration.ofSeconds(30),
+                headTimeout,
                 null,
                 100,
                 0,
@@ -287,5 +291,71 @@ class NettyServerTest {
         send("GET /bad HTTP/1.1\r\nHost: h\r\n\r\n");
         var all = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
         assertThat(all.length()).isLessThan(1000);
+    }
+
+    @Test
+    void aContinueOwedBehindAnEarlierResponseIsSentInItsTurn() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        start(exchange -> {
+            if (exchange.path().equals("/first")) {
+                entered.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            ECHO.handle(exchange);
+        });
+        // One write: the first request, and the head of a second that waits for 100 Continue.
+        send("GET /first HTTP/1.1\r\nHost: h\r\n\r\n"
+                + "POST /second HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n");
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(100);
+        release.countDown();
+        assertThat(read().body()).isEqualTo("GET /first|");
+        assertThat(read().status()).isEqualTo(100);
+        send("ok");
+        assertThat(read().body()).isEqualTo("POST /second|ok");
+    }
+
+    @Test
+    void aHeadThatDoesNotArriveInTimeClosesTheConnection() throws Exception {
+        start(ECHO, Duration.ofSeconds(1));
+        long start = System.nanoTime();
+        boolean closed = false;
+        try {
+            for (char c : "GET / HTTP/1.1\r\nHost: h\r\nX-Test: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".toCharArray()) {
+                send(String.valueOf(c));
+                Thread.sleep(300);
+            }
+        } catch (IOException e) {
+            closed = true;
+        }
+        assertThat(closed || closed()).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(8));
+    }
+
+    @Test
+    void aWholeHeadNeverTripsTheHeadTimer() throws Exception {
+        start(ECHO, Duration.ofSeconds(1));
+        send("GET /a HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /a|");
+        Thread.sleep(1500);
+        send("GET /b HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /b|");
+    }
+
+    @Test
+    void rejectsInvalidTargets() throws Exception {
+        start(ECHO);
+        send("GET http://h#fragment/admin HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().status()).isEqualTo(400);
+        assertThat(HttpRequestHandler.validTarget("/a?b=c")).isTrue();
+        assertThat(HttpRequestHandler.validTarget("http://h:80/a")).isTrue();
+        assertThat(HttpRequestHandler.validTarget("ftp://h/a")).isFalse();
+        assertThat(HttpRequestHandler.validTarget("http://u@h/a")).isFalse();
+        assertThat(HttpRequestHandler.validTarget("http:///a")).isFalse();
     }
 }

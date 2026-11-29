@@ -458,6 +458,92 @@ class Http1ConnectionTest {
         assertThat(events).containsExactly("terminated:true", "terminated:true");
     }
 
+    /** Like the pipeline: a transport-level failure reading the body becomes a plain status response. */
+    private static final ExchangeHandler ECHO_OR_STATUS = exchange -> {
+        try {
+            ECHO.handle(exchange);
+        } catch (ServerHttpException e) {
+            exchange.respond(e.statusCode(), TEXT, ByteBuffer.allocate(0));
+        }
+    };
+
+    private void reconnect() throws IOException {
+        socket.close();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        socket.setSoTimeout(10_000);
+    }
+
+    @Test
+    void rejectsMalformedChunkSizesExtensionsAndTrailers() throws Exception {
+        start(ECHO_OR_STATUS);
+        for (String body : List.of(
+                "1junk\r\nx\r\n0\r\n\r\n",
+                "0x10\r\n\r\n",
+                "1 \r\nx\r\n0\r\n\r\n",
+                "1;ext=\u0001\r\nx\r\n0\r\n\r\n",
+                "1\r\nxy\r\n0\r\n\r\n",
+                "1\r\nx\r\n0\r\nbogus-trailer\r\n\r\n",
+                "1\r\nx\r\n0\r\n: novalue\r\n\r\n")) {
+            send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" + body
+                    + "GET /smuggled HTTP/1.1\r\nHost: h\r\n\r\n");
+            assertThat(read().status()).as(body).isEqualTo(400);
+            // The connection is closed: nothing after the malformed body is treated as a request.
+            assertThat(closed()).as(body).isTrue();
+            reconnect();
+        }
+        // Well-formed extensions and trailers are still accepted.
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + "2;a=b;c\r\nhi\r\n0\r\nX-T: v\r\nX-U:\r\n\r\n");
+        assertThat(read().body()).isEqualTo("POST /|null|hi");
+    }
+
+    @Test
+    void readsChunkedFramingSplitAcrossReads() throws Exception {
+        start(ECHO);
+        String request = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + "a;x=y\r\n0123456789\r\n3\r\nabc\r\n0\r\nX-T: v\r\n\r\nGET /n HTTP/1.1\r\nHost: h\r\n\r\n";
+        for (char c : request.toCharArray()) {
+            send(String.valueOf(c));
+        }
+        assertThat(read().body()).isEqualTo("POST /|null|0123456789abc");
+        assertThat(read().body()).isEqualTo("GET /n|null|");
+    }
+
+    @Test
+    void validatesTheWholeAbsoluteFormTarget() throws Exception {
+        start(ECHO);
+        for (String target : List.of(
+                "http://h#fragment/admin",
+                "ht\u0001tp://h/admin",
+                "ftp://h/admin",
+                "http:///admin",
+                "http://user@h/admin",
+                "//h/admin#x")) {
+            send("GET " + target + " HTTP/1.1\r\nHost: h\r\n\r\n");
+            assertThat(read().status()).as(target).isEqualTo(400);
+            reconnect();
+        }
+    }
+
+    @Test
+    void aClosingConnectionDoesNotWaitForAnUnreadBody() throws Exception {
+        List<String> events = new ArrayList<>();
+        start(exchange -> {
+            exchange.respond(401, TEXT, ByteBuffer.allocate(0));
+            long start = System.nanoTime();
+            exchange.terminate(true);
+            events.add(Duration.ofNanos(System.nanoTime() - start).toMillis() < 1000 ? "prompt" : "slow");
+        });
+        // The body is declared and never sent. Termination must not sit reading it.
+        send("POST / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: 64000\r\n\r\n");
+        assertThat(read().status()).isEqualTo(401);
+        Thread.sleep(200);
+        assertThat(events).containsExactly("prompt");
+        socket.shutdownOutput();
+        assertThat(closed()).isTrue();
+    }
+
     @Test
     void shutdownLetsTheRequestInFlightFinish() throws Exception {
         var entered = new CountDownLatch(1);

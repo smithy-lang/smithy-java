@@ -25,6 +25,7 @@ import io.netty.util.ReferenceCountUtil;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledFuture;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.core.ExchangeHandler;
@@ -59,12 +60,18 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
     private boolean running;
     private final ArrayDeque<Object> pending = new ArrayDeque<>(2);
     private long pendingBytes;
+    private boolean continueOwed;
+    /** Bytes have arrived since the last complete request, and no head has been decoded from them yet. */
+    private boolean rawSinceHead;
+    private ScheduledFuture<?> headTimer;
+    private final long headTimeoutMillis;
 
     HttpRequestHandler(NettyServer server, ExchangeHandler handler, Executor executor, ServerConfig config) {
         this.server = server;
         this.handler = handler;
         this.executor = executor;
         this.maxBodyBytes = config.maxRequestBodyBytes();
+        this.headTimeoutMillis = Math.max(1, config.headerReadTimeout().toMillis());
     }
 
     @Override
@@ -84,9 +91,20 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                     reject(ctx, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
                     return;
                 }
-                // An interim response may only be sent when no earlier response is still owed.
-                if (HttpUtil.is100ContinueExpected(request) && !running && pending.isEmpty()) {
-                    ctx.writeAndFlush(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE));
+                if (!validTarget(request.uri())) {
+                    reject(ctx, HttpResponseStatus.BAD_REQUEST);
+                    return;
+                }
+                rawSinceHead = false;
+                cancelHeadTimer();
+                // An interim response may only be sent when no earlier response is still owed. Otherwise it is
+                // remembered and sent when the responses ahead of it are done.
+                if (HttpUtil.is100ContinueExpected(request)) {
+                    if (!running && pending.isEmpty()) {
+                        sendContinue(ctx);
+                    } else {
+                        continueOwed = true;
+                    }
                 }
                 head = request;
                 body = new byte[(int) Math.min(Math.max(length, 0), PREALLOCATION_CAP)];
@@ -110,6 +128,8 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                     bodyLength += readable;
                 }
                 if (content instanceof LastHttpContent) {
+                    // The client sent the body without waiting: no interim response is owed any more.
+                    continueOwed = false;
                     // The array belongs to the request from here on: it is never reused.
                     var exchange = new NettyExchange(this, ctx, head, body, bodyLength);
                     head = null;
@@ -162,7 +182,99 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
             writeRejection(ctx, rejection.status());
         } else {
             running = false;
+            if (continueOwed && head != null) {
+                continueOwed = false;
+                sendContinue(ctx);
+            }
             ctx.channel().config().setAutoRead(true);
+        }
+    }
+
+    private static void sendContinue(ChannelHandlerContext ctx) {
+        ctx.writeAndFlush(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE));
+    }
+
+    /**
+     * The request target as the built-in engine accepts it: no controls, spaces, non-ASCII or fragment, and an
+     * absolute form only with an http or https scheme and a plain authority.
+     */
+    static boolean validTarget(String uri) {
+        int length = uri.length();
+        if (length == 0) {
+            return false;
+        }
+        for (int i = 0; i < length; i++) {
+            char c = uri.charAt(i);
+            if (c <= 0x20 || c >= 0x7F || c == '#') {
+                return false;
+            }
+        }
+        if (uri.charAt(0) == '/' || uri.equals("*")) {
+            return true;
+        }
+        int authority;
+        if (uri.regionMatches(true, 0, "http://", 0, 7)) {
+            authority = 7;
+        } else if (uri.regionMatches(true, 0, "https://", 0, 8)) {
+            authority = 8;
+        } else {
+            return false;
+        }
+        int end = authority;
+        while (end < length && uri.charAt(end) != '/' && uri.charAt(end) != '?') {
+            char c = uri.charAt(end);
+            if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+                    || c >= '0' && c <= '9'
+                    || c == '.'
+                    || c == '-'
+                    || c == ':'
+                    || c == '['
+                    || c == ']'
+                    || c == '_'
+                    || c == '%')) {
+                return false;
+            }
+            end++;
+        }
+        return end > authority;
+    }
+
+    // ---- head deadline
+
+    /**
+     * Sits in front of the HTTP decoder and notices bytes that arrive while no request head has been decoded. If
+     * a read leaves a head incomplete, a timer is started; it is cancelled when the head is decoded. A head that
+     * arrives whole, the usual case, never starts a timer.
+     */
+    final class HeadWatch extends ChannelInboundHandlerAdapter {
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            if (head == null && !discarding) {
+                rawSinceHead = true;
+            }
+            ctx.fireChannelRead(msg);
+        }
+
+        @Override
+        public void channelReadComplete(ChannelHandlerContext ctx) {
+            if (rawSinceHead && head == null && headTimer == null && !discarding && ctx.channel().isActive()) {
+                headTimer = ctx.executor().schedule(() -> {
+                    headTimer = null;
+                    if (rawSinceHead && head == null) {
+                        LOGGER.debug("Closing a connection whose request head did not arrive in time");
+                        ctx.close();
+                    }
+                }, headTimeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
+            ctx.fireChannelReadComplete();
+        }
+    }
+
+    private void cancelHeadTimer() {
+        var timer = headTimer;
+        if (timer != null) {
+            headTimer = null;
+            timer.cancel(false);
         }
     }
 

@@ -8,10 +8,12 @@ package software.amazon.smithy.java.server.rpcv2;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.InputStream;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -30,6 +32,7 @@ import smithy.protocoltests.rpcv2Cbor.model.SimpleScalarPropertiesOutput;
 import smithy.protocoltests.rpcv2Cbor.service.RpcV2Protocol;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.cbor.Rpcv2CborCodec;
+import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.schema.ApiOperation;
 import software.amazon.smithy.java.core.schema.ApiService;
 import software.amazon.smithy.java.core.schema.Schema;
@@ -40,15 +43,19 @@ import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpResponse;
+import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.OperationHandler;
+import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerBuilder;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.java.server.auth.AuthenticationRequest;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.core.InProcessExchange;
+import software.amazon.smithy.java.server.core.ServerExchange;
 import software.amazon.smithy.java.server.core.ServerPipeline;
 import software.amazon.smithy.java.server.interceptors.CompletionHook;
 import software.amazon.smithy.java.server.interceptors.InputHook;
@@ -63,6 +70,7 @@ import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
 import software.amazon.smithy.java.server.observe.RequestOutcome;
 import software.amazon.smithy.java.server.observe.RequestRecord;
 import software.amazon.smithy.model.shapes.ShapeId;
+import software.amazon.smithy.model.traits.OptionalAuthTrait;
 import software.amazon.smithy.protocol.traits.Rpcv2CborTrait;
 
 /**
@@ -651,13 +659,206 @@ class ServerPipelineTest {
         assertThat(records.get(0).context()).isNotInstanceOf(software.amazon.smithy.java.server.core.ServerCall.class);
     }
 
+    // ---- second review round
+
+    /** An exchange whose termination result and arguments the test controls and records. */
+    private static final class ObservedExchange implements ServerExchange {
+        private final InProcessExchange delegate;
+        private final boolean terminateResult;
+        final List<String> events = new ArrayList<>();
+
+        ObservedExchange(HttpRequest request, boolean terminateResult) {
+            this.delegate = new InProcessExchange(request);
+            this.terminateResult = terminateResult;
+        }
+
+        @Override
+        public String method() {
+            return delegate.method();
+        }
+
+        @Override
+        public String path() {
+            return delegate.path();
+        }
+
+        @Override
+        public String rawQuery() {
+            return delegate.rawQuery();
+        }
+
+        @Override
+        public HttpHeaders headers() {
+            return delegate.headers();
+        }
+
+        @Override
+        public HttpVersion version() {
+            return delegate.version();
+        }
+
+        @Override
+        public ConnectionInfo connection() {
+            return delegate.connection();
+        }
+
+        @Override
+        public long contentLength() {
+            return delegate.contentLength();
+        }
+
+        @Override
+        public ByteBuffer readBody(long maxBytes) {
+            return delegate.readBody(maxBytes);
+        }
+
+        @Override
+        public InputStream bodyStream() {
+            return delegate.bodyStream();
+        }
+
+        @Override
+        public void respond(int status, HttpHeaders headers, ByteBuffer body) {
+            events.add("respond");
+            delegate.respond(status, headers, body);
+        }
+
+        @Override
+        public void respond(int status, HttpHeaders headers, DataStream body) {
+            events.add("respond");
+            delegate.respond(status, headers, body);
+        }
+
+        @Override
+        public boolean isCommitted() {
+            return delegate.isCommitted();
+        }
+
+        @Override
+        public boolean terminate(boolean awaitTransmission) {
+            events.add("terminate:" + awaitTransmission);
+            return terminateResult;
+        }
+    }
+
+    @Test
+    void aResponseThatWasNotWrittenIsReportedAsAFailure() {
+        var records = new ArrayList<RequestRecord>();
+        var recorder = new Recorder();
+        var pipeline = pipeline(service(), b -> b.interceptors(recorder).addObserver(records::add));
+        var exchange = new ObservedExchange(scalars("x"), false);
+        pipeline.handle(exchange);
+        assertThat(records.get(0).outcome()).isEqualTo(RequestOutcome.FRAMEWORK_FAILURE);
+        assertThat(records.get(0).error()).isInstanceOf(java.io.IOException.class);
+        assertThat(recorder.completion.error()).isInstanceOf(java.io.IOException.class);
+        assertThat(recorder.completion.responseComplete()).isFalse();
+        // Completion is reported after termination, and the transport was asked to wait for the write.
+        assertThat(exchange.events).containsExactly("respond", "terminate:true");
+    }
+
+    @Test
+    void terminationWaitsForTheWriteOnlyWhenObservedOrLimited() {
+        var unobserved = new ObservedExchange(scalars("x"), true);
+        pipeline(service(), b -> b).handle(unobserved);
+        assertThat(unobserved.events).containsExactly("respond", "terminate:false");
+
+        // A concurrency limit counts a response that is still being written.
+        var limited = new ObservedExchange(scalars("x"), true);
+        pipeline(service(), b -> b.maxConcurrentRequests(4)).handle(limited);
+        assertThat(limited.events).containsExactly("respond", "terminate:true");
+    }
+
+    @Test
+    void theCompletionSnapshotDoesNotChangeAfterwards() {
+        var key = Context.<String>key("test-attribute");
+        var live = new ArrayList<RequestContext>();
+        var recorder = new Recorder();
+        var pipeline = pipeline(service((input, context) -> {
+            context.attributes().put(key, "during");
+            live.add(context);
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()), b -> b.interceptors(recorder));
+        InProcessExchange.call(pipeline, scalars("x"));
+        var snapshot = recorder.completion.context();
+        assertThat(snapshot.attributes().get(key)).isEqualTo("during");
+        // The handler kept its context and changes it later: the report is unaffected, and cannot be changed.
+        live.get(0).attributes().put(key, "after");
+        assertThat(snapshot.attributes().get(key)).isEqualTo("during");
+        assertThatThrownBy(() -> snapshot.attributes().put(key, "tampered"))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void aReplacedRequestBodyIsOwnedAndReadOnly() {
+        byte[] supplied = toBytes(CODEC.serialize(SimpleScalarPropertiesInput.builder().stringValue("good").build()));
+        var seen = new ArrayList<ByteBuffer>();
+        var replace = new ServerInterceptor() {
+            @Override
+            public <RequestT> RequestT modifyBeforeRouting(RequestHook<RequestT> hook) {
+                return hook.asRequestType(hook.mapRequest(HttpRequest.class)
+                        .toModifiableCopy()
+                        .setBody(DataStream.ofBytes(supplied, "application/cbor")));
+            }
+
+            @Override
+            public void readAfterAuthentication(OperationRequestHook<?, ?, ?> hook) {
+                // The interceptor kept the array it supplied and scribbles on it after routing.
+                Arrays.fill(supplied, (byte) 0);
+                seen.add(hook.mapRequest(HttpRequest.class).body().asByteBuffer());
+            }
+        };
+        var pipeline = pipeline(service(), b -> b.interceptors(replace));
+        var response = InProcessExchange.call(pipeline, scalars("original"));
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(stringValue(response)).isEqualTo("good");
+        assertThat(seen.get(0).isReadOnly()).isTrue();
+    }
+
+    private static byte[] toBytes(ByteBuffer buffer) {
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.duplicate().get(bytes);
+        return bytes;
+    }
+
+    @Test
+    void optionalAuthNeedsAnAuthenticatorForEverySchemeItAdvertises() {
+        var apiKey = ShapeId.from("smithy.api#httpApiKeyAuth");
+        var operation = new Authenticated<>(SimpleScalarProperties.instance(), List.of(BEARER, apiKey), true);
+        var service = Service.builder(RpcV2Protocol.$SCHEMA, TypeRegistry.empty(), new GeneratedSchemaIndex())
+                .protocols(Rpcv2CborTrait.ID)
+                .operation(operation, ECHO)
+                .build();
+        // Only bearer is covered: an invalid API key would otherwise be ignored and the request run as anonymous.
+        assertThatThrownBy(() -> pipeline(service, b -> b.addAuthenticator(bearer())))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("httpApiKeyAuth");
+
+        var bearerOnly = new Authenticated<>(SimpleScalarProperties.instance(), List.of(BEARER), true);
+        var covered = Service.builder(RpcV2Protocol.$SCHEMA, TypeRegistry.empty(), new GeneratedSchemaIndex())
+                .protocols(Rpcv2CborTrait.ID)
+                .operation(bearerOnly, ECHO)
+                .build();
+        var pipeline = pipeline(covered, b -> b.addAuthenticator(bearer()));
+        // No credentials: anonymous is allowed. Bad credentials: rejected, not downgraded to anonymous.
+        assertThat(InProcessExchange.call(pipeline, scalars("x")).statusCode()).isEqualTo(200);
+        assertThat(InProcessExchange.call(pipeline, withAuthorization(scalars("x"), "Bearer bad")).statusCode())
+                .isEqualTo(401);
+    }
+
     // ---- authentication
 
     private record Caller(String name) implements Identity {}
 
     /** The generated operation, but with an auth scheme, as a model with {@code @httpBearerAuth} would have. */
     private record Authenticated<I extends SerializableStruct, O extends SerializableStruct>(
-            ApiOperation<I, O> delegate) implements ApiOperation<I, O> {
+            ApiOperation<I, O> delegate,
+            List<ShapeId> schemes,
+            boolean optional) implements ApiOperation<I, O> {
+
+        Authenticated(ApiOperation<I, O> delegate) {
+            this(delegate, List.of(BEARER), false);
+        }
+
         @Override
         public ShapeBuilder<I> inputBuilder() {
             return delegate.inputBuilder();
@@ -670,7 +871,11 @@ class ServerPipelineTest {
 
         @Override
         public Schema schema() {
-            return delegate.schema();
+            return optional
+                    ? Schema.createOperation(
+                            delegate.schema().id(),
+                            new OptionalAuthTrait())
+                    : delegate.schema();
         }
 
         @Override
@@ -690,7 +895,7 @@ class ServerPipelineTest {
 
         @Override
         public List<ShapeId> effectiveAuthSchemes() {
-            return List.of(BEARER);
+            return schemes;
         }
 
         @Override

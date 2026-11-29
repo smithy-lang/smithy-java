@@ -27,12 +27,17 @@ final class CompletedContext implements RequestContext, ConnectionInfo {
     private final SocketAddress remoteAddress;
     private final SocketAddress localAddress;
     private final SSLSession tlsSession;
+    private final boolean cancelled;
 
     CompletedContext(ServerCall call) {
         this.requestId = call.requestId();
         this.operation = call.operation();
         this.identity = call.identity();
-        this.attributes = call.attributes();
+        // A copy: later changes to the request's attributes do not change what was reported.
+        var copy = Context.create();
+        call.attributes().copyTo(copy);
+        this.attributes = Context.unmodifiableView(copy);
+        this.cancelled = call.isCancelled();
         var connection = call.connection();
         this.remoteAddress = connection.remoteAddress();
         this.localAddress = connection.localAddress();
@@ -61,7 +66,7 @@ final class CompletedContext implements RequestContext, ConnectionInfo {
 
     @Override
     public boolean isCancelled() {
-        return false;
+        return cancelled;
     }
 
     @Override

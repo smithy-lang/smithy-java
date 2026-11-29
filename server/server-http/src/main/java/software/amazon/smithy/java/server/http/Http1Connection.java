@@ -128,30 +128,32 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
     private InputStream socketIn;
     private OutputStream socketOut;
 
-    // What the connection thread is waiting for, and since which tick of the server's clock. Written by the
-    // connection thread, read by the server's sweeper, which closes connections that wait too long. Reads carry no
-    // socket timeout: a timed read arms and cancels a timer for every request.
+    // What the connection thread is waiting on the socket for, and since which tick of the server's clock, packed
+    // into one word: (tick << 2) | state. Reads and writes carry no socket timeout, because a timed read arms and
+    // cancels a timer for every request. Instead the connection publishes this record before it waits, and the
+    // server's sweeper closes connections whose wait is too old.
+    //
+    // The sweeper may only time out the wait it looked at. It claims the record with a compare-and-set to
+    // TIMED_OUT before closing the socket; the connection thread ends every wait with a compare-and-set back to
+    // BUSY, and if that fails the wait was claimed and the connection stops. A connection that has moved on to
+    // handling a request, or to another wait, is therefore never closed for an old one.
     private static final int BUSY = 0;
     private static final int IDLE = 1;
     private static final int READING = 2;
     private static final int WRITING = 3;
-    private static final VarHandle WAIT_STATE;
-    private static final VarHandle WAIT_TICK;
+    private static final long TIMED_OUT = -1L;
+    private static final VarHandle WAIT;
 
     static {
         try {
-            var lookup = MethodHandles.lookup();
-            WAIT_STATE = lookup.findVarHandle(Http1Connection.class, "waitState", int.class);
-            WAIT_TICK = lookup.findVarHandle(Http1Connection.class, "waitTick", int.class);
+            WAIT = MethodHandles.lookup().findVarHandle(Http1Connection.class, "wait", long.class);
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
     }
 
     @SuppressWarnings("unused")
-    private int waitState = BUSY;
-    @SuppressWarnings("unused")
-    private int waitTick;
+    private long wait = BUSY;
 
     private byte[] in = new byte[INITIAL_BUFFER];
     private int pos;
@@ -183,6 +185,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
     private int bodyPos;
     private int bodyLimit;
     private byte[] aux;
+    private int drainSince = -1;
 
     // The last response head rendered from immutable headers, so a protocol's constant headers are encoded once.
     private HttpHeaders cachedHeaders;
@@ -222,56 +225,68 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         } catch (Throwable t) {
             LOGGER.error("Connection failed", t);
         } finally {
+            lingerBeforeClose();
             HttpServer.closeQuietly(socket);
             server.connectionClosed(this);
         }
     }
 
+    /** Closes the connection if it is waiting for a request, for shutdown. */
     void closeIfIdle() {
-        if ((int) WAIT_STATE.getOpaque(this) == IDLE) {
+        long record = (long) WAIT.getOpaque(this);
+        if ((record & 3) == IDLE && WAIT.compareAndSet(this, record, TIMED_OUT)) {
             HttpServer.closeQuietly(socket);
         }
     }
 
-    /** Called by the sweeper once per tick. Closing the socket fails the read the connection thread is in. */
+    /** Called by the sweeper once per tick. Closing the socket fails the wait the connection thread is in. */
     void sweep(int tick, int idleTicks, int readTicks) {
-        int state = (int) WAIT_STATE.getOpaque(this);
-        if (state == BUSY) {
+        long record = (long) WAIT.getOpaque(this);
+        if (record == BUSY || record == TIMED_OUT) {
             return;
         }
-        int waited = tick - (int) WAIT_TICK.getOpaque(this);
-        if (waited > (state == IDLE ? idleTicks : readTicks)) {
+        int waited = tick - (int) (record >> 2);
+        if (waited > ((record & 3) == IDLE ? idleTicks : readTicks) && WAIT.compareAndSet(this, record, TIMED_OUT)) {
             HttpServer.closeQuietly(socket);
         }
     }
 
     /**
-     * Reads from the socket, recording what the read is waiting for so the sweeper can time it out.
+     * Reads from the socket, publishing what the read is waiting for so the sweeper can time it out.
      *
      * @param since the tick the wait is measured from. A request head is measured from its first byte, so a client
      *        that trickles bytes cannot keep it open; other reads are measured from when they start.
      */
     private int read(byte[] buffer, int offset, int length, int state, int since) throws IOException {
-        WAIT_TICK.setOpaque(this, since);
-        WAIT_STATE.setOpaque(this, state);
+        long record = ((long) since << 2) | state;
+        WAIT.setOpaque(this, record);
+        int n;
         try {
-            return socketIn.read(buffer, offset, length);
-        } finally {
-            WAIT_STATE.setOpaque(this, BUSY);
+            n = socketIn.read(buffer, offset, length);
+        } catch (IOException e) {
+            WAIT.compareAndSet(this, record, (long) BUSY);
+            throw e;
         }
+        if (!WAIT.compareAndSet(this, record, (long) BUSY)) {
+            throw new IOException("Timed out waiting to read");
+        }
+        return n;
     }
 
     /** Writes to the socket. A peer that stops reading is timed out by the sweeper like a stalled read. */
     private void write(byte[] buffer, int offset, int length) throws IOException {
-        WAIT_TICK.setOpaque(this, server.tick);
-        WAIT_STATE.setOpaque(this, WRITING);
+        long record = ((long) server.tick << 2) | WRITING;
+        WAIT.setOpaque(this, record);
         try {
             socketOut.write(buffer, offset, length);
         } catch (IOException e) {
+            WAIT.compareAndSet(this, record, (long) BUSY);
             writeFailed = true;
             throw e;
-        } finally {
-            WAIT_STATE.setOpaque(this, BUSY);
+        }
+        if (!WAIT.compareAndSet(this, record, (long) BUSY)) {
+            writeFailed = true;
+            throw new IOException("Timed out waiting to write");
         }
     }
 
@@ -294,8 +309,8 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         // Tolerate empty lines before the request line.
         int scan = pos;
         int headEnd;
-        // The tick at which this head's first byte was seen, or -1 while the connection is idle.
-        int headSince = limit > pos ? server.tick : -1;
+        // The tick at which this head's first byte was seen; sampled only if the head needs another read.
+        int headSince = -1;
         while (true) {
             while (limit - pos >= 2 && in[pos] == '\r' && in[pos + 1] == '\n') {
                 pos += 2;
@@ -320,16 +335,21 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
                     in = Arrays.copyOf(in, Math.min(in.length * 2, server.maxHeaderBytes + 4));
                 }
             }
-            int n = headSince < 0
-                    ? read(in, limit, in.length - limit, IDLE, server.tick)
-                    : read(in, limit, in.length - limit, READING, headSince);
+            int n;
+            if (buffered == 0 && headSince < 0) {
+                // Between requests: this is the idle wait. The head's clock starts when its first byte arrives.
+                n = read(in, limit, in.length - limit, IDLE, server.tick);
+                headSince = server.tick;
+            } else {
+                if (headSince < 0) {
+                    headSince = server.tick;
+                }
+                n = read(in, limit, in.length - limit, READING, headSince);
+            }
             if (n < 0) {
                 return false;
             }
             limit += n;
-            if (headSince < 0) {
-                headSince = server.tick;
-            }
         }
         int headStart = pos;
         pos = headEnd;
@@ -545,38 +565,50 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
 
     private boolean parseTarget(int start, int end) {
         byte[] b = in;
+        // The whole target is validated before any of it is dropped: no controls, spaces, non-ASCII or fragment.
+        for (int i = start; i < end; i++) {
+            int c = b[i] & 0xFF;
+            if (c <= 0x20 || c >= 0x7F || c == '#') {
+                return false;
+            }
+        }
         if (b[start] != '/') {
             if (end - start == 1 && b[start] == '*') {
                 path = "*";
                 rawQuery = null;
                 return true;
             }
-            // absolute-form: skip the scheme and authority. The authority ends at the first '/' or '?'.
-            int authority = -1;
-            for (int i = start; i < end - 2; i++) {
-                if (b[i] == ':' && b[i + 1] == '/' && b[i + 2] == '/') {
-                    authority = i + 3;
-                    break;
-                }
-                if (b[i] == '/' || b[i] == '?') {
-                    break;
-                }
-            }
-            if (authority < 0) {
+            // absolute-form: "http://" or "https://", a non-empty authority, then an optional path and query.
+            int authority;
+            if (end - start > 7 && Http1Syntax.equalsIgnoreCase(b, start, start + 7, "http://")) {
+                authority = start + 7;
+            } else if (end - start > 8 && Http1Syntax.equalsIgnoreCase(b, start, start + 8, "https://")) {
+                authority = start + 8;
+            } else {
                 return false;
             }
             int targetStart = authority;
             while (targetStart < end && b[targetStart] != '/' && b[targetStart] != '?') {
+                int c = b[targetStart];
+                // host [ ":" port ], including bracketed IPv6 literals. No userinfo.
+                if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+                        || c >= '0' && c <= '9'
+                        || c == '.'
+                        || c == '-'
+                        || c == ':'
+                        || c == '['
+                        || c == ']'
+                        || c == '_'
+                        || c == '%')) {
+                    return false;
+                }
                 targetStart++;
             }
+            if (targetStart == authority) {
+                return false;
+            }
             if (targetStart == end || b[targetStart] == '?') {
-                // No path: it is "/". Validate and keep the query.
-                for (int i = authority; i < end; i++) {
-                    int c = b[i] & 0xFF;
-                    if (c <= 0x20 || c >= 0x7F || c == '#') {
-                        return false;
-                    }
-                }
+                // No path: it is "/". Keep the query.
                 path = "/";
                 rawQuery = targetStart == end
                         ? null
@@ -587,12 +619,9 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         }
         int query = -1;
         for (int i = start; i < end; i++) {
-            int c = b[i] & 0xFF;
-            if (c <= 0x20 || c >= 0x7F || c == '#') {
-                return false;
-            }
-            if (c == '?' && query < 0) {
+            if (b[i] == '?') {
                 query = i;
+                break;
             }
         }
         int pathEnd = query < 0 ? end : query;
@@ -720,9 +749,19 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         }
         try {
             return chunked ? readChunkedBody(maxBytes) : readFixedBody(maxBytes);
+        } catch (MalformedBodyException e) {
+            keepAlive = false;
+            throw new ServerHttpException(400, "Malformed request body");
         } catch (IOException e) {
             keepAlive = false;
             throw new UncheckedIOException(e);
+        }
+    }
+
+    /** The request body's framing is invalid: the client's error, and the end of the connection. */
+    private static final class MalformedBodyException extends IOException {
+        MalformedBodyException(String message) {
+            super(message);
         }
     }
 
@@ -762,7 +801,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
                 if (filled == body.length) {
                     body = Arrays.copyOf(body, (int) Math.min(length, body.length * 2L));
                 }
-                int n = read(body, filled, body.length - filled, READING, server.tick);
+                int n = read(body, filled, body.length - filled, READING, bodySince());
                 if (n < 0) {
                     throw new EOFException("Connection closed before the request body was complete");
                 }
@@ -820,7 +859,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
                 System.arraycopy(bodyBuf, bodyPos, dst, off, n);
                 bodyPos += n;
             } else {
-                n = read(dst, off, want, READING, server.tick);
+                n = read(dst, off, want, READING, bodySince());
                 if (n < 0) {
                     throw new EOFException("Connection closed before the request body was complete");
                 }
@@ -848,15 +887,15 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         bodyPos += n;
         chunkRemaining -= n;
         if (chunkRemaining == 0 && (bodyByte() != '\r' || bodyByte() != '\n')) {
-            throw new IOException("Malformed chunk");
+            throw new MalformedBodyException("Malformed chunk");
         }
         return n;
     }
 
+    /** Reads "chunk-size [ chunk-ext ] CRLF". Anything else after the size is a framing error. */
     private long readChunkSize() throws IOException {
         long size = 0;
         int digits = 0;
-        int consumed = 0;
         int c;
         while (true) {
             c = bodyByte();
@@ -865,48 +904,65 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
                 break;
             }
             if (++digits > 15) {
-                throw new IOException("Chunk too large");
+                throw new MalformedBodyException("Chunk too large");
             }
             size = (size << 4) | digit;
         }
         if (digits == 0) {
-            throw new IOException("Malformed chunk size");
+            throw new MalformedBodyException("Malformed chunk size");
         }
-        // Chunk extensions are skipped, within a small bound.
-        while (c != '\r') {
-            if (c == '\n' || ++consumed > MAX_CHUNK_LINE) {
-                throw new IOException("Malformed chunk size");
+        if (c == ';') {
+            // chunk-ext = *( ";" name [ "=" value ] ): skipped, but it must be printable and bounded.
+            int consumed = 0;
+            while ((c = bodyByte()) != '\r') {
+                if (c < 0x20 && c != '\t' || c >= 0x7F || ++consumed > MAX_CHUNK_LINE) {
+                    throw new MalformedBodyException("Malformed chunk extension");
+                }
             }
-            c = bodyByte();
         }
-        if (bodyByte() != '\n') {
-            throw new IOException("Malformed chunk size");
+        if (c != '\r' || bodyByte() != '\n') {
+            throw new MalformedBodyException("Malformed chunk size");
         }
         return size;
     }
 
+    /** Reads and discards the trailer section. Each line must be a well-formed field line. */
     private void skipTrailers() throws IOException {
         int total = 0;
-        int lineLength = 0;
         while (true) {
             int c = bodyByte();
-            if (++total > MAX_TRAILER_BYTES) {
-                throw new IOException("Trailers too large");
-            }
             if (c == '\r') {
                 if (bodyByte() != '\n') {
-                    throw new IOException("Malformed trailers");
+                    throw new MalformedBodyException("Malformed trailers");
                 }
-                if (lineLength == 0) {
-                    return;
+                return;
+            }
+            // field-name ":" field-value CRLF
+            int nameLength = 0;
+            while (c != ':') {
+                if (!Http1Syntax.isTokenChar(c) || ++total > MAX_TRAILER_BYTES) {
+                    throw new MalformedBodyException("Malformed trailers");
                 }
-                lineLength = 0;
-            } else if (c == '\n') {
-                throw new IOException("Malformed trailers");
-            } else {
-                lineLength++;
+                nameLength++;
+                c = bodyByte();
+            }
+            if (nameLength == 0) {
+                throw new MalformedBodyException("Malformed trailers");
+            }
+            while ((c = bodyByte()) != '\r') {
+                if (c < 0x20 && c != '\t' || c == 0x7F || ++total > MAX_TRAILER_BYTES) {
+                    throw new MalformedBodyException("Malformed trailers");
+                }
+            }
+            if (bodyByte() != '\n') {
+                throw new MalformedBodyException("Malformed trailers");
             }
         }
+    }
+
+    /** Body reads are timed one by one, except while discarding a body, which has one deadline for all of it. */
+    private int bodySince() {
+        return drainSince >= 0 ? drainSince : server.tick;
     }
 
     private int bodyByte() throws IOException {
@@ -924,7 +980,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         if (aux == null) {
             aux = new byte[4096];
         }
-        int n = read(aux, 0, aux.length, READING, server.tick);
+        int n = read(aux, 0, aux.length, READING, bodySince());
         if (n < 0) {
             throw new EOFException("Connection closed before the request body was complete");
         }
@@ -940,6 +996,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
      * @return false if the connection cannot be reused
      */
     private boolean finishBody() {
+        drainSince = server.tick;
         try {
             if (!bodyDone) {
                 if (expectContinue) {
@@ -965,6 +1022,8 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         } catch (IOException | RuntimeException e) {
             LOGGER.debug("Could not discard the request body", e);
             return false;
+        } finally {
+            drainSince = -1;
         }
         if (bodyBuf == in) {
             pos = bodyPos;
@@ -1013,12 +1072,50 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         if (!terminated) {
             terminated = true;
             // Writes are synchronous, so the response is already out or has failed. What is left is the request
-            // body: discard it, or give up the connection.
-            if (!finishBody()) {
+            // body. If the connection is to be reused, the rest of it is discarded, within a bound. If it is not,
+            // nothing is read: the response is finished by closing the output side now, so that whoever is told
+            // the request is complete, and whoever is waiting for its permit, does not wait on the peer.
+            if (keepAlive && !server.draining && !finishBody()) {
                 keepAlive = false;
+            }
+            if (!keepAlive || server.draining) {
+                keepAlive = false;
+                try {
+                    socket.shutdownOutput();
+                } catch (IOException e) {
+                    LOGGER.debug("Could not close the output side", e);
+                }
             }
         }
         return committed && !writeFailed;
+    }
+
+    /**
+     * Before closing a connection that still has request bytes arriving, reads and discards a bounded amount for
+     * a bounded time. Closing with unread data makes the kernel send a reset, which can destroy a response the
+     * peer has not read yet. The response and the request's permit are already done with by now.
+     */
+    private void lingerBeforeClose() {
+        if (bodyDone || writeFailed || !committed) {
+            return;
+        }
+        try {
+            // The peer gets the response and the end of the stream at once; only the socket lingers.
+            socket.shutdownOutput();
+            byte[] scratch = new byte[4096];
+            // At most about two ticks, whatever the read timeout is.
+            int since = server.tick - Math.max(0, server.readTicks - 2);
+            long discarded = 0;
+            while (discarded < DRAIN_LIMIT) {
+                int n = read(scratch, 0, scratch.length, READING, since);
+                if (n < 0) {
+                    return;
+                }
+                discarded += n;
+            }
+        } catch (IOException e) {
+            // The peer went away or the deadline passed: close.
+        }
     }
 
     @Override

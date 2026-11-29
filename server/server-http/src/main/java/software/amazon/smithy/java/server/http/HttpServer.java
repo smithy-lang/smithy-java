@@ -35,7 +35,7 @@ final class HttpServer implements Server {
     final ExchangeHandler handler;
     final int maxHeaderBytes;
     private final int idleTicks;
-    private final int readTicks;
+    final int readTicks;
     /** A coarse clock, advanced by the sweeper once per {@link #TICK_MILLIS}. */
     volatile int tick;
     private final ServerConfig config;

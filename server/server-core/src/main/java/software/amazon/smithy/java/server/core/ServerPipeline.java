@@ -5,6 +5,7 @@
 
 package software.amazon.smithy.java.server.core;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -211,7 +212,8 @@ public final class ServerPipeline implements ExchangeHandler {
         var schemes = api.effectiveAuthSchemes();
         // The model itself says the operation needs no credentials.
         boolean unauthenticated = schemes.isEmpty() || schemes.contains(NO_AUTH);
-        boolean anonymousAllowed = unauthenticated || api.schema().hasTrait(OPTIONAL_AUTH);
+        boolean optional = api.schema().hasTrait(OPTIONAL_AUTH);
+        boolean anonymousAllowed = unauthenticated || optional;
         var selected = new ArrayList<Authenticator>();
         if (!config.authenticationDisabled()) {
             for (var scheme : schemes) {
@@ -220,10 +222,16 @@ public final class ServerPipeline implements ExchangeHandler {
                     selected.add(authenticator);
                 }
             }
-            // Optional auth still needs an authenticator: credentials that are presented must be verified, not
-            // ignored, or a request with bad credentials would run as anonymous.
             if (selected.isEmpty() && !unauthenticated) {
                 missingAuth.add(api.schema().id() + " " + schemes);
+            } else if (optional && !unauthenticated) {
+                // With optional auth, credentials for a scheme nobody can verify would be ignored and the request
+                // would run as anonymous. So every scheme the operation advertises needs an authenticator.
+                for (var scheme : schemes) {
+                    if (!scheme.equals(NO_AUTH) && !authenticators.containsKey(scheme)) {
+                        missingAuth.add(api.schema().id() + " (optional auth) " + scheme);
+                    }
+                }
             }
         } else {
             anonymousAllowed = true;
@@ -707,13 +715,20 @@ public final class ServerPipeline implements ExchangeHandler {
             }
         }
 
-        // Terminate the exchange: the rest of the request body is discarded, the response is on the wire or has
-        // failed, and the permit is free. Only then is the request reported as complete, and only if something
-        // is listening does the transport have to wait for the write.
+        // Terminate the exchange: the rest of the request body is discarded or the connection given up, the
+        // response is on the wire or has failed, and the permit is free. Only then is the request reported as
+        // complete. A transport that writes asynchronously must wait for the write when someone will be told the
+        // result, or when a concurrency limit is in force: a response still being written is still in flight.
         boolean reported = (mask & Hook.READ_AFTER_EXECUTION.bit) != 0 || observers.length != 0;
+        // Everything the report needs from the exchange is read before it is terminated.
+        CompletedContext context = reported ? new CompletedContext(call) : null;
+        int status = exchange.isCommitted() ? call.status : 0;
         boolean complete = false;
         try {
-            complete = exchange.terminate(reported) && transmitError == null;
+            complete = exchange.terminate(reported || call.admitted);
+            if (!complete && transmitError == null) {
+                transmitError = new IOException("The response was not completely written");
+            }
         } catch (Throwable t) {
             LOGGER.debug("Could not terminate the exchange", t);
             if (transmitError == null) {
@@ -726,9 +741,6 @@ public final class ServerPipeline implements ExchangeHandler {
         }
         long endNanos = timed ? System.nanoTime() : 0;
         Throwable error = failure != null ? failure : transmitError;
-        // A snapshot with no reference to the exchange, its buffers or the connection.
-        var context = new CompletedContext(call);
-        int status = exchange.isCommitted() ? call.status : 0;
         if ((mask & Hook.READ_AFTER_EXECUTION.bit) != 0) {
             var completion = new CompletionHook(
                     context,
@@ -736,7 +748,7 @@ public final class ServerPipeline implements ExchangeHandler {
                     call.protocol == null ? null : call.protocol.id(),
                     status,
                     error,
-                    complete);
+                    complete && transmitError == null);
             for (var interceptor : interceptors.of(Hook.READ_AFTER_EXECUTION)) {
                 try {
                     interceptor.readAfterExecution(completion);
