@@ -154,6 +154,12 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
 
     @SuppressWarnings("unused")
     private long wait = BUSY;
+    /**
+     * Set by the connection thread when it finds that one of its waits was claimed. From then on it starts no
+     * other wait, so the claimed record is never overwritten and nothing more is read or written.
+     */
+    private boolean timedOut;
+    private boolean outputShutdown;
 
     private byte[] in = new byte[INITIAL_BUFFER];
     private int pos;
@@ -258,16 +264,19 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
      *        that trickles bytes cannot keep it open; other reads are measured from when they start.
      */
     private int read(byte[] buffer, int offset, int length, int state, int since) throws IOException {
+        if (timedOut) {
+            throw new IOException("Connection timed out");
+        }
         long record = ((long) since << 2) | state;
         WAIT.setOpaque(this, record);
         int n;
         try {
             n = socketIn.read(buffer, offset, length);
         } catch (IOException e) {
-            WAIT.compareAndSet(this, record, (long) BUSY);
+            endWait(record);
             throw e;
         }
-        if (!WAIT.compareAndSet(this, record, (long) BUSY)) {
+        if (!endWait(record)) {
             throw new IOException("Timed out waiting to read");
         }
         return n;
@@ -275,19 +284,37 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
 
     /** Writes to the socket. A peer that stops reading is timed out by the sweeper like a stalled read. */
     private void write(byte[] buffer, int offset, int length) throws IOException {
+        if (timedOut) {
+            writeFailed = true;
+            throw new IOException("Connection timed out");
+        }
         long record = ((long) server.tick << 2) | WRITING;
         WAIT.setOpaque(this, record);
         try {
             socketOut.write(buffer, offset, length);
         } catch (IOException e) {
-            WAIT.compareAndSet(this, record, (long) BUSY);
+            endWait(record);
             writeFailed = true;
             throw e;
         }
-        if (!WAIT.compareAndSet(this, record, (long) BUSY)) {
+        if (!endWait(record)) {
             writeFailed = true;
             throw new IOException("Timed out waiting to write");
         }
+    }
+
+    /**
+     * Ends a wait.
+     *
+     * @return false if the sweeper claimed it. The record then stays TIMED_OUT for good.
+     */
+    private boolean endWait(long record) {
+        if (WAIT.compareAndSet(this, record, (long) BUSY)) {
+            return true;
+        }
+        timedOut = true;
+        keepAlive = false;
+        return false;
     }
 
     void forceClose() {
@@ -589,22 +616,9 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
             }
             int targetStart = authority;
             while (targetStart < end && b[targetStart] != '/' && b[targetStart] != '?') {
-                int c = b[targetStart];
-                // host [ ":" port ], including bracketed IPv6 literals. No userinfo.
-                if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-                        || c >= '0' && c <= '9'
-                        || c == '.'
-                        || c == '-'
-                        || c == ':'
-                        || c == '['
-                        || c == ']'
-                        || c == '_'
-                        || c == '%')) {
-                    return false;
-                }
                 targetStart++;
             }
-            if (targetStart == authority) {
+            if (!Http1Syntax.isValidAuthority(b, authority, targetStart)) {
                 return false;
             }
             if (targetStart == end || b[targetStart] == '?') {
@@ -911,13 +925,43 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         if (digits == 0) {
             throw new MalformedBodyException("Malformed chunk size");
         }
-        if (c == ';') {
-            // chunk-ext = *( ";" name [ "=" value ] ): skipped, but it must be printable and bounded.
-            int consumed = 0;
-            while ((c = bodyByte()) != '\r') {
-                if (c < 0x20 && c != '\t' || c >= 0x7F || ++consumed > MAX_CHUNK_LINE) {
-                    throw new MalformedBodyException("Malformed chunk extension");
+        // chunk-ext = *( ";" name [ "=" ( token / quoted-string ) ] ), skipped but checked, within a bound.
+        int consumed = 0;
+        while (c == ';') {
+            int nameLength = 0;
+            while (Http1Syntax.isTokenChar(c = bodyByte())) {
+                nameLength++;
+                consumed++;
+            }
+            if (nameLength == 0) {
+                throw new MalformedBodyException("Malformed chunk extension");
+            }
+            if (c == '=') {
+                c = bodyByte();
+                if (c == '"') {
+                    while ((c = bodyByte()) != '"') {
+                        if (c == '\\') {
+                            c = bodyByte();
+                        }
+                        if (c < 0x20 && c != '\t' || c == 0x7F || ++consumed > MAX_CHUNK_LINE) {
+                            throw new MalformedBodyException("Malformed chunk extension");
+                        }
+                    }
+                    c = bodyByte();
+                } else {
+                    int valueLength = 0;
+                    while (Http1Syntax.isTokenChar(c)) {
+                        valueLength++;
+                        consumed++;
+                        c = bodyByte();
+                    }
+                    if (valueLength == 0) {
+                        throw new MalformedBodyException("Malformed chunk extension");
+                    }
                 }
+            }
+            if (consumed > MAX_CHUNK_LINE) {
+                throw new MalformedBodyException("Malformed chunk extension");
             }
         }
         if (c != '\r' || bodyByte() != '\n') {
@@ -928,9 +972,11 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
 
     /** Reads and discards the trailer section. Each line must be a well-formed field line. */
     private void skipTrailers() throws IOException {
+        // Every byte of the section counts against the budget, including colons and line ends.
         int total = 0;
         while (true) {
             int c = bodyByte();
+            total++;
             if (c == '\r') {
                 if (bodyByte() != '\n') {
                     throw new MalformedBodyException("Malformed trailers");
@@ -954,7 +1000,8 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
                     throw new MalformedBodyException("Malformed trailers");
                 }
             }
-            if (bodyByte() != '\n') {
+            total += 2;
+            if (bodyByte() != '\n' || total > MAX_TRAILER_BYTES) {
                 throw new MalformedBodyException("Malformed trailers");
             }
         }
@@ -1080,11 +1127,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
             }
             if (!keepAlive || server.draining) {
                 keepAlive = false;
-                try {
-                    socket.shutdownOutput();
-                } catch (IOException e) {
-                    LOGGER.debug("Could not close the output side", e);
-                }
+                shutdownOutput();
             }
         }
         return committed && !writeFailed;
@@ -1096,12 +1139,12 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
      * peer has not read yet. The response and the request's permit are already done with by now.
      */
     private void lingerBeforeClose() {
-        if (bodyDone || writeFailed || !committed) {
+        if (bodyDone || writeFailed || timedOut || !committed || socket.isClosed()) {
             return;
         }
+        // The peer gets the response and the end of the stream at once; only the socket lingers.
+        shutdownOutput();
         try {
-            // The peer gets the response and the end of the stream at once; only the socket lingers.
-            socket.shutdownOutput();
             byte[] scratch = new byte[4096];
             // At most about two ticks, whatever the read timeout is.
             int since = server.tick - Math.max(0, server.readTicks - 2);
@@ -1115,6 +1158,19 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
             }
         } catch (IOException e) {
             // The peer went away or the deadline passed: close.
+        }
+    }
+
+    /** Ends the response stream. Done at most once: a second shutdown of the same socket is an error. */
+    private void shutdownOutput() {
+        if (outputShutdown || writeFailed || timedOut) {
+            return;
+        }
+        outputShutdown = true;
+        try {
+            socket.shutdownOutput();
+        } catch (IOException e) {
+            LOGGER.debug("Could not close the output side", e);
         }
     }
 

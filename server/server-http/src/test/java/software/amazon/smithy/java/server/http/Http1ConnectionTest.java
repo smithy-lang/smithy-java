@@ -19,12 +19,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.http.api.HttpHeaders;
@@ -542,6 +544,89 @@ class Http1ConnectionTest {
         assertThat(events).containsExactly("prompt");
         socket.shutdownOutput();
         assertThat(closed()).isTrue();
+    }
+
+    @Test
+    void aRejectedClosingRequestStillDeliversItsResponseWhileTheBodyKeepsArriving() throws Exception {
+        start(exchange -> exchange.respond(401, TEXT, ByteBuffer.wrap("denied".getBytes(StandardCharsets.UTF_8))));
+        String head = "POST / HTTP/1.1\r\nHost: h\r\nConnection: close\r\nContent-Length: 200000\r\n\r\n";
+        send(head + "b".repeat(20_000));
+        // The client is still sending when the server has already answered and is closing.
+        Thread.sleep(200);
+        try {
+            send("b".repeat(20_000));
+        } catch (IOException e) {
+            // The server may already have closed its side; what matters is that the response is readable.
+        }
+        var response = read();
+        assertThat(response.status()).isEqualTo(401);
+        assertThat(response.body()).isEqualTo("denied");
+    }
+
+    @Test
+    void aConnectionWhoseWaitWasTimedOutDoesNoMoreIo() throws Exception {
+        var entered = new CountDownLatch(1);
+        var failures = Collections.synchronizedList(new ArrayList<String>());
+        var done = new CountDownLatch(1);
+        var connection = new AtomicReference<Http1Connection>();
+        start(exchange -> {
+            connection.set((Http1Connection) exchange);
+            entered.countDown();
+            try {
+                exchange.readBody(1024);
+                failures.add("read succeeded");
+            } catch (RuntimeException e) {
+                failures.add("read failed");
+            }
+            try {
+                // Error handling tries to answer. The timeout claim is final: nothing may be written.
+                exchange.respond(500, TEXT, ByteBuffer.wrap("late".getBytes(StandardCharsets.UTF_8)));
+                failures.add("write succeeded");
+            } catch (RuntimeException e) {
+                failures.add("write failed");
+            }
+            done.countDown();
+        });
+        // A body is declared and never sent, so the handler blocks reading it.
+        send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n");
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(200);
+        // The sweeper, far in the future: it claims the read and closes the socket.
+        connection.get().sweep(Integer.MAX_VALUE / 8, 1, 1);
+        assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(failures).containsExactly("read failed", "write failed");
+        assertThat(socket.getInputStream().readAllBytes()).isEmpty();
+    }
+
+    @Test
+    void rejectsMalformedChunkExtensionsAndOversizedTrailers() throws Exception {
+        start(ECHO_OR_STATUS);
+        for (String body : List.of(
+                "1;\r\nx\r\n0\r\n\r\n",
+                "1;=bad\r\nx\r\n0\r\n\r\n",
+                "1;a=\"unterminated\r\nx\r\n0\r\n\r\n",
+                "1;a=\r\nx\r\n0\r\n\r\n",
+                "1\r\nx\r\n0\r\n" + "A:\r\n".repeat(3000) + "\r\n")) {
+            send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" + body);
+            assertThat(read().status()).as(body.substring(0, Math.min(20, body.length()))).isEqualTo(400);
+            reconnect();
+        }
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + "2;a=\"q;u\\\"oted\";b=c;d\r\nhi\r\n0\r\n\r\n");
+        assertThat(read().body()).isEqualTo("POST /|null|hi");
+    }
+
+    @Test
+    void validatesTheStructureOfAnAbsoluteFormAuthority() throws Exception {
+        start(ECHO);
+        for (String target : List
+                .of("http://:/admin", "http://h:abc/admin", "http://[bad]/admin", "http://h:123456/a")) {
+            send("GET " + target + " HTTP/1.1\r\nHost: h\r\n\r\n");
+            assertThat(read().status()).as(target).isEqualTo(400);
+            reconnect();
+        }
+        send("GET http://[::1]:8080/a HTTP/1.1\r\nHost: h\r\n\r\n");
+        assertThat(read().body()).isEqualTo("GET /a|null|");
     }
 
     @Test

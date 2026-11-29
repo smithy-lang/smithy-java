@@ -98,6 +98,76 @@ public final class Http1Syntax {
         return false;
     }
 
+    /**
+     * Whether bytes are a valid authority for an absolute-form request target: {@code host [ ":" port ]} with no
+     * userinfo. The host is a registered name, an IPv4 address or a bracketed IP literal, and must not be empty;
+     * the port, if present, is up to five digits.
+     */
+    public static boolean isValidAuthority(byte[] b, int start, int end) {
+        if (start >= end) {
+            return false;
+        }
+        int hostEnd;
+        if (b[start] == '[') {
+            int close = start + 1;
+            while (close < end && b[close] != ']') {
+                int c = b[close];
+                if (hexDigit(c) < 0 && c != ':' && c != '.') {
+                    return false;
+                }
+                close++;
+            }
+            // At least "[::]", and it must contain a colon to be an IPv6 literal.
+            if (close == end || close - start < 3) {
+                return false;
+            }
+            boolean colon = false;
+            for (int i = start + 1; i < close; i++) {
+                colon |= b[i] == ':';
+            }
+            if (!colon) {
+                return false;
+            }
+            hostEnd = close + 1;
+        } else {
+            hostEnd = start;
+            while (hostEnd < end && b[hostEnd] != ':') {
+                int c = b[hostEnd];
+                if (c == '%') {
+                    if (hostEnd + 2 >= end || hexDigit(b[hostEnd + 1]) < 0 || hexDigit(b[hostEnd + 2]) < 0) {
+                        return false;
+                    }
+                    hostEnd += 3;
+                    continue;
+                }
+                if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+                        || c >= '0' && c <= '9'
+                        || c == '.'
+                        || c == '-'
+                        || c == '_'
+                        || c == '~')) {
+                    return false;
+                }
+                hostEnd++;
+            }
+            if (hostEnd == start) {
+                return false;
+            }
+        }
+        if (hostEnd == end) {
+            return true;
+        }
+        if (b[hostEnd] != ':' || end - hostEnd - 1 > 5) {
+            return false;
+        }
+        for (int i = hostEnd + 1; i < end; i++) {
+            if (b[i] < '0' || b[i] > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** The value of a hexadecimal digit, or -1 if the byte is not one. */
     public static int hexDigit(int b) {
         if (b >= '0' && b <= '9') {

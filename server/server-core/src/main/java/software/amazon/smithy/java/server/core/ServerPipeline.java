@@ -720,8 +720,17 @@ public final class ServerPipeline implements ExchangeHandler {
         // complete. A transport that writes asynchronously must wait for the write when someone will be told the
         // result, or when a concurrency limit is in force: a response still being written is still in flight.
         boolean reported = (mask & Hook.READ_AFTER_EXECUTION.bit) != 0 || observers.length != 0;
-        // Everything the report needs from the exchange is read before it is terminated.
-        CompletedContext context = reported ? new CompletedContext(call) : null;
+        // Everything the report needs from the exchange is read before it is terminated. Copying attributes runs
+        // application code, which must not be able to stop the exchange from being terminated or reported.
+        CompletedContext context = null;
+        if (reported) {
+            try {
+                context = new CompletedContext(call, true);
+            } catch (Throwable t) {
+                LOGGER.warn("Could not copy the request's attributes for the completion report", t);
+                context = new CompletedContext(call, false);
+            }
+        }
         int status = exchange.isCommitted() ? call.status : 0;
         boolean complete = false;
         try {
@@ -734,6 +743,11 @@ public final class ServerPipeline implements ExchangeHandler {
             if (transmitError == null) {
                 transmitError = t;
             }
+        }
+        try {
+            call.releaseReplacement();
+        } catch (Throwable t) {
+            LOGGER.debug("Could not release a replaced request body", t);
         }
         releasePermit(call);
         if (!reported) {

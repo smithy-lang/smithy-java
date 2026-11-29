@@ -29,14 +29,21 @@ final class CompletedContext implements RequestContext, ConnectionInfo {
     private final SSLSession tlsSession;
     private final boolean cancelled;
 
-    CompletedContext(ServerCall call) {
+    /**
+     * @param copyAttributes false to report no attributes, used when copying them failed
+     */
+    CompletedContext(ServerCall call, boolean copyAttributes) {
         this.requestId = call.requestId();
         this.operation = call.operation();
         this.identity = call.identity();
-        // A copy: later changes to the request's attributes do not change what was reported.
-        var copy = Context.create();
-        call.attributes().copyTo(copy);
-        this.attributes = Context.unmodifiableView(copy);
+        if (copyAttributes) {
+            // A copy: later changes to the request's attributes do not change what was reported.
+            var copy = Context.create();
+            call.attributes().copyTo(copy);
+            this.attributes = Context.unmodifiableView(copy);
+        } else {
+            this.attributes = Context.empty();
+        }
         this.cancelled = call.isCancelled();
         var connection = call.connection();
         this.remoteAddress = connection.remoteAddress();

@@ -7,7 +7,7 @@ package software.amazon.smithy.java.server.netty;
 
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
-import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.HttpResponseEncoder;
 import io.netty.handler.timeout.IdleStateHandler;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -38,11 +38,11 @@ final class ServerChannelInitializer extends ChannelInitializer<Channel> {
         channel.closeFuture().addListener(f -> server.connectionCount.decrementAndGet());
         server.register(channel);
         int maxHead = config.maxHeaderBytes();
-        var requests = new HttpRequestHandler(server, handler, requestExecutor, config);
+        var decoder = new HttpRequestHandler.RequestDecoder(maxHead, maxHead);
         channel.pipeline()
-                .addLast("headWatch", requests.new HeadWatch())
-                .addLast("http1Codec", new HttpServerCodec(maxHead, maxHead, 8192))
+                .addLast("decoder", decoder)
+                .addLast("encoder", new HttpResponseEncoder())
                 .addLast("idle", new IdleStateHandler(0, 0, config.idleTimeout().toMillis(), TimeUnit.MILLISECONDS))
-                .addLast("requests", requests);
+                .addLast("requests", new HttpRequestHandler(server, handler, requestExecutor, config, decoder));
     }
 }

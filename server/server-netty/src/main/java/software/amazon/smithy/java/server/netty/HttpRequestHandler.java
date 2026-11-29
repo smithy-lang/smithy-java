@@ -16,6 +16,7 @@ import io.netty.handler.codec.http.HttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.codec.http.HttpRequestDecoder;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
@@ -26,6 +27,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledFuture;
+import software.amazon.smithy.java.http.api.Http1Syntax;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.core.ExchangeHandler;
@@ -61,12 +63,18 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
     private final ArrayDeque<Object> pending = new ArrayDeque<>(2);
     private long pendingBytes;
     private boolean continueOwed;
-    /** Bytes have arrived since the last complete request, and no head has been decoded from them yet. */
-    private boolean rawSinceHead;
+    private final RequestDecoder decoder;
     private ScheduledFuture<?> headTimer;
     private final long headTimeoutMillis;
 
-    HttpRequestHandler(NettyServer server, ExchangeHandler handler, Executor executor, ServerConfig config) {
+    HttpRequestHandler(
+            NettyServer server,
+            ExchangeHandler handler,
+            Executor executor,
+            ServerConfig config,
+            RequestDecoder decoder
+    ) {
+        this.decoder = decoder;
         this.server = server;
         this.handler = handler;
         this.executor = executor;
@@ -95,7 +103,6 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                     reject(ctx, HttpResponseStatus.BAD_REQUEST);
                     return;
                 }
-                rawSinceHead = false;
                 cancelHeadTimer();
                 // An interim response may only be sent when no earlier response is still owed. Otherwise it is
                 // remembered and sent when the responses ahead of it are done.
@@ -187,6 +194,8 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                 sendContinue(ctx);
             }
             ctx.channel().config().setAutoRead(true);
+            // Bytes of the next head may already be waiting in the decoder.
+            armHeadDeadline(ctx);
         }
     }
 
@@ -222,52 +231,64 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
         }
         int end = authority;
         while (end < length && uri.charAt(end) != '/' && uri.charAt(end) != '?') {
-            char c = uri.charAt(end);
-            if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-                    || c >= '0' && c <= '9'
-                    || c == '.'
-                    || c == '-'
-                    || c == ':'
-                    || c == '['
-                    || c == ']'
-                    || c == '_'
-                    || c == '%')) {
-                return false;
-            }
             end++;
         }
-        return end > authority;
+        byte[] bytes = uri.substring(authority, end).getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        return Http1Syntax.isValidAuthority(bytes, 0, bytes.length);
     }
 
     // ---- head deadline
 
-    /**
-     * Sits in front of the HTTP decoder and notices bytes that arrive while no request head has been decoded. If
-     * a read leaves a head incomplete, a timer is started; it is cancelled when the head is decoded. A head that
-     * arrives whole, the usual case, never starts a timer.
-     */
-    final class HeadWatch extends ChannelInboundHandlerAdapter {
-        @Override
-        public void channelRead(ChannelHandlerContext ctx, Object msg) {
-            if (head == null && !discarding) {
-                rawSinceHead = true;
-            }
-            ctx.fireChannelRead(msg);
+    /** The request decoder, exposing how many bytes it holds that it has not yet turned into a message. */
+    static final class RequestDecoder extends HttpRequestDecoder {
+        RequestDecoder(int maxInitialLineLength, int maxHeaderSize) {
+            super(maxInitialLineLength, maxHeaderSize, 8192);
         }
 
-        @Override
-        public void channelReadComplete(ChannelHandlerContext ctx) {
-            if (rawSinceHead && head == null && headTimer == null && !discarding && ctx.channel().isActive()) {
-                headTimer = ctx.executor().schedule(() -> {
-                    headTimer = null;
-                    if (rawSinceHead && head == null) {
-                        LOGGER.debug("Closing a connection whose request head did not arrive in time");
-                        ctx.close();
-                    }
-                }, headTimeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
-            }
-            ctx.fireChannelReadComplete();
+        int buffered() {
+            return actualReadableBytes();
         }
+    }
+
+    /**
+     * Starts the head deadline if the decoder is holding the beginning of a request head: bytes it has not
+     * decoded, with no request in progress. Checked whenever a read finishes and whenever reads resume, so a
+     * partial head that arrived behind a complete request is timed too. While an earlier request is being
+     * handled the channel is not reading, and the client is not charged for that time. A head that arrives whole
+     * never starts a timer.
+     */
+    private void armHeadDeadline(ChannelHandlerContext ctx) {
+        if (headTimer != null || running
+                || discarding
+                || head != null
+                || !ctx.channel().isActive()
+                || decoder.buffered() == 0) {
+            return;
+        }
+        headTimer = ctx.executor().schedule(() -> {
+            headTimer = null;
+            if (head == null && !running && !discarding && decoder.buffered() > 0) {
+                LOGGER.debug("Closing a connection whose request head did not arrive in time");
+                ctx.close();
+            }
+        }, headTimeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public void channelReadComplete(ChannelHandlerContext ctx) {
+        armHeadDeadline(ctx);
+        ctx.fireChannelReadComplete();
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+        cancelHeadTimer();
+        ctx.fireChannelInactive();
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        cancelHeadTimer();
     }
 
     private void cancelHeadTimer() {
@@ -288,6 +309,7 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
      */
     private void reject(ChannelHandlerContext ctx, HttpResponseStatus status) {
         discarding = true;
+        cancelHeadTimer();
         head = null;
         body = null;
         if (running || !pending.isEmpty()) {

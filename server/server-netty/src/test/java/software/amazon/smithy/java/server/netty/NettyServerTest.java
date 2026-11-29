@@ -358,4 +358,23 @@ class NettyServerTest {
         assertThat(HttpRequestHandler.validTarget("http://u@h/a")).isFalse();
         assertThat(HttpRequestHandler.validTarget("http:///a")).isFalse();
     }
+
+    @Test
+    void aPartialHeadBehindACompleteRequestIsHeldToTheHeadDeadline() throws Exception {
+        start(ECHO, Duration.ofSeconds(1));
+        // One write: a complete request, then the beginning of another that never completes.
+        send("GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost:");
+        assertThat(read().body()).isEqualTo("GET /a|");
+        long start = System.nanoTime();
+        assertThat(closed()).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(8));
+    }
+
+    @Test
+    void validatesTheStructureOfAnAbsoluteFormAuthority() {
+        assertThat(HttpRequestHandler.validTarget("http://:/admin")).isFalse();
+        assertThat(HttpRequestHandler.validTarget("http://h:abc/admin")).isFalse();
+        assertThat(HttpRequestHandler.validTarget("http://[bad]/admin")).isFalse();
+        assertThat(HttpRequestHandler.validTarget("http://[::1]:8080/a")).isTrue();
+    }
 }

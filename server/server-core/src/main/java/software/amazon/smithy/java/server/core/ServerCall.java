@@ -49,7 +49,6 @@ public final class ServerCall implements RequestContext {
     private HttpHeaders headers;
     private ByteBuffer body;
     private DataStream replacedBody;
-    private boolean bodyReplaced;
     private boolean bodyStreamed;
     private HttpRequest httpRequest;
 
@@ -126,12 +125,42 @@ public final class ServerCall implements RequestContext {
                 throw new IllegalStateException("The request body was already taken as a stream");
             }
             result = replacedBody != null
-                    ? replacedBody.asByteBuffer()
+                    ? bufferReplacement(replacedBody, pipeline.maxRequestBodyBytes)
                     : exchange.readBody(pipeline.maxRequestBodyBytes);
             body = result;
         }
         // Each caller gets its own view: an authenticator may read the body before the protocol does.
         return result.duplicate();
+    }
+
+    /**
+     * Buffers a body supplied by an interceptor, under the same limit as a body from the wire. The bytes are
+     * always copied into an array this request owns, whatever the stream says about being replayable: what
+     * authentication verifies must be what is deserialized, even if the interceptor keeps and changes its copy.
+     */
+    private static ByteBuffer bufferReplacement(DataStream replacement, long maxBytes) {
+        if (replacement.contentLength() > maxBytes) {
+            throw new ServerHttpException(413, "Request body too large");
+        }
+        int limit = (int) Math.min(maxBytes, Integer.MAX_VALUE - 1);
+        try (InputStream stream = replacement.asInputStream()) {
+            byte[] bytes = stream.readNBytes(limit + 1);
+            if (bytes.length > limit) {
+                throw new ServerHttpException(413, "Request body too large");
+            }
+            return ByteBuffer.wrap(bytes);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** Releases a body supplied by an interceptor. Called once, when the exchange ends. */
+    void releaseReplacement() {
+        var replacement = replacedBody;
+        if (replacement != null) {
+            replacedBody = null;
+            replacement.close();
+        }
     }
 
     /** The request body as a stream, for operations with a streaming input. */
@@ -179,10 +208,7 @@ public final class ServerCall implements RequestContext {
         if (body != null) {
             return body.remaining();
         }
-        if (replacedBody != null) {
-            return replacedBody.contentLength();
-        }
-        return bodyReplaced ? 0 : exchange.contentLength();
+        return replacedBody != null ? replacedBody.contentLength() : exchange.contentLength();
     }
 
     /** What the claiming protocol remembered about this request while claiming or routing it. */
@@ -374,21 +400,20 @@ public final class ServerCall implements RequestContext {
         this.headers = frozen.headers();
         var newBody = replacement.body();
         if (newBody != null && !(newBody instanceof RequestBodyStream)) {
-            if (newBody.hasKnownLength() && newBody.isReplayable()) {
-                // Take a private copy now: the interceptor may keep and change the bytes it supplied, and what
-                // authentication verifies must be what is deserialized.
-                var supplied = newBody.asByteBuffer();
-                byte[] copy = new byte[supplied.remaining()];
-                supplied.get(supplied.position(), copy);
-                this.body = ByteBuffer.wrap(copy);
-                this.replacedBody = null;
+            // Nothing is read here: whether the body is buffered or streamed is decided after routing, as for a
+            // body from the wire. Later hooks see it only through the same read-only facade.
+            this.replacedBody = newBody;
+            this.body = null;
+            var rebuilt = replacement.toModifiableCopy().setBody(new RequestBodyStream(this));
+            // The head describes the body the request now has.
+            long length = newBody.contentLength();
+            if (length >= 0) {
+                rebuilt.setHeader(HeaderName.CONTENT_LENGTH, Long.toString(length));
             } else {
-                this.replacedBody = newBody;
-                this.body = null;
+                rebuilt.headers().removeHeader(HeaderName.CONTENT_LENGTH);
             }
-            this.bodyReplaced = true;
-            // Later hooks see the body only through the same read-only facade as an original body.
-            frozen = replacement.toModifiableCopy().setBody(new RequestBodyStream(this)).toUnmodifiable();
+            frozen = rebuilt.toUnmodifiable();
+            this.headers = frozen.headers();
         }
         this.httpRequest = frozen;
     }

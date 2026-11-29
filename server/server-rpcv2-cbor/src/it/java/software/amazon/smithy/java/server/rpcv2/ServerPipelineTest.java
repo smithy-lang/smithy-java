@@ -8,6 +8,7 @@ package software.amazon.smithy.java.server.rpcv2;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
@@ -18,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
@@ -788,30 +790,106 @@ class ServerPipelineTest {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
+    /** Replaces the body, reads it as an authenticator would, then scribbles on the bytes it supplied. */
+    private static ServerInterceptor replaceThenScribble(byte[] supplied, DataStream body, List<ByteBuffer> seen) {
+        return new ServerInterceptor() {
+            @Override
+            public <RequestT> RequestT modifyBeforeRouting(RequestHook<RequestT> hook) {
+                return hook.asRequestType(hook.mapRequest(HttpRequest.class).toModifiableCopy().setBody(body));
+            }
+
+            @Override
+            public void readAfterAuthentication(OperationRequestHook<?, ?, ?> hook) {
+                // Reading the body buffers it, as verifying a signature would.
+                seen.add(hook.mapRequest(HttpRequest.class).body().asByteBuffer());
+                // The interceptor kept the array it supplied and changes it after the body was verified.
+                Arrays.fill(supplied, (byte) 0);
+            }
+        };
+    }
+
     @Test
     void aReplacedRequestBodyIsOwnedAndReadOnly() {
-        byte[] supplied = toBytes(CODEC.serialize(SimpleScalarPropertiesInput.builder().stringValue("good").build()));
-        var seen = new ArrayList<ByteBuffer>();
+        for (boolean honest : new boolean[] {true, false}) {
+            byte[] supplied =
+                    toBytes(CODEC.serialize(SimpleScalarPropertiesInput.builder().stringValue("good").build()));
+            // The second stream wraps the same array but claims an unknown length and no replay: ownership must
+            // not depend on what the stream says about itself.
+            DataStream body = honest
+                    ? DataStream.ofBytes(supplied, "application/cbor")
+                    : DataStream.withMetadata(DataStream.ofBytes(supplied), "application/cbor", -1L, false);
+            var seen = new ArrayList<ByteBuffer>();
+            var pipeline = pipeline(service(), b -> b.interceptors(replaceThenScribble(supplied, body, seen)));
+            var response = InProcessExchange.call(pipeline, scalars("original"));
+            assertThat(response.statusCode()).as("honest=" + honest).isEqualTo(200);
+            assertThat(stringValue(response)).isEqualTo("good");
+            assertThat(seen.get(0).isReadOnly()).isTrue();
+        }
+    }
+
+    @Test
+    void aReplacedRequestBodyIsHeldToTheBodyLimitAndItsHeadIsConsistent() {
+        byte[] big = new byte[4096];
+        var lengths = new ArrayList<String>();
         var replace = new ServerInterceptor() {
             @Override
             public <RequestT> RequestT modifyBeforeRouting(RequestHook<RequestT> hook) {
                 return hook.asRequestType(hook.mapRequest(HttpRequest.class)
                         .toModifiableCopy()
-                        .setBody(DataStream.ofBytes(supplied, "application/cbor")));
+                        .setBody(DataStream.ofBytes(big, "application/cbor")));
             }
 
             @Override
-            public void readAfterAuthentication(OperationRequestHook<?, ?, ?> hook) {
-                // The interceptor kept the array it supplied and scribbles on it after routing.
-                Arrays.fill(supplied, (byte) 0);
-                seen.add(hook.mapRequest(HttpRequest.class).body().asByteBuffer());
+            public void readAfterRouting(OperationRequestHook<?, ?, ?> hook) {
+                lengths.add(hook.mapRequest(HttpRequest.class).headers().firstValue("content-length"));
             }
         };
-        var pipeline = pipeline(service(), b -> b.interceptors(replace));
-        var response = InProcessExchange.call(pipeline, scalars("original"));
-        assertThat(response.statusCode()).isEqualTo(200);
-        assertThat(stringValue(response)).isEqualTo("good");
-        assertThat(seen.get(0).isReadOnly()).isTrue();
+        var pipeline = pipeline(service(), b -> b.interceptors(replace).maxRequestBodyBytes(1024));
+        assertThat(InProcessExchange.call(pipeline, scalars("x")).statusCode()).isEqualTo(413);
+        // The head later hooks see describes the replaced body, not the one from the wire.
+        assertThat(lengths).containsExactly("4096");
+    }
+
+    @Test
+    void aReplacedBodyThatIsNeverReadIsStillReleased() {
+        var closed = new AtomicInteger();
+        var source = new ByteArrayInputStream(new byte[16]) {
+            @Override
+            public void close() {
+                closed.incrementAndGet();
+            }
+        };
+        var replace = new ServerInterceptor() {
+            @Override
+            public <RequestT> RequestT modifyBeforeRouting(RequestHook<RequestT> hook) {
+                return hook.asRequestType(hook.mapRequest(HttpRequest.class)
+                        .toModifiableCopy()
+                        .setBody(DataStream.ofInputStream(source)));
+            }
+        };
+        // Authentication rejects the request before anything reads the body.
+        var pipeline = pipeline(authenticatedService(new ArrayList<>()),
+                b -> b.interceptors(replace).addAuthenticator(bearer()));
+        assertThat(InProcessExchange.call(pipeline, scalars("x")).statusCode()).isEqualTo(401);
+        assertThat(closed.get()).isGreaterThanOrEqualTo(1);
+    }
+
+    @Test
+    void anAttributeThatCannotBeCopiedDoesNotStopTerminationOrReporting() {
+        var key = Context.<String>key("uncopyable", value -> {
+            throw new IllegalStateException("cannot copy");
+        });
+        var records = new ArrayList<RequestRecord>();
+        var pipeline = pipeline(service((input, context) -> {
+            context.attributes().put(key, "value");
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()), b -> b.addObserver(records::add));
+        var exchange = new ObservedExchange(scalars("x"), true);
+        pipeline.handle(exchange);
+        assertThat(exchange.events).containsExactly("respond", "terminate:true");
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).outcome()).isEqualTo(RequestOutcome.SUCCESS);
+        assertThat(records.get(0).context().requestId()).isNotEmpty();
     }
 
     private static byte[] toBytes(ByteBuffer buffer) {
