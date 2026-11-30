@@ -21,7 +21,7 @@ import software.amazon.smithy.model.shapes.ShapeId;
 class DeserializerGeneratorTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void deserializesEnumMembersOfErrors(boolean external) {
+    void externalEnumsUseBuilderDeserialization(boolean external) {
         var model = Model.assembler()
                 .addUnparsedModel("enums.smithy", """
                         $version: "2"
