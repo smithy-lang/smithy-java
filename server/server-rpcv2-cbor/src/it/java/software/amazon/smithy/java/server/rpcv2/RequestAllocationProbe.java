@@ -1,0 +1,89 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package software.amazon.smithy.java.server.rpcv2;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.sun.management.ThreadMXBean;
+import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
+import java.util.List;
+import java.util.Map;
+import java.util.function.UnaryOperator;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import smithy.protocoltests.rpcv2Cbor.model.GreetingWithErrorsOutput;
+import smithy.protocoltests.rpcv2Cbor.model.SimpleScalarPropertiesInput;
+import smithy.protocoltests.rpcv2Cbor.model.SimpleScalarPropertiesOutput;
+import software.amazon.smithy.java.cbor.Rpcv2CborCodec;
+import software.amazon.smithy.java.http.api.HttpHeaders;
+import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.server.ServerBuilder;
+import software.amazon.smithy.java.server.core.InProcessExchange;
+
+/**
+ * Not a test of behaviour: prints how many bytes one request allocates on its way through the pipeline over the
+ * in-process transport, with no metrics sink and with one that does nothing. The number includes what the
+ * in-process exchange and the protocol allocate, so it means something only next to the same number from another
+ * commit; that is how the cost of a change to the request path is seen.
+ *
+ * <pre>
+ * SMITHY_JAVA_ALLOCATION_PROBE=true ./gradlew :server:server-rpcv2-cbor:integ --tests '*RequestAllocationProbe*' -i
+ * </pre>
+ *
+ * <p>Measured with Corretto 25 on arm64, default options (compressed references, 12-byte headers): 912 bytes per
+ * request without a sink before the metrics API existed and 880 with it, because the phase timestamps left
+ * {@code ServerCall}.
+ */
+@EnabledIfEnvironmentVariable(named = "SMITHY_JAVA_ALLOCATION_PROBE", matches = "true")
+class RequestAllocationProbe {
+
+    @Test
+    void bytesAllocatedPerRequest() {
+        long without = measure(b -> b);
+        long with = measure(b -> b.addMetricsSink(record -> {}));
+        System.out.println("PROBE without a metrics sink: " + without + " bytes/request");
+        System.out.println("PROBE with a metrics sink:    " + with + " bytes/request");
+        assertThat(without).isLessThan(with);
+    }
+
+    private static long measure(UnaryOperator<ServerBuilder> configure) {
+        var output = SimpleScalarPropertiesOutput.builder().stringValue("x").build();
+        var service = ServerPipelineTest.service(
+                (input, context) -> output,
+                (input, context) -> GreetingWithErrorsOutput.builder().build());
+        var pipeline = ServerPipelineTest.pipeline(service, configure::apply);
+        ByteBuffer body = Rpcv2CborCodec.builder()
+                .build()
+                .serialize(SimpleScalarPropertiesInput.builder().stringValue("x").build());
+        HttpRequest request = HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("http://localhost/service/RpcV2Protocol/operation/SimpleScalarProperties"))
+                .setHeaders(HttpHeaders.of(Map.of(
+                        "smithy-protocol",
+                        List.of("rpc-v2-cbor"),
+                        "content-type",
+                        List.of("application/cbor"))))
+                .setBody(DataStream.ofByteBuffer(body, "application/cbor"))
+                .toUnmodifiable();
+
+        var bean = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+        long thread = Thread.currentThread().threadId();
+        int requests = 200_000;
+        long best = Long.MAX_VALUE;
+        // The best of several rounds: the first ones also pay for the compiler.
+        for (int round = 0; round < 10; round++) {
+            long before = bean.getThreadAllocatedBytes(thread);
+            for (int i = 0; i < requests; i++) {
+                InProcessExchange.call(pipeline, request);
+            }
+            best = Math.min(best, (bean.getThreadAllocatedBytes(thread) - before) / requests);
+        }
+        return best;
+    }
+}

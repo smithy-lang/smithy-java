@@ -15,9 +15,14 @@ import static software.amazon.smithy.java.server.rpcv2.ServerPipelineTest.reques
 import static software.amazon.smithy.java.server.rpcv2.ServerPipelineTest.scalars;
 import static software.amazon.smithy.java.server.rpcv2.ServerPipelineTest.service;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -29,7 +34,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import smithy.protocoltests.rpcv2Cbor.model.GreetingWithErrorsOutput;
@@ -47,6 +55,7 @@ import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.RequestContext;
+import software.amazon.smithy.java.server.ServerBuilder;
 import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.java.server.core.InProcessExchange;
@@ -641,18 +650,94 @@ class ServerMetricsTest {
         assertThat(record.property(ServerMetrics.OUTCOME)).isEqualTo(ServerMetrics.OUTCOME_SUCCESS);
     }
 
+    /** An exchange with a peer, as an engine's has. */
+    private static ObservedExchange from(HttpRequest request, SocketAddress peer) {
+        return new ObservedExchange(request, true) {
+            @Override
+            public ConnectionInfo connection() {
+                return new ConnectionInfo() {
+                    @Override
+                    public SocketAddress remoteAddress() {
+                        return peer;
+                    }
+
+                    @Override
+                    public SocketAddress localAddress() {
+                        return null;
+                    }
+                };
+            }
+        };
+    }
+
     @Test
-    void anExchangeThatCannotBeReadForMetricsIsStillTerminatedAndRecorded() {
+    void thePeersAddressIsRecordedInNumericForm() throws Exception {
         var pipeline = pipeline(failing(), b -> b.addMetricsSink(records::add));
+        var named = InetAddress.getByAddress("a-host-name.example", new byte[] {10, 0, 0, 7});
+        pipeline.handle(from(scalars("ok"), new InetSocketAddress(named, 4711)));
+        pipeline.handle(from(
+                scalars("ok"),
+                new InetSocketAddress(InetAddress.getByName("::1"), 8080)));
+        pipeline.handle(from(scalars("ok"), InetSocketAddress.createUnresolved("proxy.example", 80)));
+        pipeline.handle(from(scalars("ok"), UnixDomainSocketAddress.of("/tmp/server.sock")));
+
+        assertThat(records).extracting(record -> record.property(ServerMetrics.REMOTE_ADDRESS))
+                .containsExactly("10.0.0.7:4711", "[0:0:0:0:0:0:0:1]:8080", "proxy.example:80", "/tmp/server.sock");
+    }
+
+    @Test
+    void anAddressThatCannotBeRenderedCostsOnlyTheAddress() {
+        var pipeline = pipeline(failing(), b -> b.addMetricsSink(records::add));
+        var exchange = from(scalars("ok"), new SocketAddress() {
+            @Override
+            public String toString() {
+                throw new IllegalStateException("no text");
+            }
+        });
+        pipeline.handle(exchange);
+
+        assertThat(exchange.delegateResponse().statusCode()).isEqualTo(200);
+        assertThat(exchange.events).containsExactly("respond", "terminate:true");
+        var record = only();
+        assertComplete(record);
+        assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
+        assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).isNull();
+        assertThat(record.find(Metric.Count.class, ServerMetrics.REQUEST_BODY_BYTES)).isNotNull();
+        assertThat(phases(record)).isEqualTo(PHASES);
+    }
+
+    @Test
+    void aConnectionThatCannotBeReadCostsOnlyTheAddress() {
+        var pipeline = pipeline(failing(), b -> b.addMetricsSink(records::add));
+        var asked = new AtomicInteger();
         var exchange = new ObservedExchange(scalars("ok"), true) {
             @Override
             public ConnectionInfo connection() {
+                asked.incrementAndGet();
                 throw new IllegalStateException("no connection");
             }
+        };
+        pipeline.handle(exchange);
 
+        assertThat(asked).hasValue(1);
+        assertThat(exchange.delegateResponse().statusCode()).isEqualTo(200);
+        assertThat(exchange.events).containsExactly("respond", "terminate:true");
+        var record = only();
+        assertComplete(record);
+        assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
+        assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).isNull();
+        assertThat(record.find(Metric.Count.class, ServerMetrics.REQUEST_BODY_BYTES)).isNotNull();
+    }
+
+    @Test
+    void aRequestLengthThatCannotBeReadCostsOnlyTheLength() {
+        var pipeline = pipeline(failing(), b -> b.addMetricsSink(records::add));
+        var asked = new AtomicInteger();
+        var exchange = new ObservedExchange(scalars("ok"), true) {
             @Override
             public long contentLength() {
                 if (events.contains("respond")) {
+                    asked.incrementAndGet();
                     throw new IllegalStateException("too late");
                 }
                 return super.contentLength();
@@ -660,13 +745,253 @@ class ServerMetricsTest {
         };
         pipeline.handle(exchange);
 
+        assertThat(asked).hasValue(1);
         assertThat(exchange.delegateResponse().statusCode()).isEqualTo(200);
         assertThat(exchange.events).containsExactly("respond", "terminate:true");
         var record = only();
+        assertComplete(record);
         assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
-        assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).isNull();
         assertThat(record.find(Metric.Count.class, ServerMetrics.REQUEST_BODY_BYTES)).isNull();
-        assertThat(record.time(ServerMetrics.TIME)).isPositive();
+    }
+
+    /** A request, the server it is sent to, and what makes the case interesting. */
+    private record Case(
+            String name,
+            Supplier<Service> service,
+            UnaryOperator<ServerBuilder> configure,
+            Supplier<HttpRequest> request,
+            int status) {}
+
+    private static ServerInterceptor replaceBody(Runnable onClose) {
+        return new ServerInterceptor() {
+            @Override
+            public <RequestT> RequestT modifyBeforeRouting(RequestHook<RequestT> hook) {
+                var request = hook.mapRequest(HttpRequest.class);
+                var original = request.body();
+                byte[] bytes = new byte[original.asByteBuffer().remaining()];
+                original.asByteBuffer().get(bytes);
+                var body = new DataStream() {
+                    @Override
+                    public long contentLength() {
+                        return bytes.length;
+                    }
+
+                    @Override
+                    public String contentType() {
+                        return "application/cbor";
+                    }
+
+                    @Override
+                    public boolean isReplayable() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean isAvailable() {
+                        return true;
+                    }
+
+                    @Override
+                    public InputStream asInputStream() {
+                        return new ByteArrayInputStream(bytes);
+                    }
+
+                    @Override
+                    public void close() {
+                        onClose.run();
+                    }
+                };
+                return hook.asRequestType(request.toModifiableCopy().setBody(body));
+            }
+        };
+    }
+
+    @Test
+    void aRequestIsHandledExactlyAsItIsWithoutMetrics() {
+        var throwingResponseHook = new ServerInterceptor() {
+            @Override
+            public void readBeforeTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                throw new IllegalStateException("response hook");
+            }
+        };
+        var throwingCompletionHook = new ServerInterceptor() {
+            @Override
+            public void readAfterExecution(CompletionHook hook) {
+                throw new IllegalStateException("completion hook");
+            }
+        };
+        var throwingRelease = replaceBody(() -> {
+            throw new IllegalStateException("release");
+        });
+        var cases = List.of(
+                new Case("success", ServerMetricsTest::failing, b -> b, () -> scalars("ok"), 200),
+                new Case("modeled error", ServerMetricsTest::failing, b -> b, ServerPipelineTest::greeting, 400),
+                new Case("unmodeled failure", ServerMetricsTest::failing, b -> b, () -> scalars("boom"), 500),
+                new Case("unknown operation",
+                        ServerMetricsTest::failing,
+                        b -> b,
+                        () -> request("Nope", ByteBuffer.allocate(0)),
+                        404),
+                new Case("malformed input",
+                        ServerMetricsTest::failing,
+                        b -> b,
+                        () -> request("SimpleScalarProperties", ByteBuffer.wrap(new byte[] {(byte) 0x9f, 1, 2})),
+                        400),
+                new Case("body over the limit",
+                        ServerMetricsTest::failing,
+                        b -> b.maxRequestBodyBytes(2),
+                        () -> scalars("a value longer than two bytes"),
+                        413),
+                new Case("failed authentication",
+                        () -> authenticatedService(new ArrayList<>()),
+                        b -> b.addAuthenticator(bearer()),
+                        () -> scalars("x"),
+                        401),
+                new Case("failing response hook",
+                        ServerMetricsTest::failing,
+                        b -> b.addInterceptor(throwingResponseHook),
+                        () -> scalars("ok"),
+                        500),
+                new Case("failing completion hook",
+                        ServerMetricsTest::failing,
+                        b -> b.addInterceptor(throwingCompletionHook),
+                        () -> scalars("ok"),
+                        200),
+                new Case("failing release of a replaced body",
+                        ServerMetricsTest::failing,
+                        b -> b.addInterceptor(throwingRelease),
+                        () -> scalars("ok"),
+                        200));
+
+        for (var c : cases) {
+            var plain = new Recorder();
+            var plainExchange = new ObservedExchange(c.request().get(), true);
+            // A limit of one request at a time: a permit that is not released fails the request after it.
+            var plainPipeline = pipeline(c.service().get(),
+                    b -> c.configure().apply(b).addInterceptor(plain).maxConcurrentRequests(1));
+            plainPipeline.handle(plainExchange);
+            assertThat(plainExchange.delegateResponse().statusCode()).as(c.name()).isEqualTo(c.status());
+
+            records.clear();
+            var metered = new Recorder();
+            var exchange = new ObservedExchange(c.request().get(), true);
+            var pipeline = pipeline(c.service().get(),
+                    b -> c.configure()
+                            .apply(b)
+                            .addInterceptor(metered)
+                            .maxConcurrentRequests(1)
+                            .addMetricsSink(records::add));
+            pipeline.handle(exchange);
+
+            var response = exchange.delegateResponse();
+            var expected = plainExchange.delegateResponse();
+            assertThat(response.statusCode()).as(c.name()).isEqualTo(c.status());
+            assertThat(response.headers().map()).as(c.name()).isEqualTo(expected.headers().map());
+            assertThat(response.body().asByteBuffer()).as(c.name()).isEqualTo(expected.body().asByteBuffer());
+            assertThat(metered.calls).as(c.name()).isEqualTo(plain.calls);
+            assertThat(exchange.events).as(c.name()).isEqualTo(plainExchange.events);
+            if (plain.completion != null) {
+                assertThat(metered.completion.statusCode()).as(c.name()).isEqualTo(plain.completion.statusCode());
+                assertThat(metered.completion.responseComplete())
+                        .as(c.name())
+                        .isEqualTo(plain.completion.responseComplete());
+                assertThat(metered.completion.error() == null).as(c.name()).isEqualTo(plain.completion.error() == null);
+            }
+
+            var record = only();
+            assertComplete(record);
+            assertThat(record.property(ServerMetrics.STATUS_CODE)).as(c.name()).isEqualTo(String.valueOf(c.status()));
+
+            // The permit came back.
+            records.clear();
+            var again = new ObservedExchange(c.request().get(), true);
+            pipeline.handle(again);
+            assertThat(again.delegateResponse().statusCode()).as(c.name()).isEqualTo(c.status());
+            only();
+        }
+    }
+
+    @Test
+    void anExchangeThatFailsToTerminateIsATransmitFailure() {
+        var recorder = new Recorder();
+        var pipeline = pipeline(failing(),
+                b -> b.interceptors(recorder).maxConcurrentRequests(1).addMetricsSink(records::add));
+        var exchange = new ObservedExchange(scalars("ok"), true) {
+            @Override
+            public boolean terminate(boolean awaitTransmission) {
+                super.terminate(awaitTransmission);
+                throw new IllegalStateException("terminate");
+            }
+        };
+        pipeline.handle(exchange);
+
+        assertThat(exchange.events).containsExactly("respond", "terminate:true");
+        assertThat(recorder.calls).last().isEqualTo("readAfterExecution");
+        assertThat(recorder.completion.responseComplete()).isFalse();
+        var record = only();
+        assertComplete(record);
+        assertOutcome(record, ServerMetrics.OUTCOME_FRAMEWORK_FAILURE, "200");
+        assertThat(record.count(ServerMetrics.TRANSMIT_FAILURE)).isEqualTo(1);
+        assertThat(record.property(ServerMetrics.ERROR_TYPE)).isEqualTo("java.lang.IllegalStateException");
+        // The permit came back.
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+    }
+
+    @Test
+    void aResponseThatCannotBeSentAtAllHasNoStatus() {
+        var recorder = new Recorder();
+        var pipeline = pipeline(failing(),
+                b -> b.interceptors(recorder).maxConcurrentRequests(1).addMetricsSink(records::add));
+        var exchange = new ObservedExchange(scalars("ok"), true) {
+            @Override
+            public void respond(int status, HttpHeaders headers, ByteBuffer body) {
+                events.add("respond-failed");
+                throw new UncheckedIOException(new IOException("peer gone"));
+            }
+        };
+        pipeline.handle(exchange);
+
+        // The first attempt and the fallback both fail; the exchange is still terminated.
+        assertThat(exchange.events).containsExactly("respond-failed", "respond-failed", "terminate:true");
+        assertThat(recorder.completion.statusCode()).isZero();
+        var record = only();
+        assertComplete(record);
+        assertThat(record.property(ServerMetrics.STATUS_CODE)).isNull();
+        assertThat(record.property(ServerMetrics.OUTCOME)).isEqualTo(ServerMetrics.OUTCOME_FRAMEWORK_FAILURE);
+        assertThat(record.count(ServerMetrics.TRANSMIT_FAILURE)).isEqualTo(1);
+        assertThat(record.property(ServerMetrics.ERROR_TYPE)).isEqualTo("java.io.UncheckedIOException");
+        // The size is of the body last prepared, which was the fallback's.
+        assertThat(record.find(Metric.Count.class, ServerMetrics.RESPONSE_BODY_BYTES)).isNotNull();
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+    }
+
+    @Test
+    void theRequestsTimeEndsWhenTheExchangeDoes() {
+        var slowCompletion = new ServerInterceptor() {
+            @Override
+            public void readAfterExecution(CompletionHook hook) {
+                pause(150);
+            }
+        };
+        // Released after the exchange has been terminated.
+        var slowRelease = replaceBody(() -> pause(150));
+        var pipeline = pipeline(failing(),
+                b -> b.interceptors(slowRelease, slowCompletion).addMetricsSink(records::add));
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+
+        var record = only();
+        assertComplete(record);
+        // Neither the cleanup after the exchange nor the completion hook is the request's time.
+        assertThat(record.time(ServerMetrics.TIME)).isLessThan(Duration.ofMillis(150));
+        assertThat(record.duration()).isGreaterThanOrEqualTo(Duration.ofMillis(300));
+    }
+
+    private static void pause(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Test
@@ -814,6 +1139,60 @@ class ServerMetricsTest {
         // A thread that outlived the response: its write is dropped, and nothing fails.
         metrics.addCount("Events", 1);
         assertThat(record.count("Events")).isEqualTo(3);
+    }
+
+    @Test
+    void aStreamThatFailsPartWayIsOneRecordWithATransmitFailure() {
+        var failingBody = new InputStream() {
+            private int reads;
+
+            @Override
+            public int read() throws IOException {
+                if (reads++ == 0) {
+                    return 1;
+                }
+                throw new IOException("the producer failed");
+            }
+        };
+        var streamed = new ServerInterceptor() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <ResponseT> ResponseT modifyBeforeTransmit(ResponseHook<?, ?, ?, ResponseT> hook) {
+                var response = (HttpResponse) hook.response();
+                return (ResponseT) response.toModifiableCopy()
+                        .setBody(DataStream.ofInputStream(failingBody, "application/octet-stream", -1));
+            }
+        };
+        var recorder = new Recorder();
+        var pipeline = pipeline(failing(),
+                b -> b.interceptors(streamed, recorder).maxConcurrentRequests(1).addMetricsSink(records::add));
+        var exchange = new ObservedExchange(scalars("ok"), true) {
+            @Override
+            public void respond(int status, HttpHeaders headers, DataStream stream) {
+                events.add("respond");
+                try (var in = stream.asInputStream()) {
+                    in.readAllBytes();
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+
+            @Override
+            public boolean isCommitted() {
+                return events.contains("respond");
+            }
+        };
+        pipeline.handle(exchange);
+
+        // The head had been sent, so there is no second response; the exchange is terminated and reported once.
+        assertThat(exchange.events).containsExactly("respond", "terminate:true");
+        assertThat(recorder.completion.responseComplete()).isFalse();
+        var record = only();
+        assertComplete(record);
+        assertOutcome(record, ServerMetrics.OUTCOME_FRAMEWORK_FAILURE, "200");
+        assertThat(record.count(ServerMetrics.TRANSMIT_FAILURE)).isEqualTo(1);
+        assertThat(record.property(ServerMetrics.ERROR_TYPE)).isEqualTo("java.io.UncheckedIOException");
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
     }
 
     // ---- what a sink can make of a record

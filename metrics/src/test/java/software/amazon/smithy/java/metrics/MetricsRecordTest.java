@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -87,15 +88,118 @@ class MetricsRecordTest {
     }
 
     @Test
-    void samplesMustBePositiveAndSaturate() {
+    void samplesMustBePositive() {
         var record = MetricsRecord.open(sink);
         assertThatThrownBy(() -> record.addCount("A", 1, MetricUnit.ONE, 0))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> record.addTimeNanos("A", 1, -1)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(record.metrics()).isEmpty();
+    }
 
-        record.addCount("A", 1, MetricUnit.ONE, Integer.MAX_VALUE);
-        record.addCount("A", 1, MetricUnit.ONE, Integer.MAX_VALUE);
-        assertThat(record.find(Metric.Count.class, "A").samples()).isEqualTo(0xFFFFFF);
-        assertThat(record.count("A")).isEqualTo(2);
+    @Test
+    void aSumIsNeverKeptWithoutItsSamples() {
+        var record = MetricsRecord.open(sink);
+        // One large batch keeps its mean: 33,554,432 samples whose mean is 1.
+        record.addLevel("Depth", 33_554_432, MetricUnit.ONE, 33_554_432);
+        var depth = record.find(Metric.Level.class, "Depth");
+        assertThat(depth.samples()).isEqualTo(33_554_432);
+        assertThat(depth.sum() / depth.samples()).isEqualTo(1.0);
+
+        // An entry holds up to Integer.MAX_VALUE samples.
+        record.addCount("Many", 10, MetricUnit.ONE, Integer.MAX_VALUE - 1);
+        record.addCount("Many", 1);
+        assertThat(record.find(Metric.Count.class, "Many"))
+                .isEqualTo(new Metric.Count("Many", 11, Integer.MAX_VALUE, MetricUnit.ONE));
+        // One more is refused, and neither the sum nor the samples change.
+        assertThatThrownBy(() -> record.addCount("Many", 5)).isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> record.addCount("Many", 5, MetricUnit.ONE, Integer.MAX_VALUE))
+                .isInstanceOf(ArithmeticException.class);
+        assertThat(record.find(Metric.Count.class, "Many"))
+                .isEqualTo(new Metric.Count("Many", 11, Integer.MAX_VALUE, MetricUnit.ONE));
+    }
+
+    @Test
+    void timesAreExactNanoseconds() {
+        var record = MetricsRecord.open(sink);
+        // Beyond what a double can count in ones.
+        long large = 9_007_199_254_740_993L;
+        record.addTimeNanos("Long", large);
+        record.addTimeNanos("Long", 2);
+        record.addTimeNanos("Negative", -5);
+        assertThat(record.time("Long")).isEqualTo(Duration.ofNanos(large + 2));
+        assertThat(record.time("Negative")).isEqualTo(Duration.ofNanos(-5));
+
+        record.addTimeNanos("Full", Long.MAX_VALUE);
+        assertThatThrownBy(() -> record.addTimeNanos("Full", 1)).isInstanceOf(ArithmeticException.class);
+        assertThat(record.find(Metric.Time.class, "Full"))
+                .isEqualTo(new Metric.Time("Full", Duration.ofNanos(Long.MAX_VALUE), 1));
+
+        var seen = new ArrayList<Long>();
+        record.forEach(new MetricsVisitor() {
+            @Override
+            public void time(String name, long totalNanos, int samples) {
+                seen.add(totalNanos);
+            }
+        });
+        assertThat(seen).containsExactly(large + 2, -5L, Long.MAX_VALUE);
+    }
+
+    @Test
+    void countsAndLevelsAreDoubles() {
+        var record = MetricsRecord.open(sink);
+        record.addCount("Fraction", 0.25);
+        record.addCount("Fraction", 0.5);
+        record.addCount("Negative", -3);
+        record.addLevel("NotANumber", Double.NaN);
+        record.addLevel("Infinite", Double.POSITIVE_INFINITY);
+
+        assertThat(record.count("Fraction")).isEqualTo(0.75);
+        assertThat(record.count("Negative")).isEqualTo(-3);
+        assertThat(record.find(Metric.Level.class, "NotANumber").sum()).isNaN();
+        assertThat(record.find(Metric.Level.class, "Infinite").sum()).isEqualTo(Double.POSITIVE_INFINITY);
+    }
+
+    @Test
+    void aClosedRecordLooksAtNothing() {
+        var record = MetricsRecord.open(sink);
+        record.close();
+        var rendered = new AtomicInteger();
+        var value = new Object() {
+            @Override
+            public String toString() {
+                rendered.incrementAndGet();
+                throw new IllegalStateException("must not be asked");
+            }
+        };
+
+        // None of these is validated, converted or timed: the record is over.
+        record.addCount(null, 1, null);
+        record.addCount("A", 1, MetricUnit.ONE, -1);
+        record.addLevel(null, 1, null, 0);
+        record.addTime("A", null);
+        record.addTimeNanos(null, 1, 0);
+        record.addProperty(null, value);
+        record.addProperty("P", value);
+        synchronized (record) {
+            record.addProperty("P", value);
+            record.close();
+        }
+        assertThat(record.startTimer(null)).isSameAs(MetricsRecord.disabled().startTimer("x"));
+
+        assertThat(rendered).hasValue(0);
+        assertThat(record.metrics()).isEmpty();
+        assertThat(delivered).containsExactly(record);
+    }
+
+    @Test
+    void anOpenRecordChecksItsArguments() {
+        var record = MetricsRecord.open(sink);
+        assertThatThrownBy(() -> record.addCount(null, 1)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> record.addCount("A", 1, null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> record.addTime("A", null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> record.addProperty(null, "v")).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> record.startTimer(null)).isInstanceOf(NullPointerException.class);
+        assertThat(record.metrics()).isEmpty();
     }
 
     @Test
@@ -442,6 +546,108 @@ class MetricsRecordTest {
     }
 
     @Test
+    void aKeyIsComparedByIdentity() {
+        var key = new String("key");
+        var record = MetricsRecord.open(sink, key);
+        record.close(new String("key"));
+        assertThat(record.isOpen()).isTrue();
+        record.close(key);
+        assertThat(delivered).containsExactly(record);
+    }
+
+    @Test
+    void theOwnerClosesOnceWhileBorrowersWriteCloseAndTime() throws Exception {
+        for (int round = 0; round < 100; round++) {
+            var deliveries = new AtomicInteger();
+            var atDelivery = new ArrayList<List<Metric>>();
+            var key = new Object();
+            var record = MetricsRecord.open(r -> {
+                deliveries.incrementAndGet();
+                atDelivery.add(r.metrics());
+            }, key);
+            var start = new CountDownLatch(1);
+            var threads = new ArrayList<Thread>();
+            Runnable[] actions = {
+                    () -> record.close(key),
+                    () -> record.close(key),
+                    record::close,
+                    () -> record.close(new Object()),
+                    () -> {
+                        for (int i = 0; i < 500; i++) {
+                            record.addCount("Writes", 1);
+                            record.addProperty("Last", i);
+                        }
+                    },
+                    () -> {
+                        for (int i = 0; i < 200; i++) {
+                            try (var timer = record.startTimer("Timed")) {
+                                record.addLevel("Depth", i);
+                            }
+                        }
+                    }
+            };
+            for (var action : actions) {
+                threads.add(Thread.startVirtualThread(() -> {
+                    try {
+                        start.await();
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    action.run();
+                }));
+            }
+            start.countDown();
+            for (var thread : threads) {
+                thread.join();
+            }
+            assertThat(deliveries).hasValue(1);
+            assertThat(record.isOpen()).isFalse();
+            // What the sink was given is what the record still holds.
+            assertThat(record.metrics()).isEqualTo(atDelivery.get(0));
+        }
+    }
+
+    @Test
+    void aVisitorOfAnOpenRecordSeesTheMomentItStarted() throws Exception {
+        var record = MetricsRecord.open(sink);
+        record.addProperty("Number", 1);
+        record.addCount("Count", 1);
+        var visiting = new CountDownLatch(1);
+        var changed = new CountDownLatch(1);
+        var seen = new ArrayList<String>();
+        var visitor = Thread.startVirtualThread(() -> record.forEach(new MetricsVisitor() {
+            @Override
+            public void count(String name, double sum, int samples, MetricUnit unit) {
+                seen.add(name + "=" + sum);
+            }
+
+            @Override
+            public void property(String name, String value) {
+                // The first entry. Hold the walk here while another thread changes the record.
+                visiting.countDown();
+                try {
+                    changed.await();
+                } catch (InterruptedException e) {
+                    return;
+                }
+                seen.add(name + "=" + value);
+            }
+        }));
+        assertThat(visiting.await(5, TimeUnit.SECONDS)).isTrue();
+        // Not blocked by the visitor, which holds no monitor.
+        record.addProperty("Number", 2);
+        record.addCount("Count", 10);
+        record.addCount("New", 1);
+        changed.countDown();
+        visitor.join();
+
+        assertThat(seen).containsExactly("Number=1", "Count=1.0");
+        // The visitor's rendering of the old value did not replace the new one.
+        assertThat(record.property("Number")).isEqualTo("2");
+        assertThat(record.count("Count")).isEqualTo(11);
+    }
+
+    @Test
     void aKeyDoesNotCloseARecordOpenedWithoutOne() {
         var record = MetricsRecord.open(sink);
         record.close(new Object());
@@ -631,7 +837,7 @@ class MetricsRecordTest {
                 "count Fault 0.0 1 ONE",
                 "time Time 1500 1",
                 "level Depth 3.0 1 ONE");
-        assertThat(record.toString()).contains("closed", "Operation=GetMenu", "Time=1500.0");
+        assertThat(record.toString()).contains("closed", "Operation=GetMenu", "Time=1500ns", "Fault=0.0");
     }
 
     @Test
@@ -682,10 +888,13 @@ class MetricsRecordTest {
         assertThat(allocated).isZero();
     }
 
+    private static final Duration ZERO = Duration.ofMillis(1);
+
     private static void useEveryWrite(MetricsRecord record, int i) {
         record.addCount("Count", i);
         record.addCount("Bytes", i, MetricUnit.BYTES);
         record.addCount("Bytes", i, MetricUnit.BYTES, 2);
+        record.addTime("Time", ZERO);
         record.addTimeNanos("Time", i);
         record.addTimeNanos("Time", i, 2);
         record.addLevel("Level", i);

@@ -58,7 +58,8 @@ public interface RequestContext {
      * {@code readAfterExecution} has run, and calling {@code close()} on it does nothing. It may be written from
      * any thread until then; later writes are dropped. For work that goes on after the response, such as a thread
      * that outlives an event stream, take a record of its own with {@code metrics().newChild()} while the request
-     * is running, and close it when the work is done.
+     * is running, and close it when the work is done. Nothing can keep the request's own record open longer: not
+     * holding a reference to it, and not wrapping it in another metrics API.
      *
      * <p>The names in {@link ServerMetrics} are written by the server and reserved for it.
      */

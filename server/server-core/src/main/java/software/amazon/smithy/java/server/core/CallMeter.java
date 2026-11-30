@@ -94,7 +94,10 @@ final class CallMeter {
         phase = next;
     }
 
-    /** Ends the last phase at {@code endNanos}, the end of the exchange. */
+    /**
+     * Ends the last phase at {@code endNanos}: the moment the exchange was terminated, before any cleanup and
+     * before the completion hooks.
+     */
     void end(long endNanos) {
         charge(endNanos);
         totalNanos = endNanos - record.startNanos();
@@ -169,7 +172,14 @@ final class CallMeter {
         try {
             String outcome = classify(plan, failure, transmitError);
             Throwable error = failure != null ? failure : transmitError;
-            String address = remoteAddress == null ? null : text(remoteAddress);
+            // Rendering a transport's address runs the transport's code. If that fails the request is recorded
+            // without it; it must not cost the rest.
+            String address = null;
+            try {
+                address = remoteAddress == null ? null : text(remoteAddress);
+            } catch (Throwable t) {
+                LOGGER.warn("Could not record the peer's address", t);
+            }
             String protocol = plan != null
                     ? plan.protocolName
                     : call.protocol == null ? null : call.protocol.id().toString();

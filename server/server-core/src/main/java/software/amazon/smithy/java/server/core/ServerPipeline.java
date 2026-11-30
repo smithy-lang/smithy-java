@@ -785,6 +785,11 @@ public final class ServerPipeline implements ExchangeHandler {
                 transmitError = t;
             }
         }
+        if (meter != null) {
+            // The exchange has ended, cleanly or not: the request's time stops here, before the cleanup below
+            // and before the completion hooks.
+            meter.end(System.nanoTime());
+        }
         try {
             call.releaseReplacement();
         } catch (Throwable t) {
@@ -795,10 +800,6 @@ public final class ServerPipeline implements ExchangeHandler {
             return;
         }
         boolean responseComplete = complete && transmitError == null;
-        if (meter != null) {
-            // The exchange has ended: the request's time stops here, before the completion hooks.
-            meter.end(System.nanoTime());
-        }
         if (completionHooks) {
             var completion = new CompletionHook(
                     context,

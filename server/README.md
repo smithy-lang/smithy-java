@@ -124,8 +124,8 @@ try (var call = metrics.newChild()) {                         // a unit of work 
 
 ```java
 MetricsSink accessLog = record -> {
-    if (record.parent() != null) {
-        return;                                               // a child, not a request
+    if (record.parent() != null || record.time(ServerMetrics.TIME) == null) {
+        return;                                               // a child, or a request the pipeline gave up on
     }
     log.info("{} {} {} {} {} {}us {}",
             record.property(ServerMetrics.REMOTE_ADDRESS),
@@ -169,8 +169,13 @@ Things to know:
   stream is in `TransmitTime`, not `HandlerTime`. A thread that carries on after the response has ended takes a
   record of its own with `context.metrics().newChild()` while the request is running, and closes it when it is
   done. (`InProcessExchange` hands a streamed response over unread, so there the record closes at that point.)
-- **A sink runs on the request's thread**, after the exchange has ended. A sink that throws is logged and does not
-  affect the request or the other sinks.
+- **A sink gets a request's record on the request's thread**, after the exchange has ended. It gets a child on
+  whichever thread closes the child, whenever that is, which can be while the request is still running. A sink
+  that throws is logged and does not affect the request or the other sinks.
+- **`Time` is the exchange**, from its start to its termination. It does not include `readAfterExecution`;
+  `record.duration()`, from the record's opening to its closing, does.
+- **An abandoned record.** If something fails outside the pipeline's error handling, the request's record is
+  still delivered, with the property `Abandoned` and without outcome, status or times.
 - **Not recorded:** the caller's identity, headers and the query string (add what you may log from an
   interceptor), and requests the engine refuses before they reach the pipeline, such as an unparseable request
   line or headers over the limit.

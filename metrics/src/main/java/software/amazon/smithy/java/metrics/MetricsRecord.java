@@ -28,10 +28,16 @@ import java.util.Objects;
  * A kind and a name identify an entry. Adding a count, a time or a level to an entry that exists adds to its sum
  * and to its number of samples. Adding a property replaces its value.
  *
+ * <p>Sums of counts and levels are doubles. Totals of times are exact, in nanoseconds. An addition that an entry
+ * cannot hold is refused with an exception and leaves the entry as it was: a second unit for the same entry
+ * ({@code IllegalArgumentException}), more than {@code Integer.MAX_VALUE} samples, or a total time beyond the
+ * range of a {@code long} ({@code ArithmeticException}).
+ *
  * <h2>Disabled and closed records</h2>
  * {@link #disabled()} is the record to use when nobody listens. Every method of it returns at once: nothing is
  * stored, allocated or timed, and arguments are not looked at. A record that has been closed ignores writes in the
- * same way, so a thread that outlives the unit of work may keep its reference and is not failed for using it.
+ * same way, so a thread that outlives the unit of work may keep its reference and is not failed for using it. (A
+ * write that is under way when the record is closed either lands before the close or is dropped.)
  *
  * <h2>Threads</h2>
  * Every method may be called from any thread. Writes and reads lock the record's monitor; a caller making many
@@ -52,13 +58,15 @@ public final class MetricsRecord implements AutoCloseable {
     private static final int LEVEL = 2;
     private static final int PROPERTY = 3;
 
-    // One long per entry: the name's hash in the high half, then 24 bits of samples, 2 of kind and 6 of unit.
+    // One long per entry: 25 bits of the name's hash (a filter before String.equals), 31 bits of samples, 2 of
+    // kind and 6 of unit.
     private static final int KIND_SHIFT = 6;
     private static final int SAMPLES_SHIFT = 8;
+    private static final int HASH_SHIFT = 39;
     private static final long UNIT_MASK = 0x3F;
     private static final long KIND_MASK = 0x3L << KIND_SHIFT;
-    private static final int MAX_SAMPLES = 0xFFFFFF;
-    private static final long KEY_MASK = 0xFFFFFFFF00000000L | KIND_MASK;
+    private static final long SAMPLES_MASK = (long) Integer.MAX_VALUE << SAMPLES_SHIFT;
+    private static final long KEY_MASK = (-1L << HASH_SHIFT) | KIND_MASK;
 
     private static final MetricUnit[] UNITS = MetricUnit.values();
     private static final int INITIAL_CAPACITY = 32;
@@ -71,13 +79,19 @@ public final class MetricsRecord implements AutoCloseable {
     private final long startMillis;
     private final long startNanos;
 
+    /**
+     * Written once, under the monitor. Volatile so that a write to a closed record can be dropped before anything
+     * about it is looked at, without taking the monitor; the disabled record never reads it.
+     */
+    private volatile boolean closed;
+
     // Everything below is guarded by the monitor.
-    private boolean closed;
     private long endNanos;
     private int size;
     private String[] names;
     private Object[] values;
-    private double[] sums;
+    /** The total of a time in nanoseconds, or the bits of the sum of a count or a level. */
+    private long[] sums;
     private long[] info;
 
     private MetricsRecord(MetricsSink sink, MetricsRecord parent, Object key, long startMillis, long startNanos) {
@@ -127,26 +141,21 @@ public final class MetricsRecord implements AutoCloseable {
 
     /** Whether writes are still accepted: true from {@link #open} until {@link #close}. */
     public boolean isOpen() {
-        if (sink == null) {
-            return false;
-        }
-        synchronized (this) {
-            return !closed;
-        }
+        return sink != null && !closed;
     }
 
     // ---- counts
 
     /** Adds to a count of things that happened. */
     public void addCount(String name, double value) {
-        if (sink != null) {
-            add(COUNT, name, value, MetricUnit.ONE, 1);
+        if (sink != null && !closed) {
+            add(COUNT, name, Double.doubleToRawLongBits(value), MetricUnit.ONE, 1);
         }
     }
 
     public void addCount(String name, double value, MetricUnit unit) {
-        if (sink != null) {
-            add(COUNT, name, value, unit, 1);
+        if (sink != null && !closed) {
+            add(COUNT, name, Double.doubleToRawLongBits(value), unit, 1);
         }
     }
 
@@ -157,8 +166,8 @@ public final class MetricsRecord implements AutoCloseable {
      * @param samples how many values the sum is of; at least 1
      */
     public void addCount(String name, double sum, MetricUnit unit, int samples) {
-        if (sink != null) {
-            add(COUNT, name, sum, unit, samples);
+        if (sink != null && !closed) {
+            add(COUNT, name, Double.doubleToRawLongBits(sum), unit, samples);
         }
     }
 
@@ -166,13 +175,13 @@ public final class MetricsRecord implements AutoCloseable {
 
     /** Adds how long something took. */
     public void addTime(String name, Duration time) {
-        if (sink != null) {
+        if (sink != null && !closed) {
             add(TIME, name, time.toNanos(), MetricUnit.NANOSECONDS, 1);
         }
     }
 
     public void addTimeNanos(String name, long nanos) {
-        if (sink != null) {
+        if (sink != null && !closed) {
             add(TIME, name, nanos, MetricUnit.NANOSECONDS, 1);
         }
     }
@@ -183,7 +192,7 @@ public final class MetricsRecord implements AutoCloseable {
      * @param samples how many times the total is of; at least 1
      */
     public void addTimeNanos(String name, long totalNanos, int samples) {
-        if (sink != null) {
+        if (sink != null && !closed) {
             add(TIME, name, totalNanos, MetricUnit.NANOSECONDS, samples);
         }
     }
@@ -198,7 +207,7 @@ public final class MetricsRecord implements AutoCloseable {
      * }</pre>
      */
     public Timer startTimer(String name) {
-        if (sink == null) {
+        if (sink == null || closed) {
             return NO_TIMER;
         }
         return new Timer(this, Objects.requireNonNull(name, "name"), System.nanoTime());
@@ -208,14 +217,14 @@ public final class MetricsRecord implements AutoCloseable {
 
     /** Adds a sample of a value that goes up and down, such as a queue depth. */
     public void addLevel(String name, double value) {
-        if (sink != null) {
-            add(LEVEL, name, value, MetricUnit.ONE, 1);
+        if (sink != null && !closed) {
+            add(LEVEL, name, Double.doubleToRawLongBits(value), MetricUnit.ONE, 1);
         }
     }
 
     public void addLevel(String name, double value, MetricUnit unit) {
-        if (sink != null) {
-            add(LEVEL, name, value, unit, 1);
+        if (sink != null && !closed) {
+            add(LEVEL, name, Double.doubleToRawLongBits(value), unit, 1);
         }
     }
 
@@ -225,8 +234,8 @@ public final class MetricsRecord implements AutoCloseable {
      * @param samples how many samples the sum is of; at least 1
      */
     public void addLevel(String name, double sum, MetricUnit unit, int samples) {
-        if (sink != null) {
-            add(LEVEL, name, sum, unit, samples);
+        if (sink != null && !closed) {
+            add(LEVEL, name, Double.doubleToRawLongBits(sum), unit, samples);
         }
     }
 
@@ -243,7 +252,7 @@ public final class MetricsRecord implements AutoCloseable {
      *         record's monitor
      */
     public void addProperty(String name, Object value) {
-        if (sink == null || value == null) {
+        if (sink == null || closed || value == null) {
             return;
         }
         if (!isLazy(value.getClass())) {
@@ -406,7 +415,7 @@ public final class MetricsRecord implements AutoCloseable {
         }
         synchronized (this) {
             int index = indexOf(key(name.hashCode(), TIME), name);
-            return index < 0 ? null : Duration.ofNanos((long) sums[index]);
+            return index < 0 ? null : Duration.ofNanos(sums[index]);
         }
     }
 
@@ -417,7 +426,7 @@ public final class MetricsRecord implements AutoCloseable {
         }
         synchronized (this) {
             int index = indexOf(key(name.hashCode(), COUNT), name);
-            return index < 0 ? 0 : sums[index];
+            return index < 0 ? 0 : Double.longBitsToDouble(sums[index]);
         }
     }
 
@@ -453,8 +462,9 @@ public final class MetricsRecord implements AutoCloseable {
 
     /**
      * Visits every entry in the order it was first written. The visitor is not called with the record's monitor
-     * held: a closed record is walked as it is, without allocating; an open one is copied first, and the visitor
-     * sees the entries as they were at that moment.
+     * held. A closed record is walked as it is: the walk allocates nothing, except the text of a number recorded
+     * as a property, the first time it is read. An open record is copied first, and the visitor sees the entries
+     * as they were at that moment.
      *
      * @throws IllegalStateException if the calling thread holds the record's monitor
      */
@@ -467,7 +477,7 @@ public final class MetricsRecord implements AutoCloseable {
         int n;
         String[] names;
         Object[] values;
-        double[] sums;
+        long[] sums;
         long[] info;
         synchronized (this) {
             n = size;
@@ -491,9 +501,9 @@ public final class MetricsRecord implements AutoCloseable {
             long e = info[i];
             String name = names[i];
             switch (kind(e)) {
-                case COUNT -> visitor.count(name, sums[i], samples(e), unit(e));
-                case TIME -> visitor.time(name, (long) sums[i], samples(e));
-                case LEVEL -> visitor.level(name, sums[i], samples(e), unit(e));
+                case COUNT -> visitor.count(name, Double.longBitsToDouble(sums[i]), samples(e), unit(e));
+                case TIME -> visitor.time(name, sums[i], samples(e));
+                case LEVEL -> visitor.level(name, Double.longBitsToDouble(sums[i]), samples(e), unit(e));
                 default -> visitor.property(name, text(values, i));
             }
         }
@@ -522,10 +532,10 @@ public final class MetricsRecord implements AutoCloseable {
             var result = new StringBuilder("MetricsRecord[").append(closed ? "closed" : "open");
             for (int i = 0; i < size; i++) {
                 result.append(", ").append(names[i]).append('=');
-                if (kind(info[i]) == PROPERTY) {
-                    result.append(text(values, i));
-                } else {
-                    result.append(sums[i]);
+                switch (kind(info[i])) {
+                    case PROPERTY -> result.append(text(values, i));
+                    case TIME -> result.append(sums[i]).append("ns");
+                    default -> result.append(Double.longBitsToDouble(sums[i]));
                 }
             }
             return result.append(']').toString();
@@ -534,7 +544,10 @@ public final class MetricsRecord implements AutoCloseable {
 
     // ---- storage; every method below is called with the monitor held
 
-    private void add(int kind, String name, double sum, MetricUnit unit, int samples) {
+    /**
+     * @param value nanoseconds for a time, the bits of a double for a count or a level
+     */
+    private void add(int kind, String name, long value, MetricUnit unit, int samples) {
         int hash = name.hashCode();
         int unitOrdinal = unit.ordinal();
         if (samples < 1) {
@@ -547,20 +560,29 @@ public final class MetricsRecord implements AutoCloseable {
             }
             int index = indexOf(key, name);
             if (index < 0) {
+                // A new slot holds 0, which is also the bits of 0.0.
                 index = append(name, key | unitOrdinal);
             } else if ((info[index] & UNIT_MASK) != unitOrdinal) {
                 throw new IllegalArgumentException(name + " was recorded in " + unit(info[index])
                         + " and cannot also be recorded in " + unit);
             }
+            // Nothing is changed unless both the sum and the number of samples can be: one without the other
+            // would be a different mean.
             long e = info[index];
-            int total = Math.min(MAX_SAMPLES, samples(e) + Math.min(samples, MAX_SAMPLES));
-            info[index] = (e & ~((long) MAX_SAMPLES << SAMPLES_SHIFT)) | ((long) total << SAMPLES_SHIFT);
-            sums[index] += sum;
+            long total = (long) samples(e) + samples;
+            if (total > Integer.MAX_VALUE) {
+                throw new ArithmeticException(name + " has too many samples");
+            }
+            sums[index] = kind == TIME
+                    ? Math.addExact(sums[index], value)
+                    : Double.doubleToRawLongBits(
+                            Double.longBitsToDouble(sums[index]) + Double.longBitsToDouble(value));
+            info[index] = (e & ~SAMPLES_MASK) | (total << SAMPLES_SHIFT);
         }
     }
 
     private static long key(int hash, int kind) {
-        return ((long) hash << 32) | ((long) kind << KIND_SHIFT);
+        return ((long) hash << HASH_SHIFT) | ((long) kind << KIND_SHIFT);
     }
 
     private int indexOf(long key, String name) {
@@ -578,7 +600,7 @@ public final class MetricsRecord implements AutoCloseable {
         if (names == null) {
             names = new String[INITIAL_CAPACITY];
             values = new Object[INITIAL_CAPACITY];
-            sums = new double[INITIAL_CAPACITY];
+            sums = new long[INITIAL_CAPACITY];
             info = new long[INITIAL_CAPACITY];
         } else if (index == names.length) {
             int capacity = index * 2;
@@ -598,7 +620,7 @@ public final class MetricsRecord implements AutoCloseable {
     }
 
     private static int samples(long entry) {
-        return (int) (entry >>> SAMPLES_SHIFT) & MAX_SAMPLES;
+        return (int) ((entry & SAMPLES_MASK) >>> SAMPLES_SHIFT);
     }
 
     private static MetricUnit unit(long entry) {
@@ -625,9 +647,9 @@ public final class MetricsRecord implements AutoCloseable {
         long e = info[index];
         String name = names[index];
         return switch (kind(e)) {
-            case COUNT -> new Metric.Count(name, sums[index], samples(e), unit(e));
-            case TIME -> new Metric.Time(name, Duration.ofNanos((long) sums[index]), samples(e));
-            case LEVEL -> new Metric.Level(name, sums[index], samples(e), unit(e));
+            case COUNT -> new Metric.Count(name, Double.longBitsToDouble(sums[index]), samples(e), unit(e));
+            case TIME -> new Metric.Time(name, Duration.ofNanos(sums[index]), samples(e));
+            case LEVEL -> new Metric.Level(name, Double.longBitsToDouble(sums[index]), samples(e), unit(e));
             default -> new Metric.Property(name, text(values, index));
         };
     }

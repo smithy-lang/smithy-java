@@ -6,7 +6,8 @@
 package software.amazon.smithy.java.metrics;
 
 /**
- * Visits the entries of a {@link MetricsRecord} without allocating. Override the kinds of interest.
+ * Visits the entries of a {@link MetricsRecord}, with no object made per entry. Override the kinds of interest.
+ * See {@link MetricsRecord#forEach} for what a walk costs.
  */
 public interface MetricsVisitor {
 

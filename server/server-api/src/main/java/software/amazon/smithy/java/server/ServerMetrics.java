@@ -20,7 +20,7 @@ public final class ServerMetrics {
 
     // ---- properties
 
-    /** The request id, as {@link RequestContext#requestId()}. */
+    /** The request id, as {@link RequestContext#requestId()}. On every record, including an abandoned one. */
     public static final String REQUEST_ID = "RequestId";
 
     /** The shape id of the service. Absent if the request was not routed. */
@@ -69,7 +69,8 @@ public final class ServerMetrics {
 
     /**
      * Present, with the value {@code true}, only on a record the pipeline had to give up on: something failed
-     * outside its error handling, and the record says nothing about how the exchange ended.
+     * outside its error handling. Such a record has the request id, and the service, operation and protocol if the
+     * request was routed, and nothing of what is written at the end: no outcome, no status and no times.
      */
     public static final String ABANDONED = "Abandoned";
 
@@ -103,7 +104,10 @@ public final class ServerMetrics {
 
     // ---- times. A phase is present if it was entered; a phase that failed runs up to its failure.
 
-    /** From the start of the exchange to its end. The phases below add up to it. */
+    /**
+     * From the start of the exchange to the moment it was terminated. The phases below add up to it. It does not
+     * include {@code readAfterExecution}, which runs afterwards; the record's own {@code duration()} does.
+     */
     public static final String TIME = "Time";
 
     /** The hooks before routing, the protocol claim and routing. */
