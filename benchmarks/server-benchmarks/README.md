@@ -116,7 +116,9 @@ exist yet.
   AES-GCM allocates a few kilobytes for every record, which at a million requests a second was 4.5 GB a second
   in the generator on m7i.metal-24xl. Its young generation filled twice a second, and the 10 to 19 collections
   in each window stopped its threads for 3 to 4 ms, so every open-loop point was invalid. With BoringSSL the
-  generator's load threads allocate nothing. `-Dsmithy.bench.generator.jdkTls=true` forces the JDK's.
+  generator's load threads allocate nothing of their own. `-Dsmithy.bench.generator.jdkTls=true` forces the
+  JDK's. What is left is a small object the engine returns from every call, so outside `http` the generator runs
+  with a 16 GB heap, 14 GB of it young generation, instead of 4 GB and 3 GB.
 - **Flow control.** The generator opens its receive windows as far as they go, so it never holds the server
   back. It sends a request whole and does not wait for window in the middle of one: a request body larger than
   the windows the server grants fails the run instead of being sent in violation of them.

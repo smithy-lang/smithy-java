@@ -45,6 +45,20 @@ public final class LoadGeneratorClient implements AutoCloseable {
             "-XX:+AlwaysPreTouch");
 
     /**
+     * The flags for a generator that speaks TLS or HTTP/2. Its load threads allocate nothing of their own, but
+     * the TLS engine returns a small object from every call, and at a million requests a second on
+     * m7i.metal-24xl that filled the 3 GB young generation once in a window. This one outlasts the settle and
+     * the window several times over. The plaintext HTTP/1.1 generator keeps {@link #DEFAULT_JVM_FLAGS}, which
+     * its existing results were recorded with.
+     */
+    public static final List<String> LARGE_HEAP_JVM_FLAGS = List.of(
+            "-XX:+UseSerialGC",
+            "-Xms16g",
+            "-Xmx16g",
+            "-Xmn14g",
+            "-XX:+AlwaysPreTouch");
+
+    /**
      * Adds the generator JVM's safepoints and collections to its output, each with the wall-clock time in
      * milliseconds and the JVM's uptime in nanoseconds. For finding what stopped the generator's threads.
      */

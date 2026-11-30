@@ -393,7 +393,9 @@ public final class ServerBenchmark {
     }
 
     static List<String> generatorJvmFlags(ServerBenchmarkOptions options) {
-        List<String> flags = new ArrayList<>(LoadGeneratorClient.DEFAULT_JVM_FLAGS);
+        List<String> flags = new ArrayList<>(options.wire() == Wire.HTTP
+                ? LoadGeneratorClient.DEFAULT_JVM_FLAGS
+                : LoadGeneratorClient.LARGE_HEAP_JVM_FLAGS);
         if (options.logGeneratorJvm()) {
             flags.addAll(LoadGeneratorClient.JVM_LOG_FLAGS);
         }
