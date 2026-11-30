@@ -28,6 +28,8 @@ dependencies {
     // netty-common, whose HashedWheelTimer also backs the per-read deadline watchdog in SSLEngineTransport, and
     // netty-transport-native-epoll, gated behind EpollRuntime.isAvailable().
     implementation(project(":http:http-epoll"))
+    // HPACK, shared with the server.
+    implementation(project(":http:http-hpack"))
 
     // Netty for HTTP/2 integration tests
     testImplementation("io.netty:netty-all:4.2.21.Final")

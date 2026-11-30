@@ -51,6 +51,7 @@ import software.amazon.smithy.java.http.client.RequestOptions;
 import software.amazon.smithy.java.http.client.connection.ConnectionTransport;
 import software.amazon.smithy.java.http.client.connection.MultiplexedHttpConnection;
 import software.amazon.smithy.java.http.client.connection.Route;
+import software.amazon.smithy.java.http.hpack.HpackDecoder;
 import software.amazon.smithy.java.logging.InternalLogger;
 
 /**

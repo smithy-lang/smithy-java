@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package software.amazon.smithy.java.http.client.h2;
+package software.amazon.smithy.java.http.hpack;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -15,7 +15,7 @@ import software.amazon.smithy.java.io.ByteBufferOutputStream;
  *
  * <p>Thread safety: This class is NOT thread-safe. Each HTTP/2 connection should have its own encoder instance.
  */
-final class HpackEncoder {
+public final class HpackEncoder {
 
     // Headers that should never be indexed (sensitive data)
     private static final Set<String> NEVER_INDEX_HEADERS = Set.of(

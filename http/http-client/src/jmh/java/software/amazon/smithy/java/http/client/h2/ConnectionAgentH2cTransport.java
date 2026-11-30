@@ -24,6 +24,8 @@ import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.http.api.HttpVersion;
+import software.amazon.smithy.java.http.hpack.HpackDecoder;
+import software.amazon.smithy.java.http.hpack.HpackEncoder;
 import software.amazon.smithy.java.io.datastream.DataStream;
 
 /**

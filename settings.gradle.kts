@@ -34,6 +34,7 @@ include(":http:http-api")
 include(":http:http-binding")
 include(":http:http-client")
 include(":http:http-epoll")
+include(":http:http-hpack")
 include(":retries-api")
 include(":retries")
 

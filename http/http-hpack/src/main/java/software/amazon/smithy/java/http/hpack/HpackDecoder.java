@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-package software.amazon.smithy.java.http.client.h2;
+package software.amazon.smithy.java.http.hpack;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -17,7 +17,7 @@ import software.amazon.smithy.java.http.api.HeaderName;
  * <p>Thread safety: This class is not thread-safe. Each HTTP/2 connection should have
  * its own decoder instance to maintain dynamic table state.
  */
-final class HpackDecoder {
+public final class HpackDecoder {
 
     private static final int DEFAULT_MAX_TABLE_SIZE = 4096;
     private static final int DEFAULT_MAX_HEADER_LIST_SIZE = 8192;
