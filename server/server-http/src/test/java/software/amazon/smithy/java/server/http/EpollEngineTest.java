@@ -69,7 +69,8 @@ class EpollEngineTest {
                 null,
                 10_000,
                 0,
-                grace);
+                grace,
+                null);
         server = new HttpServer(config, handler);
         server.start();
     }

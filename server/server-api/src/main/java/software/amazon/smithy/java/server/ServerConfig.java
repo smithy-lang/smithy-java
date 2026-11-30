@@ -9,6 +9,7 @@ import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
+import javax.net.ssl.SSLContext;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
@@ -35,6 +36,7 @@ import software.amazon.smithy.model.shapes.ShapeId;
  * @param maxConnections most connections open at once
  * @param maxConcurrentRequests most requests in flight at once, or 0 for no limit
  * @param shutdownGracePeriod how long shutdown waits for in-flight requests
+ * @param tls the TLS context every listener uses, or null for plaintext
  */
 public record ServerConfig(
         List<Service> services,
@@ -52,7 +54,8 @@ public record ServerConfig(
         Duration requestTimeout,
         int maxConnections,
         int maxConcurrentRequests,
-        Duration shutdownGracePeriod) {
+        Duration shutdownGracePeriod,
+        SSLContext tls) {
 
     /** An interceptor and the operations it applies to. */
     public record ScopedInterceptor(ServerInterceptor interceptor, InterceptorScope scope) {}

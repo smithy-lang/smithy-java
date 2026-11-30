@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import javax.net.ssl.SSLContext;
 import software.amazon.smithy.java.http.epoll.EpollChannel;
 import software.amazon.smithy.java.http.epoll.EpollRuntime;
 import software.amazon.smithy.java.http.epoll.EpollServerChannel;
@@ -44,6 +45,8 @@ final class HttpServer implements Server {
 
     final ExchangeHandler handler;
     final int maxHeaderBytes;
+    /** The TLS context, or null for plaintext. */
+    final SSLContext tls;
     private final int idleTicks;
     final int readTicks;
     /** A coarse clock, advanced by the sweeper once per {@link #TICK_MILLIS}. */
@@ -55,7 +58,7 @@ final class HttpServer implements Server {
     private volatile Thread sweeper;
     private final Object admission = new Object();
     private final List<InetSocketAddress> addresses = new ArrayList<>();
-    private final Set<Http1Connection> connections = ConcurrentHashMap.newKeySet();
+    private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     private final AtomicInteger connectionCount = new AtomicInteger();
     private final int id = IDS.incrementAndGet();
     /** Set when shutdown starts: connections finish their current request and close. */
@@ -68,6 +71,7 @@ final class HttpServer implements Server {
         this.config = config;
         this.handler = handler;
         this.maxHeaderBytes = config.maxHeaderBytes();
+        this.tls = config.tls();
         this.idleTicks = ticks(config.idleTimeout().toMillis());
         this.readTicks = ticks(config.headerReadTimeout().toMillis());
     }
@@ -229,7 +233,7 @@ final class HttpServer implements Server {
                 continue;
             }
             try {
-                var connection = new Http1Connection(this, transport);
+                var connection = new Connection(this, transport);
                 // Publication and the shutdown flag are decided together: a connection is either in the set
                 // shutdown will close, or it is refused here.
                 synchronized (admission) {
@@ -339,7 +343,7 @@ final class HttpServer implements Server {
         }
     }
 
-    void connectionClosed(Http1Connection connection) {
+    void connectionClosed(Connection connection) {
         if (connections.remove(connection)) {
             connectionCount.decrementAndGet();
         }
@@ -363,9 +367,11 @@ final class HttpServer implements Server {
                 // The accept threads are out of accept() once the listeners are closed. Wait for them, so that
                 // every connection that will ever exist is in the set before it is examined.
                 joinAll(acceptThreads);
-                // Idle connections have nothing to finish.
+                // Idle connections have nothing to finish. HTTP/2 connections with requests in flight are told
+                // to open no more.
                 for (var connection : connections) {
                     connection.closeIfIdle();
+                    connection.drain();
                 }
                 long deadline = System.nanoTime() + graceNanos;
                 while (!connections.isEmpty() && System.nanoTime() - deadline < 0) {

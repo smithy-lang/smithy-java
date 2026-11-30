@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
+import javax.net.ssl.SSLContext;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
@@ -46,6 +47,8 @@ public final class ServerBuilder {
     private int maxConnections = 100_000;
     private int maxConcurrentRequests;
     private Duration shutdownGracePeriod = Duration.ofSeconds(10);
+    private SSLContext tls;
+    private boolean httpsEndpoint;
     private String engine;
     private ServerProvider provider;
 
@@ -119,13 +122,15 @@ public final class ServerBuilder {
         return this;
     }
 
-    /** Listens on the host and port of each URI. Only plaintext {@code http} is supported. */
+    /** Listens on the host and port of each URI. An {@code https} URI also needs {@link #tls}. */
     public ServerBuilder endpoints(URI... endpoints) {
         for (var endpoint : endpoints) {
-            if (endpoint.getScheme() != null && !"http".equalsIgnoreCase(endpoint.getScheme())) {
+            boolean https = "https".equalsIgnoreCase(endpoint.getScheme());
+            if (endpoint.getScheme() != null && !https && !"http".equalsIgnoreCase(endpoint.getScheme())) {
                 throw new IllegalArgumentException("Unsupported endpoint scheme: " + endpoint);
             }
-            int port = endpoint.getPort() < 0 ? 80 : endpoint.getPort();
+            httpsEndpoint |= https;
+            int port = endpoint.getPort() < 0 ? (https ? 443 : 80) : endpoint.getPort();
             listeners.add(endpoint.getHost() == null
                     ? new InetSocketAddress(port)
                     : new InetSocketAddress(endpoint.getHost(), port));
@@ -178,6 +183,16 @@ public final class ServerBuilder {
         return this;
     }
 
+    /**
+     * Serves TLS on every listener, with certificates and keys from the given context. The built-in engine offers
+     * HTTP/2 and HTTP/1.1 through ALPN. To reload certificates without restarting, give the context a key manager
+     * that does.
+     */
+    public ServerBuilder tls(SSLContext tls) {
+        this.tls = Objects.requireNonNull(tls, "tls");
+        return this;
+    }
+
     /** Selects the engine by name. By default the highest-priority engine on the classpath is used. */
     public ServerBuilder engine(String name) {
         this.engine = Objects.requireNonNull(name, "name");
@@ -194,6 +209,9 @@ public final class ServerBuilder {
     public ServerConfig toConfig() {
         if (services.isEmpty()) {
             throw new IllegalStateException("At least one service is required");
+        }
+        if (httpsEndpoint && tls == null) {
+            throw new IllegalStateException("An https endpoint needs a TLS context: call tls(SSLContext)");
         }
         var listen = listeners.isEmpty()
                 ? List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 8080))
@@ -214,7 +232,8 @@ public final class ServerBuilder {
                 requestTimeout,
                 maxConnections,
                 maxConcurrentRequests,
-                shutdownGracePeriod);
+                shutdownGracePeriod,
+                tls);
     }
 
     public Server build() {

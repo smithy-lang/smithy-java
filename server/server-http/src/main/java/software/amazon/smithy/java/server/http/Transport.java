@@ -13,7 +13,7 @@ import java.net.SocketAddress;
  *
  * <p>Two implementations exist and a server uses only one of them, so calls through this type stay monomorphic.
  */
-abstract sealed class Transport permits JdkTransport, EpollTransport {
+abstract sealed class Transport permits JdkTransport, EpollTransport, TlsTransport {
 
     /**
      * Reads at least one byte, blocking until some are available.

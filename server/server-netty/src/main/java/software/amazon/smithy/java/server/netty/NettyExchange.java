@@ -26,6 +26,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import javax.net.ssl.SSLSession;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.io.datastream.DataStream;
@@ -120,6 +121,12 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
     @Override
     public SocketAddress localAddress() {
         return ctx.channel().localAddress();
+    }
+
+    @Override
+    public SSLSession tlsSession() {
+        var tls = ctx.pipeline().get(io.netty.handler.ssl.SslHandler.class);
+        return tls == null ? null : tls.engine().getSession();
     }
 
     @Override

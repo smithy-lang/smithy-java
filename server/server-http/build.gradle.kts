@@ -13,4 +13,8 @@ dependencies {
     implementation(project(":io"))
     // Epoll sockets shared with the HTTP client. Used on Linux; elsewhere the engine uses JDK sockets.
     implementation(project(":http:http-epoll"))
+    // HPACK for HTTP/2, shared with the HTTP client.
+    implementation(project(":http:http-hpack"))
+
+    testImplementation(project(":http:http-hpack"))
 }

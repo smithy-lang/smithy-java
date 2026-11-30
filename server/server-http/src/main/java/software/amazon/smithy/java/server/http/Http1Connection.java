@@ -9,12 +9,11 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import javax.net.ssl.SSLSession;
 import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.Http1Syntax;
 import software.amazon.smithy.java.http.api.HttpHeaders;
@@ -47,7 +46,7 @@ import software.amazon.smithy.java.server.core.ServerHttpException;
  * {@code Host}, and never both {@code Content-Length} and {@code Transfer-Encoding}. Anything else is rejected and
  * the connection closed, so that this server and a proxy in front of it cannot disagree about where a request ends.
  */
-final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo {
+final class Http1Connection implements ServerExchange, ConnectionInfo {
 
     private static final InternalLogger LOGGER = InternalLogger.getLogger(Http1Connection.class);
 
@@ -122,42 +121,11 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
     }
 
     private final HttpServer server;
-    private final Transport transport;
+    /** The socket, with its read and write timeouts. */
+    private final TimedIo io;
+    private final Connection owner;
 
-    // What the connection thread is waiting on the socket for, and since which tick of the server's clock, packed
-    // into one word: (tick << 2) | state. Reads and writes carry no socket timeout, because a timed read arms and
-    // cancels a timer for every request. Instead the connection publishes this record before it waits, and the
-    // server's sweeper closes connections whose wait is too old.
-    //
-    // The sweeper may only time out the wait it looked at. It claims the record with a compare-and-set to
-    // TIMED_OUT before closing the socket; the connection thread ends every wait with a compare-and-set back to
-    // BUSY, and if that fails the wait was claimed and the connection stops. A connection that has moved on to
-    // handling a request, or to another wait, is therefore never closed for an old one.
-    private static final int BUSY = 0;
-    private static final int IDLE = 1;
-    private static final int READING = 2;
-    private static final int WRITING = 3;
-    private static final long TIMED_OUT = -1L;
-    private static final VarHandle WAIT;
-
-    static {
-        try {
-            WAIT = MethodHandles.lookup().findVarHandle(Http1Connection.class, "wait", long.class);
-        } catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
-
-    @SuppressWarnings("unused")
-    private long wait = BUSY;
-    /**
-     * Set by the connection thread when it finds that one of its waits was claimed. From then on it starts no
-     * other wait, so the claimed record is never overwritten and nothing more is read or written.
-     */
-    private boolean timedOut;
-    private boolean outputShutdown;
-
-    private byte[] in = new byte[INITIAL_BUFFER];
+    private byte[] in;
     private int pos;
     private int limit;
     private byte[] out = new byte[INITIAL_BUFFER];
@@ -193,13 +161,24 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
     private HttpHeaders cachedHeaders;
     private byte[] cachedHeaderBytes;
 
-    Http1Connection(HttpServer server, Transport transport) {
+    /**
+     * @param in a buffer holding the bytes already read from the connection
+     * @param limit how many bytes of {@code in} are valid
+     */
+    Http1Connection(HttpServer server, TimedIo io, Connection owner, byte[] in, int limit) {
         this.server = server;
-        this.transport = transport;
+        this.io = io;
+        this.owner = owner;
+        this.in = in;
+        this.limit = limit;
     }
 
-    @Override
-    public void run() {
+    TimedIo io() {
+        return io;
+    }
+
+    /** Serves requests until the connection is to be closed. The caller closes it. */
+    void run() {
         try {
             while (readHead()) {
                 try {
@@ -226,93 +205,21 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
             LOGGER.error("Connection failed", t);
         } finally {
             lingerBeforeClose();
-            transport.close();
-            server.connectionClosed(this);
         }
     }
 
-    /** Closes the connection if it is waiting for a request, for shutdown. */
-    void closeIfIdle() {
-        long record = (long) WAIT.getOpaque(this);
-        if ((record & 3) == IDLE && WAIT.compareAndSet(this, record, TIMED_OUT)) {
-            transport.close();
-        }
-    }
-
-    /** Called by the sweeper once per tick. Closing the socket fails the wait the connection thread is in. */
-    void sweep(int tick, int idleTicks, int readTicks) {
-        long record = (long) WAIT.getOpaque(this);
-        if (record == BUSY || record == TIMED_OUT) {
-            return;
-        }
-        int waited = tick - (int) (record >> 2);
-        if (waited > ((record & 3) == IDLE ? idleTicks : readTicks) && WAIT.compareAndSet(this, record, TIMED_OUT)) {
-            transport.close();
-        }
-    }
-
-    /**
-     * Reads from the socket, publishing what the read is waiting for so the sweeper can time it out.
-     *
-     * @param since the tick the wait is measured from. A request head is measured from its first byte, so a client
-     *        that trickles bytes cannot keep it open; other reads are measured from when they start.
-     */
     private int read(byte[] buffer, int offset, int length, int state, int since) throws IOException {
-        if (timedOut) {
-            throw new IOException("Connection timed out");
-        }
-        long record = ((long) since << 2) | state;
-        WAIT.setOpaque(this, record);
-        int n;
-        try {
-            n = transport.read(buffer, offset, length);
-        } catch (IOException e) {
-            endWait(record);
-            throw e;
-        }
-        if (!endWait(record)) {
-            throw new IOException("Timed out waiting to read");
-        }
-        return n;
+        return io.read(buffer, offset, length, state, since);
     }
 
-    /** Writes to the socket. A peer that stops reading is timed out by the sweeper like a stalled read. */
     private void write(byte[] buffer, int offset, int length) throws IOException {
-        if (timedOut) {
-            writeFailed = true;
-            throw new IOException("Connection timed out");
-        }
-        long record = ((long) server.tick << 2) | WRITING;
-        WAIT.setOpaque(this, record);
         try {
-            transport.write(buffer, offset, length);
+            io.write(buffer, offset, length);
         } catch (IOException e) {
-            endWait(record);
             writeFailed = true;
+            keepAlive = false;
             throw e;
         }
-        if (!endWait(record)) {
-            writeFailed = true;
-            throw new IOException("Timed out waiting to write");
-        }
-    }
-
-    /**
-     * Ends a wait.
-     *
-     * @return false if the sweeper claimed it. The record then stays TIMED_OUT for good.
-     */
-    private boolean endWait(long record) {
-        if (WAIT.compareAndSet(this, record, (long) BUSY)) {
-            return true;
-        }
-        timedOut = true;
-        keepAlive = false;
-        return false;
-    }
-
-    void forceClose() {
-        transport.close();
     }
 
     // ---------------------------------------------------------------- request head
@@ -359,13 +266,13 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
             int n;
             if (buffered == 0 && headSince < 0) {
                 // Between requests: this is the idle wait. The head's clock starts when its first byte arrives.
-                n = read(in, limit, in.length - limit, IDLE, server.tick);
-                headSince = server.tick;
+                n = read(in, limit, in.length - limit, TimedIo.IDLE, io.tick());
+                headSince = io.tick();
             } else {
                 if (headSince < 0) {
-                    headSince = server.tick;
+                    headSince = io.tick();
                 }
-                n = read(in, limit, in.length - limit, READING, headSince);
+                n = read(in, limit, in.length - limit, TimedIo.READING, headSince);
             }
             if (n < 0) {
                 return false;
@@ -736,12 +643,17 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
 
     @Override
     public SocketAddress remoteAddress() {
-        return transport.remoteAddress();
+        return io.remoteAddress();
     }
 
     @Override
     public SocketAddress localAddress() {
-        return transport.localAddress();
+        return io.localAddress();
+    }
+
+    @Override
+    public SSLSession tlsSession() {
+        return owner.tlsSession();
     }
 
     @Override
@@ -809,7 +721,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
                 if (filled == body.length) {
                     body = Arrays.copyOf(body, (int) Math.min(length, body.length * 2L));
                 }
-                int n = read(body, filled, body.length - filled, READING, bodySince());
+                int n = read(body, filled, body.length - filled, TimedIo.READING, bodySince());
                 if (n < 0) {
                     throw new EOFException("Connection closed before the request body was complete");
                 }
@@ -867,7 +779,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
                 System.arraycopy(bodyBuf, bodyPos, dst, off, n);
                 bodyPos += n;
             } else {
-                n = read(dst, off, want, READING, bodySince());
+                n = read(dst, off, want, TimedIo.READING, bodySince());
                 if (n < 0) {
                     throw new EOFException("Connection closed before the request body was complete");
                 }
@@ -1009,7 +921,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
 
     /** Body reads are timed one by one, except while discarding a body, which has one deadline for all of it. */
     private int bodySince() {
-        return drainSince >= 0 ? drainSince : server.tick;
+        return drainSince >= 0 ? drainSince : io.tick();
     }
 
     private int bodyByte() throws IOException {
@@ -1027,7 +939,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         if (aux == null) {
             aux = new byte[4096];
         }
-        int n = read(aux, 0, aux.length, READING, bodySince());
+        int n = read(aux, 0, aux.length, TimedIo.READING, bodySince());
         if (n < 0) {
             throw new EOFException("Connection closed before the request body was complete");
         }
@@ -1043,7 +955,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
      * @return false if the connection cannot be reused
      */
     private boolean finishBody() {
-        drainSince = server.tick;
+        drainSince = io.tick();
         try {
             if (!bodyDone) {
                 if (expectContinue) {
@@ -1139,7 +1051,7 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
      * peer has not read yet. The response and the request's permit are already done with by now.
      */
     private void lingerBeforeClose() {
-        if (bodyDone || writeFailed || timedOut || !committed || transport.isClosed()) {
+        if (bodyDone || writeFailed || io.timedOut() || !committed || io.isClosed()) {
             return;
         }
         // The peer gets the response and the end of the stream at once; only the socket lingers.
@@ -1147,10 +1059,10 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         try {
             byte[] scratch = new byte[4096];
             // At most about two ticks, whatever the read timeout is.
-            int since = server.tick - Math.max(0, server.readTicks - 2);
+            int since = io.tick() - Math.max(0, server.readTicks - 2);
             long discarded = 0;
             while (discarded < DRAIN_LIMIT) {
-                int n = read(scratch, 0, scratch.length, READING, since);
+                int n = read(scratch, 0, scratch.length, TimedIo.READING, since);
                 if (n < 0) {
                     return;
                 }
@@ -1161,16 +1073,10 @@ final class Http1Connection implements Runnable, ServerExchange, ConnectionInfo 
         }
     }
 
-    /** Ends the response stream. Done at most once: a second shutdown of the same socket is an error. */
+    /** Ends the response stream, once. */
     private void shutdownOutput() {
-        if (outputShutdown || writeFailed || timedOut) {
-            return;
-        }
-        outputShutdown = true;
-        try {
-            transport.shutdownOutput();
-        } catch (IOException e) {
-            LOGGER.debug("Could not close the output side", e);
+        if (!writeFailed) {
+            io.shutdownOutput();
         }
     }
 

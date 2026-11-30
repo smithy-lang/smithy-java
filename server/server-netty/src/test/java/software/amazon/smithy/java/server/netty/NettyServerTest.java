@@ -80,7 +80,8 @@ class NettyServerTest {
                 null,
                 100,
                 0,
-                Duration.ofSeconds(2));
+                Duration.ofSeconds(2),
+                null);
         server = new NettyServer(config, handler);
         server.start();
         socket = new Socket();

@@ -83,7 +83,8 @@ class Http1ConnectionTest {
                 null,
                 100,
                 0,
-                grace);
+                grace,
+                null);
         server = new HttpServer(config, handler);
         server.start();
         socket = new Socket();
@@ -592,7 +593,7 @@ class Http1ConnectionTest {
         assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
         Thread.sleep(200);
         // The sweeper, far in the future: it claims the read and closes the socket.
-        connection.get().sweep(Integer.MAX_VALUE / 8, 1, 1);
+        connection.get().io().sweep(Integer.MAX_VALUE / 8, 1, 1);
         assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(failures).containsExactly("read failed", "write failed");
         assertThat(socket.getInputStream().readAllBytes()).isEmpty();
