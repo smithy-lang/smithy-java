@@ -40,6 +40,14 @@ dependencies {
     implementation(project(":framework-errors"))
     implementation(project(":http:http-api"))
     implementation(project(":http:http-hpack"))
+    // The load generator's own TLS: BoringSSL, so that its crypto leaves nothing for its collector. The base jar
+    // has the Java classes; the native library is in the per-platform artifacts, of which the host's is loaded.
+    implementation(libs.netty.all)
+    implementation("io.netty:netty-tcnative-boringssl-static:2.0.86.Final")
+    runtimeOnly("io.netty:netty-tcnative-boringssl-static:2.0.86.Final:osx-aarch_64")
+    runtimeOnly("io.netty:netty-tcnative-boringssl-static:2.0.86.Final:osx-x86_64")
+    runtimeOnly("io.netty:netty-tcnative-boringssl-static:2.0.86.Final:linux-x86_64")
+    runtimeOnly("io.netty:netty-tcnative-boringssl-static:2.0.86.Final:linux-aarch_64")
     implementation(project(":http:http-binding"))
     implementation(project(":codecs:json-codec", configuration = "shadow"))
     implementation(project(":codecs:cbor-codec"))

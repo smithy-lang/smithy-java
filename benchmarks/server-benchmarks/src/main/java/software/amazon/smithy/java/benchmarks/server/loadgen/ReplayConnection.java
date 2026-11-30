@@ -38,7 +38,8 @@ public final class ReplayConnection implements Closeable {
         return thread;
     });
 
-    private final Socket socket;
+    /** The socket, or the TLS link over it: closing it ends any read or write in progress. */
+    private final Closeable connection;
     private final OutputStream out;
     private final InputStream in;
     /** Reads HTTP/1.1 responses. Null on an HTTP/2 connection. */
@@ -53,10 +54,10 @@ public final class ReplayConnection implements Closeable {
     private long lastWriteNanos;
     private long lastResponseNanos;
 
-    private ReplayConnection(Socket socket, Wire wire) throws IOException {
-        this.socket = socket;
-        this.out = socket.getOutputStream();
-        this.in = socket.getInputStream();
+    private ReplayConnection(Closeable connection, InputStream in, OutputStream out, Wire wire) throws IOException {
+        this.connection = connection;
+        this.out = out;
+        this.in = in;
         this.tls = wire.tls();
         if (wire.http2()) {
             this.reader = null;
@@ -84,13 +85,92 @@ public final class ReplayConnection implements Closeable {
     }
 
     public static ReplayConnection open(InetSocketAddress server, Wire wire) throws IOException {
-        Socket socket = wire.openSocket(server, CONNECT_TIMEOUT_MILLIS);
+        if (wire.tls()) {
+            // TLS runs on the same engine as in the open loop, over a blocking channel. A channel read has no
+            // timeout: a run watches for stalls and closes the connections, and an exchange has its deadline.
+            Link link = wire.openBlocking(server, CONNECT_TIMEOUT_MILLIS);
+            try {
+                return new ReplayConnection(link::close, new LinkInput(link), new LinkOutput(link), wire);
+            } catch (IOException | RuntimeException e) {
+                link.close();
+                throw e;
+            }
+        }
+        Socket socket = new Socket();
         try {
+            socket.setTcpNoDelay(true);
+            socket.connect(server, CONNECT_TIMEOUT_MILLIS);
             socket.setSoTimeout(READ_TIMEOUT_MILLIS);
-            return new ReplayConnection(socket, wire);
+            return new ReplayConnection(socket, socket.getInputStream(), socket.getOutputStream(), wire);
         } catch (IOException | RuntimeException e) {
             socket.close();
             throw e;
+        }
+    }
+
+    /** Reads application bytes from a blocking link. */
+    private static final class LinkInput extends InputStream {
+        private final Link link;
+        private final byte[] one = new byte[1];
+        /** A TLS record is unwrapped whole, whatever the caller asks for. In read mode between calls. */
+        private final ByteBuffer unwrapped = ByteBuffer.allocate(32 * 1024).limit(0);
+
+        LinkInput(Link link) {
+            this.link = link;
+        }
+
+        @Override
+        public int available() {
+            return unwrapped.remaining();
+        }
+
+        @Override
+        public int read() throws IOException {
+            int n = read(one, 0, 1);
+            return n < 0 ? -1 : one[0] & 0xFF;
+        }
+
+        @Override
+        public int read(byte[] bytes, int offset, int length) throws IOException {
+            if (length == 0) {
+                return 0;
+            }
+            if (!unwrapped.hasRemaining()) {
+                unwrapped.clear();
+                int n;
+                try {
+                    n = link.read(unwrapped);
+                } finally {
+                    unwrapped.flip();
+                }
+                if (n < 0) {
+                    return -1;
+                }
+            }
+            int n = Math.min(length, unwrapped.remaining());
+            unwrapped.get(bytes, offset, n);
+            return n;
+        }
+    }
+
+    /** Writes application bytes to a blocking link. */
+    private static final class LinkOutput extends OutputStream {
+        private final Link link;
+
+        LinkOutput(Link link) {
+            this.link = link;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            write(new byte[] {(byte) b}, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            if (!link.write(ByteBuffer.wrap(bytes, offset, length))) {
+                throw new IOException("A blocking write did not write everything");
+            }
         }
     }
 
@@ -208,11 +288,7 @@ public final class ReplayConnection implements Closeable {
 
     /** A read has a socket timeout but a write does not, so the deadline is enforced by closing the socket. */
     private ScheduledFuture<?> closeAfterDeadline() {
-        return DEADLINES.schedule(() -> {
-            try {
-                socket.close();
-            } catch (IOException e) {}
-        }, EXCHANGE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        return closeAfter(connection, EXCHANGE_TIMEOUT_MILLIS);
     }
 
     private static IOException timedOutOr(ScheduledFuture<?> deadline, IOException e) {
@@ -248,6 +324,6 @@ public final class ReplayConnection implements Closeable {
 
     @Override
     public void close() throws IOException {
-        socket.close();
+        connection.close();
     }
 }

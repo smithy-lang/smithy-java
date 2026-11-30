@@ -11,6 +11,7 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLEngineResult.HandshakeStatus;
@@ -30,6 +31,16 @@ abstract class Link {
 
     static Link open(SocketChannel channel, Wire wire, InetSocketAddress server) {
         return wire.tls() ? new Tls(channel, wire, wire.newEngine(server)) : new Plain(channel);
+    }
+
+    /** Closes the socket and frees whatever the link holds outside the heap. */
+    void close() throws IOException {
+        channel.close();
+    }
+
+    /** What the connection negotiated, for the record of a run. */
+    String describe() {
+        return "plaintext";
     }
 
     /**
@@ -88,6 +99,7 @@ abstract class Link {
         /** For plaintext the handshake produces, which is none. */
         private ByteBuffer handshakeSink;
         private boolean begun;
+        private final AtomicBoolean released = new AtomicBoolean();
 
         Tls(SocketChannel channel, Wire wire, SSLEngine engine) {
             super(channel);
@@ -149,6 +161,24 @@ abstract class Link {
                     default -> throw new SSLException("TLS handshake: unexpected status " + status);
                 }
             }
+        }
+
+        @Override
+        void close() throws IOException {
+            try {
+                channel.close();
+            } finally {
+                // Once: a connection can be closed by its owner and by a deadline.
+                if (released.compareAndSet(false, true)) {
+                    Wire.release(engine);
+                }
+            }
+        }
+
+        @Override
+        String describe() {
+            var session = engine.getSession();
+            return session.getProtocol() + " " + session.getCipherSuite();
         }
 
         private void runTasks() {

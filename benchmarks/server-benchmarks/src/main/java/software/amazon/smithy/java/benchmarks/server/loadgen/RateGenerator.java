@@ -256,16 +256,11 @@ public final class RateGenerator implements Closeable {
      * blocking mode: the same checks as the plaintext HTTP/1.1 path, through the layers a run uses.
      */
     private Conn checkedConnectionOver(int index) throws IOException {
-        SocketChannel channel = SocketChannel.open();
+        Link link = wire.openBlocking(server, PREPARE_TIMEOUT_MILLIS);
+        SocketChannel channel = link.channel;
         // A blocking channel read has no timeout of its own: nothing else watches a connection that stalls here.
         var deadline = ReplayConnection.closeAfter(channel, PREPARE_TIMEOUT_MILLIS);
         try {
-            channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
-            channel.socket().connect(server, PREPARE_TIMEOUT_MILLIS);
-            Link link = Link.open(channel, wire, server);
-            if (link.handshake() != 0) {
-                throw new IOException("Connection " + index + ": the TLS handshake did not finish");
-            }
             Http2Framing http2 = wire.http2() ? new Http2Framing() : null;
             Conn conn = new Conn(channel, link, http2, request);
             ByteBuffer read = ByteBuffer.allocate(READ_BUFFER);
@@ -321,7 +316,7 @@ public final class RateGenerator implements Closeable {
             channel.configureBlocking(false);
             return conn;
         } catch (IOException | RuntimeException e) {
-            channel.close();
+            link.close();
             if (deadline.isDone() && !deadline.isCancelled()) {
                 throw new IOException("Connection " + index + " was not ready within " + PREPARE_TIMEOUT_MILLIS
                         + " ms", e);
@@ -1007,7 +1002,7 @@ public final class RateGenerator implements Closeable {
             for (Conn conn : slots) {
                 if (conn != null) {
                     try {
-                        conn.channel.close();
+                        conn.link.close();
                     } catch (IOException e) {}
                 }
             }
@@ -1672,7 +1667,7 @@ public final class RateGenerator implements Closeable {
                 connecting--;
             }
             try {
-                conn.channel.close();
+                conn.link.close();
             } catch (IOException e) {}
             slots[conn.slot] = null;
             reconnect[reconnectCount++] = conn.slot;

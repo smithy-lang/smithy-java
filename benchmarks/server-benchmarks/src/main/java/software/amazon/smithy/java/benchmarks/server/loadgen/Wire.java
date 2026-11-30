@@ -7,14 +7,14 @@ package software.amazon.smithy.java.benchmarks.server.loadgen;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.net.StandardSocketOptions;
+import java.nio.channels.SocketChannel;
 import java.security.GeneralSecurityException;
 import java.security.cert.X509Certificate;
 import java.util.Locale;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
-import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
@@ -100,14 +100,42 @@ public enum Wire {
         }
     }
 
+    /** Whether the generator's TLS runs on BoringSSL. Decided once: the native library is there or it is not. */
+    private static final class Provider {
+        static final boolean BORING_SSL = !Boolean.getBoolean("smithy.bench.generator.jdkTls") && boringSslLoads();
+
+        private static boolean boringSslLoads() {
+            try {
+                return BoringSsl.available();
+            } catch (LinkageError e) {
+                return false;
+            }
+        }
+    }
+
+    /** The TLS implementation the load generator uses, for the record of a run. */
+    public static String generatorTlsProvider() {
+        return Provider.BORING_SSL ? "BoringSSL (netty-tcnative)" : "JDK";
+    }
+
     /** A client engine for one connection, offering this mode's application protocol and no other. */
     SSLEngine newEngine(InetSocketAddress server) {
+        if (Provider.BORING_SSL) {
+            return BoringSsl.newEngine(server.getHostString(), server.getPort(), applicationProtocol());
+        }
         SSLEngine engine = Trusting.CONTEXT.createSSLEngine(server.getHostString(), server.getPort());
         engine.setUseClientMode(true);
         SSLParameters parameters = engine.getSSLParameters();
         parameters.setApplicationProtocols(new String[] {applicationProtocol()});
         engine.setSSLParameters(parameters);
         return engine;
+    }
+
+    /** Frees what an engine from {@link #newEngine} holds outside the heap. */
+    static void release(SSLEngine engine) {
+        if (Provider.BORING_SSL) {
+            BoringSsl.release(engine);
+        }
     }
 
     /** Checks what a finished handshake negotiated. */
@@ -118,41 +146,49 @@ public enum Wire {
     }
 
     /**
-     * Opens a blocking socket in this mode, with the TLS handshake done.
-     *
-     * @param timeoutMillis for connecting and for each read
+     * Opens a blocking connection in this mode and returns its bytes, with the TLS handshake done. The whole of
+     * it has to finish within {@code timeoutMillis}.
      */
-    Socket openSocket(InetSocketAddress server, int timeoutMillis) throws IOException {
-        Socket socket = new Socket();
+    Link openBlocking(InetSocketAddress server, int timeoutMillis) throws IOException {
+        SocketChannel channel = SocketChannel.open();
+        Link link = null;
+        var deadline = ReplayConnection.closeAfter(channel, timeoutMillis);
         try {
-            socket.setTcpNoDelay(true);
-            socket.connect(server, timeoutMillis);
-            socket.setSoTimeout(timeoutMillis);
-            if (!tls) {
-                return socket;
+            channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            channel.socket().connect(server, timeoutMillis);
+            link = Link.open(channel, this, server);
+            if (link.handshake() != 0) {
+                throw new IOException("The TLS handshake did not finish");
             }
-            SSLSocket secure = (SSLSocket) Trusting.CONTEXT.getSocketFactory()
-                    .createSocket(socket, server.getHostString(), server.getPort(), true);
-            SSLParameters parameters = secure.getSSLParameters();
-            parameters.setApplicationProtocols(new String[] {applicationProtocol()});
-            secure.setSSLParameters(parameters);
-            secure.startHandshake();
-            checkNegotiated(secure.getApplicationProtocol());
-            return secure;
+            return link;
         } catch (IOException | RuntimeException e) {
-            socket.close();
+            if (link != null) {
+                link.close();
+            } else {
+                channel.close();
+            }
+            if (deadline.isDone() && !deadline.isCancelled()) {
+                throw new IOException("The connection was not ready within " + timeoutMillis + " ms", e);
+            }
             throw e;
+        } finally {
+            deadline.cancel(false);
         }
     }
 
-    /** The TLS version and cipher suite a connection to the server negotiates, for the record of a run. */
+    /**
+     * The TLS version and cipher suite a connection from the load generator negotiates with the server, and the
+     * implementation the generator uses, for the record of a run.
+     */
     public String describeTls(InetSocketAddress server) throws IOException {
         if (!tls) {
             return "none";
         }
-        try (Socket socket = openSocket(server, 10_000)) {
-            var session = ((SSLSocket) socket).getSession();
-            return session.getProtocol() + " " + session.getCipherSuite();
+        Link link = openBlocking(server, 10_000);
+        try {
+            return link.describe() + "; load generator TLS: " + generatorTlsProvider();
+        } finally {
+            link.close();
         }
     }
 }

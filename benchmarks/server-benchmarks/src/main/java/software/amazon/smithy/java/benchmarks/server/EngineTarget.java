@@ -46,7 +46,7 @@ final class EngineTarget implements ServerTarget {
         String security = !wire.tls()
                 ? (wire.http2() ? "plaintext with prior knowledge" : "plaintext")
                 : "over TLS (" + (negotiated == null ? "not yet negotiated" : negotiated) + "; certificate "
-                        + BenchmarkTls.CERTIFICATE + "; JDK TLS provider)";
+                        + BenchmarkTls.CERTIFICATE + "; server TLS: JDK)";
         return "smithy-java server on the '" + engine + "' engine with default settings, " + protocol + " "
                 + security + " on loopback, one server hosting one multi-protocol service";
     }
