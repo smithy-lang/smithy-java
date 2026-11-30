@@ -12,4 +12,8 @@ dependencies {
     implementation(project(":jmespath"))
     implementation(project(":logging"))
     implementation(project(":client:client-core"))
+
+    testImplementation(project(":client:dynamic-client"))
+    testImplementation(project(":aws:client:aws-client-restjson"))
+    testImplementation(project(":client:client-mock-plugin"))
 }

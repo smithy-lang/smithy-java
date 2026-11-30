@@ -5,36 +5,35 @@
 
 package software.amazon.smithy.java.codegen.client.waiters;
 
-import java.util.HashMap;
-import java.util.Locale;
-import java.util.Map;
+import java.util.Comparator;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 import software.amazon.smithy.codegen.core.SymbolProvider;
 import software.amazon.smithy.java.client.waiters.Waiter;
-import software.amazon.smithy.java.client.waiters.backoff.BackoffStrategy;
-import software.amazon.smithy.java.client.waiters.jmespath.Comparator;
-import software.amazon.smithy.java.client.waiters.jmespath.JMESPathBiPredicate;
-import software.amazon.smithy.java.client.waiters.jmespath.JMESPathPredicate;
 import software.amazon.smithy.java.codegen.ClientSymbolProperties;
 import software.amazon.smithy.java.codegen.CodeGenerationContext;
 import software.amazon.smithy.java.codegen.CodegenUtils;
 import software.amazon.smithy.java.codegen.writer.JavaWriter;
 import software.amazon.smithy.model.Model;
 import software.amazon.smithy.model.knowledge.OperationIndex;
+import software.amazon.smithy.model.knowledge.TopDownIndex;
+import software.amazon.smithy.model.node.Node;
+import software.amazon.smithy.model.node.ObjectNode;
 import software.amazon.smithy.model.shapes.ServiceShape;
 import software.amazon.smithy.model.shapes.Shape;
 import software.amazon.smithy.utils.SmithyGenerated;
 import software.amazon.smithy.utils.StringUtils;
-import software.amazon.smithy.waiters.Matcher;
 import software.amazon.smithy.waiters.WaitableTrait;
 
 /**
  * Generates the waiter container class for a client
  */
 public final class WaiterContainerGenerator implements Consumer<CodeGenerationContext> {
+
+    // Must match the resource name the waiter runtime loads for a container class.
+    private static final String WAITERS_RESOURCE_SUFFIX = ".waiters.json";
 
     @Override
     public void accept(CodeGenerationContext context) {
@@ -47,6 +46,7 @@ public final class WaiterContainerGenerator implements Consumer<CodeGenerationCo
 
         var symbol = WaiterCodegenUtils.getWaiterSymbol(serviceSymbol, context.settings());
         context.settings().addSymbol(symbol);
+        var definitions = ObjectNode.builder();
         context.writerDelegator().useSymbolWriter(symbol, writer -> {
             var template = """
                     /**
@@ -66,16 +66,32 @@ public final class WaiterContainerGenerator implements Consumer<CodeGenerationCo
             writer.putContext("objects", Objects.class);
             var clientSymbol = context.symbolProvider().toSymbol(serviceShape);
             writer.putContext("clientType", clientSymbol);
-            var waitableOperations = new TreeSet<>(java.util.Comparator.comparing(Shape::getId));
-            waitableOperations.addAll(context.model().getShapesWithTrait(WaitableTrait.class));
+            var waitableOperations = new TreeSet<>(Comparator.comparing(Shape::getId));
+            // Only operations in this service's closure belong to its client.
+            for (var operation : TopDownIndex.of(context.model()).getContainedOperations(serviceShape)) {
+                if (operation.hasTrait(WaitableTrait.class)) {
+                    waitableOperations.add(operation);
+                }
+            }
             writer.putContext("waiters",
                     new WaiterGenerator(writer,
                             context.symbolProvider(),
                             context.model(),
                             waitableOperations,
-                            serviceShape));
+                            serviceShape,
+                            definitions));
             writer.write(template);
         });
+
+        // Waiters are data: their modeled definitions are bundled next to the container and interpreted at runtime.
+        var definitionsNode = definitions.build();
+        if (!definitionsNode.isEmpty()) {
+            var resource = String.format("./resources/%s/%s%s",
+                    symbol.getNamespace().replace('.', '/'),
+                    symbol.getName(),
+                    WAITERS_RESOURCE_SUFFIX);
+            context.fileManifest().writeFile(resource, Node.printJson(definitionsNode));
+        }
     }
 
     private record WaiterGenerator(
@@ -83,7 +99,8 @@ public final class WaiterContainerGenerator implements Consumer<CodeGenerationCo
             SymbolProvider symbolProvider,
             Model model,
             Set<Shape> waitableOperations,
-            ServiceShape service) implements Runnable {
+            ServiceShape service,
+            ObjectNode.Builder definitions) implements Runnable {
 
         @Override
         public void run() {
@@ -99,110 +116,39 @@ public final class WaiterContainerGenerator implements Consumer<CodeGenerationCo
                 writer.putContext("input", symbolProvider.toSymbol(index.expectInputShape(operation)));
                 writer.putContext("output", symbolProvider.toSymbol(index.expectOutputShape(operation)));
                 writer.putContext("opName", StringUtils.uncapitalize(CodegenUtils.getDefaultName(operation, service)));
-                writer.putContext("backoff", BackoffStrategy.class);
-                writer.putContext("deprecated", Deprecated.class);
                 for (var waiterEntry : trait.getWaiters().entrySet()) {
                     writer.pushState();
                     writer.putContext("waiterName", StringUtils.uncapitalize(waiterEntry.getKey()));
+                    writer.putContext("modeledName", waiterEntry.getKey());
                     var waiter = waiterEntry.getValue();
-                    // Min and max delay on trait are always in seconds. Convert to millis and add to context
-                    writer.putContext("maxDelay", waiter.getMaxDelay() * 1000);
-                    writer.putContext("minDelay", waiter.getMinDelay() * 1000);
-                    writer.putContext("isDeprecated", waiter.isDeprecated());
 
-                    // Inline waiter documentation
-                    var waiterDoc = waiter.getDocumentation().orElse(null);
-                    if (waiterDoc != null || waiter.isDeprecated()) {
+                    waiter.getDocumentation().ifPresent(doc -> {
                         writer.writeWithNoFormatting("/**");
-                        if (waiterDoc != null) {
-                            writer.writeWithNoFormatting(" * " + waiterDoc);
-                        }
-                        if (waiter.isDeprecated()) {
-                            writer.writeWithNoFormatting(" * @deprecated Waiter is deprecated");
-                        }
+                        writer.writeWithNoFormatting(" * " + doc);
                         writer.writeWithNoFormatting(" */");
-                    }
+                    });
 
-                    var template =
+                    // Documentation, tags, and deprecation aren't needed at runtime.
+                    definitions.withMember(waiterEntry.getKey(),
+                            waiter.toNode()
+                                    .expectObjectNode()
+                                    .withoutMember("documentation")
+                                    .withoutMember("tags")
+                                    .withoutMember("deprecated"));
+                    writer.write(
                             """
-                                    ${?isDeprecated}@${deprecated:T}
-                                    ${/isDeprecated}public ${waiterClass:T}<${input:T}, ${output:T}> ${waiterName:L}() {
-                                        return ${waiterClass:T}.<${input:T}, ${output:T}>builder(client::${opName:L})
-                                            .backoffStrategy(${backoff:T}.getDefault(${maxDelay:L}L, ${minDelay:L}L))${#acceptors}
-                                            .${key:L}(${value:C|})${/acceptors}
-                                            .build();
+                                    public ${waiterClass:T}<${input:T}, ${output:T}> ${waiterName:L}() {
+                                        return ${waiterClass:T}.<${input:T}, ${output:T}>fromResource(
+                                                client::${opName:L},
+                                                ${type:T}.class,
+                                                ${modeledName:S});
                                     }
-                                    """;
-                    Map<String, Runnable> acceptors = new HashMap<>();
-                    for (var acceptor : waiter.getAcceptors()) {
-                        acceptors.put(
-                                acceptor.getState().name().toLowerCase(Locale.ENGLISH),
-                                new MatcherVisitor(writer, acceptor.getMatcher()));
-                    }
-                    writer.putContext("acceptors", acceptors);
-                    writer.write(template);
+                                    """);
                     writer.popState();
                 }
                 writer.popState();
             }
             writer.popState();
-        }
-    }
-
-    private record MatcherVisitor(JavaWriter writer, Matcher<?> matcher) implements Matcher.Visitor<Void>, Runnable {
-
-        @Override
-        public void run() {
-            writer.pushState();
-            writer.putContext("matcherType", software.amazon.smithy.java.client.waiters.matching.Matcher.class);
-            matcher.accept(this);
-            writer.popState();
-        }
-
-        @Override
-        public Void visitOutput(Matcher.OutputMember outputMember) {
-            writer.pushState();
-            writer.putContext("path", outputMember.getValue().getPath());
-            writer.putContext("expected", outputMember.getValue().getExpected());
-            writer.putContext("comparator", Comparator.class);
-            writer.putContext("compType", outputMember.getValue().getComparator().name());
-            writer.putContext("pred", JMESPathPredicate.class);
-            writer.write(
-                    "${matcherType:T}.output(new ${pred:T}(${path:S}, ${expected:S}, ${comparator:T}.${compType:L}))");
-            writer.popState();
-            return null;
-        }
-
-        @Override
-        public Void visitInputOutput(Matcher.InputOutputMember inputOutputMember) {
-            writer.pushState();
-            writer.putContext("path", inputOutputMember.getValue().getPath());
-            writer.putContext("expected", inputOutputMember.getValue().getExpected());
-            writer.putContext("comparator", Comparator.class);
-            writer.putContext("compType", inputOutputMember.getValue().getComparator().name());
-
-            writer.putContext("pred", JMESPathBiPredicate.class);
-            writer.write(
-                    "${matcherType:T}.inputOutput(new ${pred:T}(${path:S}, ${expected:S}, ${comparator:T}.${compType:L}))");
-            writer.popState();
-            return null;
-        }
-
-        @Override
-        public Void visitSuccess(Matcher.SuccessMember successMember) {
-            writer.write("${matcherType:T}.success($L)", successMember.getValue());
-            return null;
-        }
-
-        @Override
-        public Void visitErrorType(Matcher.ErrorTypeMember errorTypeMember) {
-            writer.write("${matcherType:T}.errorType($S)", errorTypeMember.getValue());
-            return null;
-        }
-
-        @Override
-        public Void visitUnknown(Matcher.UnknownMember unknownMember) {
-            throw new IllegalArgumentException("Unknown member " + unknownMember);
         }
     }
 }
