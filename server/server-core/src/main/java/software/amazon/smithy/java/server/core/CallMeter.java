@@ -140,13 +140,17 @@ final class CallMeter {
         responseBodyBytes = body != null && call.responseStream == null ? body.remaining() : -1;
     }
 
-    /** Before the exchange is terminated. */
+    /** Before the exchange is terminated. Each read stands alone: one that fails does not cost the other. */
     void captureExchange(ServerExchange exchange) {
         try {
             requestBodyBytes = exchange.contentLength();
+        } catch (Throwable t) {
+            LOGGER.warn("Could not read the request's length for its metrics", t);
+        }
+        try {
             remoteAddress = exchange.connection().remoteAddress();
         } catch (Throwable t) {
-            LOGGER.warn("Could not read the exchange for the request's metrics", t);
+            LOGGER.warn("Could not read the peer's address for the request's metrics", t);
         }
     }
 

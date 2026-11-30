@@ -20,7 +20,7 @@ public final class ServerMetrics {
 
     // ---- properties
 
-    /** The request id, as {@link RequestContext#requestId()}. On every record, including an abandoned one. */
+    /** The request id, as {@link RequestContext#requestId()}. */
     public static final String REQUEST_ID = "RequestId";
 
     /** The shape id of the service. Absent if the request was not routed. */
@@ -69,8 +69,9 @@ public final class ServerMetrics {
 
     /**
      * Present, with the value {@code true}, only on a record the pipeline had to give up on: something failed
-     * outside its error handling. Such a record has the request id, and the service, operation and protocol if the
-     * request was routed, and nothing of what is written at the end: no outcome, no status and no times.
+     * outside its error handling. Such a record has nothing of what is written at the end: no outcome, no status and
+     * no times. It has the request id unless the request failed before it had one, and the service, operation and
+     * protocol if the request was routed.
      */
     public static final String ABANDONED = "Abandoned";
 

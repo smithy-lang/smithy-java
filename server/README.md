@@ -175,7 +175,8 @@ Things to know:
 - **`Time` is the exchange**, from its start to its termination. It does not include `readAfterExecution`;
   `record.duration()`, from the record's opening to its closing, does.
 - **An abandoned record.** If something fails outside the pipeline's error handling, the request's record is
-  still delivered, with the property `Abandoned` and without outcome, status or times.
+  still delivered, with the property `Abandoned` and without outcome, status or times; if it failed before it
+  had a request id, without that too.
 - **Not recorded:** the caller's identity, headers and the query string (add what you may log from an
   interceptor), and requests the engine refuses before they reach the pipeline, such as an unparseable request
   line or headers over the limit.

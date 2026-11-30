@@ -35,6 +35,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -730,9 +731,10 @@ class ServerMetricsTest {
     }
 
     @Test
-    void aRequestLengthThatCannotBeReadCostsOnlyTheLength() {
+    void aRequestLengthThatCannotBeReadCostsOnlyTheLength() throws Exception {
         var pipeline = pipeline(failing(), b -> b.addMetricsSink(records::add));
         var asked = new AtomicInteger();
+        var peer = new InetSocketAddress(InetAddress.getByAddress(new byte[] {10, 0, 0, 9}), 9000);
         var exchange = new ObservedExchange(scalars("ok"), true) {
             @Override
             public long contentLength() {
@@ -741,6 +743,21 @@ class ServerMetricsTest {
                     throw new IllegalStateException("too late");
                 }
                 return super.contentLength();
+            }
+
+            @Override
+            public ConnectionInfo connection() {
+                return new ConnectionInfo() {
+                    @Override
+                    public SocketAddress remoteAddress() {
+                        return peer;
+                    }
+
+                    @Override
+                    public SocketAddress localAddress() {
+                        return null;
+                    }
+                };
             }
         };
         pipeline.handle(exchange);
@@ -752,6 +769,8 @@ class ServerMetricsTest {
         assertComplete(record);
         assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
         assertThat(record.find(Metric.Count.class, ServerMetrics.REQUEST_BODY_BYTES)).isNull();
+        // The address was read all the same.
+        assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).isEqualTo("10.0.0.9:9000");
     }
 
     /** A request, the server it is sent to, and what makes the case interesting. */
@@ -967,23 +986,41 @@ class ServerMetricsTest {
 
     @Test
     void theRequestsTimeEndsWhenTheExchangeDoes() {
+        var terminated = new AtomicLong();
+        var releaseBegan = new AtomicLong();
         var slowCompletion = new ServerInterceptor() {
             @Override
             public void readAfterExecution(CompletionHook hook) {
-                pause(150);
+                pause(50);
             }
         };
-        // Released after the exchange has been terminated.
-        var slowRelease = replaceBody(() -> pause(150));
+        // A replaced body is released after the exchange has been terminated.
+        var slowRelease = replaceBody(() -> {
+            releaseBegan.compareAndSet(0, System.nanoTime());
+            pause(50);
+        });
         var pipeline = pipeline(failing(),
                 b -> b.interceptors(slowRelease, slowCompletion).addMetricsSink(records::add));
-        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+        var exchange = new ObservedExchange(scalars("ok"), true) {
+            @Override
+            public boolean terminate(boolean awaitTransmission) {
+                boolean result = super.terminate(awaitTransmission);
+                terminated.set(System.nanoTime());
+                return result;
+            }
+        };
+        pipeline.handle(exchange);
 
         var record = only();
         assertComplete(record);
-        // Neither the cleanup after the exchange nor the completion hook is the request's time.
-        assertThat(record.time(ServerMetrics.TIME)).isLessThan(Duration.ofMillis(150));
-        assertThat(record.duration()).isGreaterThanOrEqualTo(Duration.ofMillis(300));
+        // The request's time ends between the exchange's termination and the cleanup that follows it, however
+        // long the request took to get there.
+        long end = record.startNanos() + record.time(ServerMetrics.TIME).toNanos();
+        assertThat(end - terminated.get()).isGreaterThanOrEqualTo(0);
+        assertThat(releaseBegan.get() - end).isGreaterThanOrEqualTo(0);
+        // The record itself lasts through the cleanup and the completion hook.
+        assertThat(record.duration().minus(record.time(ServerMetrics.TIME)))
+                .isGreaterThanOrEqualTo(Duration.ofMillis(100));
     }
 
     private static void pause(long millis) {
@@ -1010,6 +1047,9 @@ class ServerMetricsTest {
         assertThat(records.get(0).property(ServerMetrics.ABANDONED)).isEqualTo("true");
         // It does not claim to know how the exchange ended.
         assertThat(records.get(0).property(ServerMetrics.OUTCOME)).isNull();
+        assertThat(records.get(0).time(ServerMetrics.TIME)).isNull();
+        // This request failed before it had an id.
+        assertThat(records.get(0).property(ServerMetrics.REQUEST_ID)).isNull();
     }
 
     // ---- streamed responses

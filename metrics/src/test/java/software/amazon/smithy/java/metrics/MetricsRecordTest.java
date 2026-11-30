@@ -610,41 +610,45 @@ class MetricsRecordTest {
     @Test
     void aVisitorOfAnOpenRecordSeesTheMomentItStarted() throws Exception {
         var record = MetricsRecord.open(sink);
+        record.addCount("Gate", 1);
+        // A number is turned into text when it is first read: here, by the visitor, after it has been replaced.
         record.addProperty("Number", 1);
-        record.addCount("Count", 1);
         var visiting = new CountDownLatch(1);
         var changed = new CountDownLatch(1);
         var seen = new ArrayList<String>();
         var visitor = Thread.startVirtualThread(() -> record.forEach(new MetricsVisitor() {
             @Override
             public void count(String name, double sum, int samples, MetricUnit unit) {
-                seen.add(name + "=" + sum);
-            }
-
-            @Override
-            public void property(String name, String value) {
-                // The first entry. Hold the walk here while another thread changes the record.
+                // The first entry. Hold the walk here, before the property is rendered, while another thread
+                // changes the record.
                 visiting.countDown();
                 try {
                     changed.await();
                 } catch (InterruptedException e) {
                     return;
                 }
+                seen.add(name + "=" + sum);
+            }
+
+            @Override
+            public void property(String name, String value) {
                 seen.add(name + "=" + value);
             }
         }));
         assertThat(visiting.await(5, TimeUnit.SECONDS)).isTrue();
         // Not blocked by the visitor, which holds no monitor.
         record.addProperty("Number", 2);
-        record.addCount("Count", 10);
+        record.addCount("Gate", 10);
         record.addCount("New", 1);
         changed.countDown();
         visitor.join();
 
-        assertThat(seen).containsExactly("Number=1", "Count=1.0");
-        // The visitor's rendering of the old value did not replace the new one.
+        // The visitor saw the record as it was when the walk began, and rendered the old number only then.
+        assertThat(seen).containsExactly("Gate=1.0", "Number=1");
+        // Its rendering went into its own copy: the newer value is still the record's.
         assertThat(record.property("Number")).isEqualTo("2");
-        assertThat(record.count("Count")).isEqualTo(11);
+        assertThat(record.count("Gate")).isEqualTo(11);
+        assertThat(record.count("New")).isEqualTo(1);
     }
 
     @Test
