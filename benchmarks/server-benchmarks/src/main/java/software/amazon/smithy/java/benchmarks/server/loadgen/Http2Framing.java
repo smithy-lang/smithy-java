@@ -156,6 +156,11 @@ final class Http2Framing {
     private boolean blockEndsStream;
     private int blockStream = -1;
     private long connectionReceived;
+    /** The header block of the last response if it was references only, with what it decoded to. */
+    private byte[] settledBlock = new byte[64];
+    private int settledBlockLength = -1;
+    private int lastStatus;
+    private int lastHeaderCount;
 
     // ---- the response being read
     /** The stream a response is awaited on, or 0. */
@@ -482,8 +487,17 @@ final class Http2Framing {
             return false;
         }
         blockStream = -1;
-        // Every block is decoded, in order: the compression state belongs to the connection.
+        if (status == 0 && !capture && repeatsLastBlock()) {
+            // The same references to the same table as the response before: the same fields, and nothing to
+            // decode. A server's responses to one request settle into this, and the generator then reads
+            // them without allocating anything, which keeps its collector out of the measured window.
+            status = lastStatus;
+            headerCount = lastHeaderCount;
+            return blockEndsStream && endResponse();
+        }
+        // Otherwise every block is decoded, in order: the compression state belongs to the connection.
         List<String> fields = decoder.decode(block, 0, blockLength);
+        boolean responseHead = status == 0;
         if (status == 0) {
             for (int i = 0; i + 1 < fields.size(); i += 2) {
                 String name = fields.get(i);
@@ -503,11 +517,43 @@ final class Http2Framing {
                 // An interim response: the real one follows.
                 status = 0;
                 headerCount = 0;
+                settledBlockLength = -1;
                 return false;
             }
         }
+        rememberBlock(responseHead);
         // Otherwise trailers, which add nothing that is counted.
         return blockEndsStream && endResponse();
+    }
+
+    /**
+     * Whether the block just read is the last response's block again, and that block only referred to the table.
+     * A block of references changes nothing in the table, so the same bytes mean the same fields.
+     */
+    private boolean repeatsLastBlock() {
+        return settledBlockLength == blockLength
+                && Arrays.equals(block, 0, blockLength, settledBlock, 0, settledBlockLength);
+    }
+
+    /** Keeps a response's header block for {@link #repeatsLastBlock} if it is made of references only. */
+    private void rememberBlock(boolean responseHead) {
+        settledBlockLength = -1;
+        if (!responseHead) {
+            return;
+        }
+        for (int i = 0; i < blockLength; i++) {
+            // An indexed field in one byte: the high bit set, and an index that needs no continuation.
+            if ((block[i] & 0x80) == 0 || (block[i] & 0x7F) == 0x7F) {
+                return;
+            }
+        }
+        if (settledBlock.length < blockLength) {
+            settledBlock = new byte[blockLength];
+        }
+        System.arraycopy(block, 0, settledBlock, 0, blockLength);
+        settledBlockLength = blockLength;
+        lastStatus = status;
+        lastHeaderCount = headerCount;
     }
 
     private boolean endResponse() {

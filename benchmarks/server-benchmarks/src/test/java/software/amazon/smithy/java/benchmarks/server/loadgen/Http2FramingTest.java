@@ -222,6 +222,43 @@ class Http2FramingTest {
     }
 
     @Test
+    void aRepeatedResponseIsReadTheSameWhetherOrNotItIsDecoded() throws IOException {
+        var server = new Server();
+        Http2Framing framing = ready(server);
+        var request = Http2Framing.Request.of(POST, false);
+        // The first responses are decoded; from the third the block is references only and repeats.
+        for (int i = 0; i < 6; i++) {
+            int stream = 1 + 2 * i;
+            framing.request(request);
+            assertThat(framing.feed(server.response(stream, "ok").take())).isTrue();
+            assertThat(framing.status()).as("response " + i).isEqualTo(200);
+            assertThat(framing.headerCount()).isEqualTo(2);
+            assertThat(framing.bodyBytes()).isEqualTo(2);
+        }
+        // A different response afterwards is decoded again, and the table is still in step with the server's.
+        framing.request(request);
+        server.frame(HEADERS,
+                0x4 | 0x1,
+                13,
+                server.block(":status",
+                        "404",
+                        "x-reason",
+                        "gone",
+                        "x-more",
+                        "1",
+                        "content-type",
+                        "application/cbor"));
+        assertThat(framing.feed(server.take())).isTrue();
+        assertThat(framing.status()).isEqualTo(404);
+        assertThat(framing.headerCount()).isEqualTo(3);
+        framing.capture(true);
+        framing.request(request);
+        assertThat(framing.feed(server.response(15, "ok").take())).isTrue();
+        assertThat(framing.response().firstHeader("content-type")).isEqualTo("application/cbor");
+        assertThat(framing.response().firstHeader("content-length")).isEqualTo("2");
+    }
+
+    @Test
     void refusesWhatIsNotAnAnswerToTheRequest() throws IOException {
         var server = new Server();
         Http2Framing idle = ready(server);
