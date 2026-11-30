@@ -566,8 +566,9 @@ final class Http2Connection {
             throw new ConnectionError(FRAME_SIZE_ERROR, "Malformed SETTINGS");
         }
         settingsFrames = counted(settingsFrames, MAX_SETTINGS, "SETTINGS");
-        // The acknowledgement, followed by the header table sizes this frame set, in order: see flushControlLocked.
-        byte[] ack = frame(TYPE_SETTINGS, FLAG_ACK, 0, 0);
+        // The smallest and the last header table size this frame set, or -1: a frame may repeat the setting.
+        int smallestTable = -1;
+        int lastTable = -1;
         for (int p = payload; p < payload + length; p += 6) {
             int id = ((in[p] & 0xFF) << 8) | (in[p + 1] & 0xFF);
             int value = getInt(in, p + 2);
@@ -576,8 +577,8 @@ final class Http2Connection {
                     if (value < 0) {
                         throw new ConnectionError(PROTOCOL_ERROR, "Invalid header table size");
                     }
-                    ack = Arrays.copyOf(ack, ack.length + 4);
-                    putInt(ack, ack.length - 4, Math.min(value, 4096));
+                    lastTable = Math.min(value, 4096);
+                    smallestTable = smallestTable < 0 ? lastTable : Math.min(smallestTable, lastTable);
                 }
                 case SETTINGS_ENABLE_PUSH -> {
                     if (value != 0 && value != 1) {
@@ -618,6 +619,13 @@ final class Http2Connection {
                     // that pushes nothing and sends small header lists; unknown settings are ignored.
                 }
             }
+        }
+        // The acknowledgement, followed by those two sizes if the frame set any: see flushControlLocked.
+        byte[] ack = frame(TYPE_SETTINGS, FLAG_ACK, 0, 0);
+        if (lastTable >= 0) {
+            ack = Arrays.copyOf(ack, FRAME_HEADER + 8);
+            putInt(ack, FRAME_HEADER, smallestTable);
+            putInt(ack, FRAME_HEADER + 4, lastTable);
         }
         sendControl(ack);
     }
@@ -817,8 +825,8 @@ final class Http2Connection {
                 // An acknowledgement of settings that changed the header table size. The sizes ride behind the
                 // frame so that the encoder takes them exactly when the acknowledgement is written, by the thread
                 // that writes it: a size update can then neither go out before the acknowledgement, which the
-                // peer would refuse, nor be missing from the first header block after it. Every size is applied
-                // in order; the encoder tells the peer the smallest and the last.
+                // peer would refuse, nor be missing from the first header block after it. The smallest size is
+                // applied, then the last: the encoder evicts down to the first and tells the peer of both.
                 io.write(frame, 0, FRAME_HEADER);
                 for (int p = FRAME_HEADER; p < frame.length; p += 4) {
                     encoder.setMaxTableSize(getInt(frame, p));
