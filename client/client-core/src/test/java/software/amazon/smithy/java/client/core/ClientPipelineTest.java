@@ -56,6 +56,7 @@ import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.retries.StandardRetryStrategy;
 import software.amazon.smithy.java.retries.api.AcquireInitialTokenRequest;
 import software.amazon.smithy.java.retries.api.AcquireInitialTokenResponse;
 import software.amazon.smithy.java.retries.api.RecordSuccessRequest;
@@ -848,6 +849,36 @@ public class ClientPipelineTest {
                         "readAfterAttempt:ConnectTimeoutException",
                         "modifyBeforeCompletion:ConnectTimeoutException",
                         "readAfterExecution:ConnectTimeoutException"));
+    }
+
+    @Test
+    public void standardRetryStrategyRetriesConnectFailures() {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var mockQueue = new MockQueue()
+                .enqueueError(new ConnectException("connection refused"))
+                .enqueue(HttpResponse.create()
+                        .setStatusCode(200)
+                        .setBody(DataStream.ofString("{\"id\":\"1\"}"))
+                        .toUnmodifiable());
+        var mock = MockPlugin.builder().addQueue(mockQueue).build();
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .addPlugin(mock)
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(StandardRetryStrategy.builder()
+                        .backoffBaseDelay(Duration.ZERO)
+                        .backoffMaxBackoff(Duration.ZERO)
+                        .build())
+                .build();
+
+        // GetSprocket is neither @readonly nor @idempotent, so this retry relies only on the connect failure.
+        var response = client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        assertThat(response.getMember("id").asString(), equalTo("1"));
+        assertThat(mockQueue.remaining(), is(0));
     }
 
     private static ClientInterceptor recordingInterceptor(List<String> hooks) {
