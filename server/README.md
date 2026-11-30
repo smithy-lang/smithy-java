@@ -43,7 +43,7 @@ detail.
 
 | Module | What it is |
 |---|---|
-| `server-api` | What generated code and applications use: `Service`, `OperationHandler`, `RequestContext`, `Server`, `ServerInterceptor`, authentication and observer interfaces. |
+| `server-api` | What generated code and applications use: `Service`, `OperationHandler`, `RequestContext`, `Server`, `ServerInterceptor`, authentication interfaces, and `RequestContext.metrics()`. |
 | `server-core` | The request pipeline, the `ServerExchange` seam between the pipeline and an engine, the `ServerProtocol` SPI and an in-process transport. |
 | `server-http` | The built-in engine (`smithy`): HTTP/1.1 and HTTP/2, with or without TLS, with blocking I/O on virtual threads. The default. On Linux it uses epoll sockets shared with the HTTP client (`http-epoll`); elsewhere, JDK sockets. |
 | `server-netty` | The same pipeline on Netty (`netty`). Select it with `Server.builder().engine("netty")`. |
@@ -101,8 +101,81 @@ The hooks, in order: `readBeforeExecution`, `modifyBeforeRouting`, *routing*, `r
 `modifyBeforeTransmit`, `readBeforeTransmit`, *transmit*, `readAfterTransmit`, `readAfterExecution`.
 See `ServerInterceptor` for what each may do and how errors move through them.
 
-For access logs, metrics and tracing, register a `RequestObserver`: it gets one record per request with the
-outcome and per-phase timings.
+
+## Metrics
+
+Every request is one unit of work with one `MetricsRecord`. The server writes what it measured into it, the
+handler and the interceptors write into the same record through `RequestContext.metrics()`, and when the request
+ends the record goes to the sinks registered on the builder. Access logs, metrics and tracing are sinks.
+
+```java
+// A handler, or an interceptor through hook.context():
+var metrics = context.metrics();
+metrics.addCount("ItemsOrdered", input.items().size());      // counts add up
+metrics.addProperty("CustomerTier", tier);                    // the last value wins
+try (var timer = metrics.startTimer("InventoryTime")) {       // times add up
+    inventory.reserve(input.items());
+}
+try (var call = metrics.newChild()) {                         // a unit of work of its own, delivered on its own
+    call.addProperty("Dependency", "Payments");
+    payments.charge(input);
+}
+```
+
+```java
+MetricsSink accessLog = record -> {
+    if (record.parent() != null) {
+        return;                                               // a child, not a request
+    }
+    log.info("{} {} {} {} {} {}us {}",
+            record.property(ServerMetrics.REMOTE_ADDRESS),
+            record.property(ServerMetrics.HTTP_METHOD),
+            record.property(ServerMetrics.PATH),
+            record.property(ServerMetrics.STATUS_CODE),
+            record.property(ServerMetrics.OUTCOME),
+            record.time(ServerMetrics.TIME).toNanos() / 1000,
+            record.property(ServerMetrics.REQUEST_ID));
+};
+Server.builder().addService(service).addMetricsSink(accessLog)
+```
+
+A sink reads single entries by name, as above, or all of them with `record.forEach(visitor)` or
+`record.metrics()`; that is all a bridge to another metrics system has to do.
+
+What the server writes, under the names in `ServerMetrics`, which are reserved for it:
+
+| Kind | Names |
+|---|---|
+| Properties | `RequestId`, `Service`, `Operation`, `Protocol`, `HttpMethod`, `Path`, `RemoteAddress`, `StatusCode`, `Outcome` (`Success`, `ClientError`, `ServerFault` or `FrameworkFailure`, from the error's model and not from the status code), `ErrorType` |
+| Counts, 0 or 1 | `Fault`, `Error`, `Failure`, `TransmitFailure` |
+| Counts in bytes | `RequestBodyBytes`, `ResponseBodyBytes` |
+| Times | `Time`, and the phases that add up to it: `RoutingTime`, `AuthenticationTime`, `DeserializationTime`, `HandlerTime`, `SerializationTime`, `TransmitTime` |
+
+A phase is there if the request reached it, and a phase that failed lasts until it failed: a request refused by
+the concurrency limit has no `HandlerTime`. `RequestId` is written when the request starts and `Service`,
+`Operation` and `Protocol` once it is routed, so a sink given a child can find them on `record.root()` while the
+request is still running.
+
+Things to know:
+
+- **Without a sink nothing is measured.** `context.metrics()` is then `MetricsRecord.disabled()`, on which every
+  call returns at once, so code that records needs no check. The arguments of a call are still computed; guard an
+  expensive one with `metrics.isEnabled()`.
+- **The record is on loan.** The server closes it, after the response has been sent and `readAfterExecution` has
+  run; an interceptor can still add to it in `readAfterExecution`. Calling `close()` on it does nothing.
+- **Any thread may write to it** until it is closed. Later writes are dropped, without an error.
+- **Event streams.** The record stays open for as long as the response lasts: it closes when the output stream
+  has ended and the exchange is over, so a thread that writes events may record as it goes. The life of the
+  stream is in `TransmitTime`, not `HandlerTime`. A thread that carries on after the response has ended takes a
+  record of its own with `context.metrics().newChild()` while the request is running, and closes it when it is
+  done. (`InProcessExchange` hands a streamed response over unread, so there the record closes at that point.)
+- **A sink runs on the request's thread**, after the exchange has ended. A sink that throws is logged and does not
+  affect the request or the other sinks.
+- **Not recorded:** the caller's identity, headers and the query string (add what you may log from an
+  interceptor), and requests the engine refuses before they reach the pipeline, such as an unparseable request
+  line or headers over the limit.
+
+The API is the `metrics` module, which depends on nothing but the JDK.
 
 ## Authentication
 

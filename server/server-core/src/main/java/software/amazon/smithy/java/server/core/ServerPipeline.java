@@ -36,6 +36,7 @@ import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.http.api.ModifiableHttpHeaders;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.logging.InternalLogger;
+import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.Operation;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.Service;
@@ -51,9 +52,6 @@ import software.amazon.smithy.java.server.interceptors.OutputHook;
 import software.amazon.smithy.java.server.interceptors.RequestHook;
 import software.amazon.smithy.java.server.interceptors.ResponseHook;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
-import software.amazon.smithy.java.server.observe.RequestObserver;
-import software.amazon.smithy.java.server.observe.RequestOutcome;
-import software.amazon.smithy.java.server.observe.RequestRecord;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.traits.OptionalAuthTrait;
 
@@ -70,7 +68,7 @@ public final class ServerPipeline implements ExchangeHandler {
     private static final InternalLogger LOGGER = InternalLogger.getLogger(ServerPipeline.class);
     private static final ShapeId NO_AUTH = ShapeId.from("smithy.api#noAuth");
     private static final TraitKey<OptionalAuthTrait> OPTIONAL_AUTH = TraitKey.get(OptionalAuthTrait.class);
-    private static final String FRAMEWORK_NAMESPACE = "smithy.framework";
+    static final String FRAMEWORK_NAMESPACE = "smithy.framework";
     private static final HttpHeaders PLAIN_TEXT = HttpHeaders.of(Map.of("content-type", List.of("text/plain")));
     private static final Validator VALIDATOR = Validator.builder().build();
 
@@ -78,11 +76,15 @@ public final class ServerPipeline implements ExchangeHandler {
     private final List<OperationPlan<?, ?>> plans;
     /** Every interceptor regardless of scope, for hooks that run without an operation. */
     private final InterceptorSet serverInterceptors;
-    private final RequestObserver[] observers;
+    /**
+     * Where the metrics of each request go, or null if the server has no metrics sink. Everything a request does
+     * for metrics is behind a test of this, or of the request's {@link CallMeter}, which is null exactly when this
+     * is: without a sink a request reads no clock, allocates nothing and records nothing for metrics.
+     */
+    private final MetricsSink metricsSink;
     private final Authorizer authorizer;
     private final AtomicInteger inFlight;
     private final int maxConcurrentRequests;
-    private final boolean timed;
     final long maxRequestBodyBytes;
     final long requestTimeoutNanos;
 
@@ -95,13 +97,12 @@ public final class ServerPipeline implements ExchangeHandler {
         this.protocols = protocols;
         this.plans = List.copyOf(plans);
         this.serverInterceptors = serverInterceptors;
-        this.observers = config.observers().toArray(RequestObserver[]::new);
+        this.metricsSink = MetricsSinks.of(config.metricsSinks());
         this.authorizer = config.authorizer();
         this.maxConcurrentRequests = config.maxConcurrentRequests();
         this.inFlight = maxConcurrentRequests > 0 ? new AtomicInteger() : null;
         this.maxRequestBodyBytes = config.maxRequestBodyBytes();
         this.requestTimeoutNanos = config.requestTimeout() == null ? 0 : config.requestTimeout().toNanos();
-        this.timed = observers.length > 0 || requestTimeoutNanos > 0;
     }
 
     /**
@@ -264,7 +265,26 @@ public final class ServerPipeline implements ExchangeHandler {
 
     @Override
     public void handle(ServerExchange exchange) {
-        var call = new ServerCall(this, exchange, timed ? System.nanoTime() : 0);
+        var sink = metricsSink;
+        if (sink == null) {
+            handle(exchange, null, requestTimeoutNanos > 0 ? System.nanoTime() : 0);
+            return;
+        }
+        // The request's metrics record is open from here. Whatever happens below, it is closed exactly once:
+        // by finish() on every path the pipeline knows, and by the finally if something escapes them all.
+        var meter = new CallMeter(sink);
+        try {
+            handle(exchange, meter, meter.startNanos());
+        } finally {
+            meter.abandonIfOpen();
+        }
+    }
+
+    private void handle(ServerExchange exchange, CallMeter meter, long startNanos) {
+        var call = new ServerCall(this, exchange, startNanos, meter);
+        if (meter != null) {
+            meter.started(call);
+        }
         OperationPlan<?, ?> plan;
         try {
             var early = serverInterceptors;
@@ -272,8 +292,8 @@ public final class ServerPipeline implements ExchangeHandler {
                 beforeRouting(early, call);
             }
             plan = route(call);
-            if (timed) {
-                call.routedNanos = System.nanoTime();
+            if (meter != null) {
+                meter.routed(plan);
             }
         } catch (Throwable t) {
             failBeforeOperation(call, t);
@@ -326,10 +346,18 @@ public final class ServerPipeline implements ExchangeHandler {
 
     /** A failure with no operation: before routing or during it. */
     private void failBeforeOperation(ServerCall call, Throwable error) {
+        var meter = call.meter;
+        if (meter != null) {
+            // Routing ends here, by failing.
+            meter.next(CallMeter.SERIALIZATION);
+        }
         try {
             renderError(null, call, error);
         } catch (Throwable t) {
             renderMinimalFailure(null, call, t);
+        }
+        if (meter != null) {
+            meter.next(CallMeter.TRANSMIT);
         }
         finish(serverInterceptors, call, null, null, error);
     }
@@ -340,6 +368,7 @@ public final class ServerPipeline implements ExchangeHandler {
     ) {
         var interceptors = plan.interceptors;
         long mask = interceptors.mask;
+        var meter = call.meter;
         I input = null;
         O output = null;
         Throwable error = null;
@@ -367,8 +396,8 @@ public final class ServerPipeline implements ExchangeHandler {
                     || (mask & (Hook.READ_BEFORE_AUTHENTICATION.bit | Hook.READ_AFTER_AUTHENTICATION.bit)) != 0) {
                 authenticate(plan, call);
             }
-            if (timed) {
-                call.authenticatedNanos = System.nanoTime();
+            if (meter != null) {
+                meter.next(CallMeter.DESERIALIZATION);
             }
 
             if (mask != 0 && interceptors.has(Hook.READ_BEFORE_DESERIALIZATION)) {
@@ -397,8 +426,8 @@ public final class ServerPipeline implements ExchangeHandler {
             if (!errors.isEmpty()) {
                 throw validationFailure(errors);
             }
-            if (timed) {
-                call.deserializedNanos = System.nanoTime();
+            if (meter != null) {
+                meter.next(CallMeter.HANDLER);
             }
 
             if ((mask & INPUT_HOOKS_AFTER_VALIDATION) != 0 || authorizer != null) {
@@ -418,8 +447,9 @@ public final class ServerPipeline implements ExchangeHandler {
         } catch (Throwable t) {
             error = t;
         }
-        if (timed) {
-            call.invokedNanos = System.nanoTime();
+        if (meter != null) {
+            // Ends whichever phase was in progress: the handler's, or the one that failed before it.
+            meter.next(CallMeter.SERIALIZATION);
         }
 
         if ((mask & InterceptorSet.OUTCOME_HOOKS) != 0) {
@@ -445,8 +475,8 @@ public final class ServerPipeline implements ExchangeHandler {
             error = t;
             renderMinimalFailure(plan, call, t);
         }
-        if (timed) {
-            call.serializedNanos = System.nanoTime();
+        if (meter != null) {
+            meter.next(CallMeter.TRANSMIT);
         }
         finish(interceptors, call, input, output, error);
     }
@@ -673,6 +703,7 @@ public final class ServerPipeline implements ExchangeHandler {
         @SuppressWarnings("unchecked")
         OperationPlan<I, O> plan = (OperationPlan<I, O>) call.plan;
         long mask = interceptors.mask;
+        var meter = call.meter;
         ResponseHook<I, O, HttpRequest, HttpResponse> hook = null;
         Throwable transmitError = null;
         var exchange = call.exchange();
@@ -683,6 +714,9 @@ public final class ServerPipeline implements ExchangeHandler {
             if ((mask & InterceptorSet.RESPONSE_HOOKS) != 0) {
                 Outcome<O> outcome = failure == null ? Outcome.success(output) : Outcome.failure(failure);
                 hook = beforeTransmit(interceptors, plan, call, input, outcome);
+            }
+            if (meter != null) {
+                meter.captureResponse(call);
             }
             var stream = call.responseStream;
             if (stream != null) {
@@ -696,6 +730,9 @@ public final class ServerPipeline implements ExchangeHandler {
                 // A response hook failed, or the response could not be started: one minimal fallback.
                 try {
                     renderMinimalFailure(plan, call, t);
+                    if (meter != null) {
+                        meter.captureResponse(call);
+                    }
                     exchange.respond(call.status, call.responseHeaders, call.responseBody);
                 } catch (Throwable t2) {
                     LOGGER.debug("Could not send a failure response", t2);
@@ -719,11 +756,15 @@ public final class ServerPipeline implements ExchangeHandler {
         // response is on the wire or has failed, and the permit is free. Only then is the request reported as
         // complete. A transport that writes asynchronously must wait for the write when someone will be told the
         // result, or when a concurrency limit is in force: a response still being written is still in flight.
-        boolean reported = (mask & Hook.READ_AFTER_EXECUTION.bit) != 0 || observers.length != 0;
+        boolean completionHooks = (mask & Hook.READ_AFTER_EXECUTION.bit) != 0;
+        boolean reported = completionHooks || meter != null;
         // Everything the report needs from the exchange is read before it is terminated. Copying attributes runs
         // application code, which must not be able to stop the exchange from being terminated or reported.
         CompletedContext context = null;
-        if (reported) {
+        if (meter != null) {
+            meter.captureExchange(exchange);
+        }
+        if (completionHooks) {
             try {
                 context = new CompletedContext(call, true);
             } catch (Throwable t) {
@@ -753,16 +794,19 @@ public final class ServerPipeline implements ExchangeHandler {
         if (!reported) {
             return;
         }
-        long endNanos = timed ? System.nanoTime() : 0;
-        Throwable error = failure != null ? failure : transmitError;
-        if ((mask & Hook.READ_AFTER_EXECUTION.bit) != 0) {
+        boolean responseComplete = complete && transmitError == null;
+        if (meter != null) {
+            // The exchange has ended: the request's time stops here, before the completion hooks.
+            meter.end(System.nanoTime());
+        }
+        if (completionHooks) {
             var completion = new CompletionHook(
                     context,
                     plan == null ? null : plan.apiOperation(),
                     call.protocol == null ? null : call.protocol.id(),
                     status,
-                    error,
-                    complete && transmitError == null);
+                    failure != null ? failure : transmitError,
+                    responseComplete);
             for (var interceptor : interceptors.of(Hook.READ_AFTER_EXECUTION)) {
                 try {
                     interceptor.readAfterExecution(completion);
@@ -771,8 +815,11 @@ public final class ServerPipeline implements ExchangeHandler {
                 }
             }
         }
-        if (observers.length != 0) {
-            observe(call, context, plan, status, failure, transmitError, endNanos);
+        if (meter != null) {
+            // After the completion hooks, which may still add to the record, and with the last word on what the
+            // server itself records.
+            meter.publish(call, plan, status, failure, transmitError, responseComplete);
+            meter.close();
         }
     }
 
@@ -867,67 +914,6 @@ public final class ServerPipeline implements ExchangeHandler {
                 interceptor.getClass().getName(),
                 hook,
                 thrown);
-    }
-
-    private void observe(
-            ServerCall call,
-            CompletedContext context,
-            OperationPlan<?, ?> plan,
-            int status,
-            Throwable failure,
-            Throwable transmitError,
-            long endNanos
-    ) {
-        long start = call.startNanos;
-        long routed = call.routedNanos == 0 ? start : call.routedNanos;
-        long authenticated = call.authenticatedNanos == 0 ? routed : call.authenticatedNanos;
-        long deserialized = call.deserializedNanos == 0 ? authenticated : call.deserializedNanos;
-        long invoked = call.invokedNanos == 0 ? deserialized : call.invokedNanos;
-        long serialized = call.serializedNanos == 0 ? invoked : call.serializedNanos;
-        Throwable error = failure != null ? failure : transmitError;
-        var record = new RequestRecord(
-                context,
-                plan == null ? null : plan.apiOperation(),
-                call.protocol == null ? null : call.protocol.id(),
-                classify(plan, failure, transmitError),
-                error,
-                status,
-                routed - start,
-                authenticated - routed,
-                deserialized - authenticated,
-                invoked - deserialized,
-                serialized - invoked,
-                endNanos - serialized,
-                endNanos - start);
-        for (var observer : observers) {
-            try {
-                observer.onRequest(record);
-            } catch (Throwable t) {
-                LOGGER.warn("{} failed", observer.getClass().getName(), t);
-            }
-        }
-    }
-
-    private static RequestOutcome classify(OperationPlan<?, ?> plan, Throwable error, Throwable transmitError) {
-        if (error == null) {
-            return transmitError == null ? RequestOutcome.SUCCESS : RequestOutcome.FRAMEWORK_FAILURE;
-        }
-        if (error instanceof ServerHttpException http) {
-            return http.statusCode() < 500 ? RequestOutcome.CLIENT_ERROR : RequestOutcome.FRAMEWORK_FAILURE;
-        }
-        if (error instanceof ModeledException modeled && !(error instanceof InternalFailureException)) {
-            var id = modeled.schema().id();
-            boolean known = FRAMEWORK_NAMESPACE.equals(id.getNamespace())
-                    || (plan != null && (plan.apiOperation().errorRegistry().contains(id)
-                            || plan.service().typeRegistry().contains(id)));
-            if (known) {
-                var trait = modeled.schema().getTrait(TraitKey.ERROR_TRAIT);
-                return trait != null && trait.isServerError()
-                        ? RequestOutcome.SERVER_FAULT
-                        : RequestOutcome.CLIENT_ERROR;
-            }
-        }
-        return RequestOutcome.FRAMEWORK_FAILURE;
     }
 
     private static ValidationException validationFailure(List<ValidationError> errors) {

@@ -11,6 +11,7 @@ import javax.net.ssl.SSLSession;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.schema.ApiOperation;
+import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.RequestContext;
 
@@ -28,6 +29,7 @@ final class CompletedContext implements RequestContext, ConnectionInfo {
     private final SocketAddress localAddress;
     private final SSLSession tlsSession;
     private final boolean cancelled;
+    private final MetricsRecord metrics;
 
     /**
      * @param copyAttributes false to report no attributes, used when copying them failed
@@ -45,6 +47,8 @@ final class CompletedContext implements RequestContext, ConnectionInfo {
             this.attributes = Context.empty();
         }
         this.cancelled = call.isCancelled();
+        // The request's own record, not a copy: it is still open when the completion hooks run.
+        this.metrics = call.metrics();
         var connection = call.connection();
         this.remoteAddress = connection.remoteAddress();
         this.localAddress = connection.localAddress();
@@ -84,6 +88,11 @@ final class CompletedContext implements RequestContext, ConnectionInfo {
     @Override
     public Context attributes() {
         return attributes;
+    }
+
+    @Override
+    public MetricsRecord metrics() {
+        return metrics;
     }
 
     @Override

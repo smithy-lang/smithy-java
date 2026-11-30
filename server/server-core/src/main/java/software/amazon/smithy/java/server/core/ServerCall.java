@@ -22,6 +22,7 @@ import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.io.ByteBufferUtils;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.auth.AuthenticationRequest;
@@ -41,6 +42,8 @@ public final class ServerCall implements RequestContext {
     private final ServerPipeline pipeline;
     private final ServerExchange exchange;
     final long startNanos;
+    /** The request's metrics, or null if the server has no metrics sink. */
+    final CallMeter meter;
 
     // Request head. Starts as the exchange's; replaced only by modifyBeforeRouting.
     private String method;
@@ -73,17 +76,11 @@ public final class ServerCall implements RequestContext {
     /** Whether responseHeaders is a private copy that may be modified. */
     boolean responseHeadersOwned;
 
-    // Phase boundaries, recorded only when observers are registered.
-    long routedNanos;
-    long authenticatedNanos;
-    long deserializedNanos;
-    long invokedNanos;
-    long serializedNanos;
-
-    ServerCall(ServerPipeline pipeline, ServerExchange exchange, long startNanos) {
+    ServerCall(ServerPipeline pipeline, ServerExchange exchange, long startNanos, CallMeter meter) {
         this.pipeline = pipeline;
         this.exchange = exchange;
         this.startNanos = startNanos;
+        this.meter = meter;
         this.method = exchange.method();
         this.path = exchange.path();
         this.rawQuery = exchange.rawQuery();
@@ -290,8 +287,17 @@ public final class ServerCall implements RequestContext {
         return id;
     }
 
-    /** Sets the request id, for transports and interceptors that take it from the request. */
+    /**
+     * Sets the request id, for a transport that takes it from the request. The id cannot change once it exists,
+     * because whoever has read it may have logged it or recorded it in the request's metrics. A server with a
+     * metrics sink reads it when the request starts.
+     *
+     * @throws IllegalStateException if the request already has an id
+     */
     public void requestId(String requestId) {
+        if (this.requestId != null) {
+            throw new IllegalStateException("The request id has already been read and cannot be changed");
+        }
         this.requestId = requestId;
     }
 
@@ -337,6 +343,12 @@ public final class ServerCall implements RequestContext {
             attributes = result;
         }
         return result;
+    }
+
+    @Override
+    public MetricsRecord metrics() {
+        var m = meter;
+        return m == null ? MetricsRecord.disabled() : m.record;
     }
 
     /** A read-only view of the buffered body, for authenticators and interceptors. */

@@ -48,11 +48,13 @@ import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerBuilder;
+import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.java.server.auth.AuthenticationRequest;
 import software.amazon.smithy.java.server.auth.Authenticator;
@@ -69,8 +71,6 @@ import software.amazon.smithy.java.server.interceptors.OutputHook;
 import software.amazon.smithy.java.server.interceptors.RequestHook;
 import software.amazon.smithy.java.server.interceptors.ResponseHook;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
-import software.amazon.smithy.java.server.observe.RequestOutcome;
-import software.amazon.smithy.java.server.observe.RequestRecord;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.traits.OptionalAuthTrait;
 import software.amazon.smithy.protocol.traits.Rpcv2CborTrait;
@@ -88,7 +88,7 @@ class ServerPipelineTest {
             (input, context) -> SimpleScalarPropertiesOutput.builder().stringValue(input.getStringValue()).build();
 
     /** A generated service where only two operations are implemented. */
-    private static Service service(
+    static Service service(
             OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> scalars,
             OperationHandler<GreetingWithErrorsInput, GreetingWithErrorsOutput> greeting
     ) {
@@ -114,17 +114,17 @@ class ServerPipelineTest {
                 .build();
     }
 
-    private static Service service() {
+    static Service service() {
         return service(ECHO, (input, context) -> {
             throw InvalidGreeting.builder().message("bad greeting").build();
         });
     }
 
-    private static ServerPipeline pipeline(Service service, Function<ServerBuilder, ServerBuilder> configure) {
+    static ServerPipeline pipeline(Service service, Function<ServerBuilder, ServerBuilder> configure) {
         return ServerPipeline.create(configure.apply(Server.builder().addService(service)).toConfig());
     }
 
-    private static HttpRequest request(String operation, ByteBuffer body) {
+    static HttpRequest request(String operation, ByteBuffer body) {
         return HttpRequest.create()
                 .setMethod("POST")
                 .setUri(SmithyUri.of("http://localhost/service/RpcV2Protocol/operation/" + operation))
@@ -136,22 +136,22 @@ class ServerPipelineTest {
                 .setBody(DataStream.ofByteBuffer(body, "application/cbor"));
     }
 
-    private static HttpRequest scalars(String value) {
+    static HttpRequest scalars(String value) {
         return request("SimpleScalarProperties",
                 CODEC.serialize(SimpleScalarPropertiesInput.builder().stringValue(value).build()));
     }
 
-    private static HttpRequest greeting() {
+    static HttpRequest greeting() {
         return request("GreetingWithErrors", CODEC.serialize(GreetingWithErrorsInput.builder().build()));
     }
 
-    private static String stringValue(HttpResponse response) {
+    static String stringValue(HttpResponse response) {
         return CODEC.deserializeShape(response.body().asByteBuffer(), SimpleScalarPropertiesOutput.builder())
                 .getStringValue();
     }
 
     /** Records the name of every hook it is given. */
-    private static class Recorder implements ServerInterceptor {
+    static class Recorder implements ServerInterceptor {
         final List<String> calls = new ArrayList<>();
         CompletionHook completion;
 
@@ -651,20 +651,18 @@ class ServerPipelineTest {
     @Test
     void theCompletionSnapshotHoldsNoLiveRequestState() {
         var recorder = new Recorder();
-        var records = new ArrayList<RequestRecord>();
-        var pipeline = pipeline(service(), b -> b.interceptors(recorder).addObserver(records::add));
+        var pipeline = pipeline(service(), b -> b.interceptors(recorder));
         InProcessExchange.call(pipeline, scalars("x"));
         var context = recorder.completion.context();
         assertThat(context).isNotInstanceOf(software.amazon.smithy.java.server.core.ServerCall.class);
         assertThat(context.requestId()).hasSize(32);
         assertThat(context.operation()).isSameAs(SimpleScalarProperties.instance());
-        assertThat(records.get(0).context()).isNotInstanceOf(software.amazon.smithy.java.server.core.ServerCall.class);
     }
 
     // ---- second review round
 
     /** An exchange whose termination result and arguments the test controls and records. */
-    private static final class ObservedExchange implements ServerExchange {
+    static class ObservedExchange implements ServerExchange {
         private final InProcessExchange delegate;
         private final boolean terminateResult;
         final List<String> events = new ArrayList<>();
@@ -672,6 +670,11 @@ class ServerPipelineTest {
         ObservedExchange(HttpRequest request, boolean terminateResult) {
             this.delegate = new InProcessExchange(request);
             this.terminateResult = terminateResult;
+        }
+
+        /** The response the pipeline committed, or null. */
+        HttpResponse delegateResponse() {
+            return delegate.response();
         }
 
         @Override
@@ -745,13 +748,15 @@ class ServerPipelineTest {
 
     @Test
     void aResponseThatWasNotWrittenIsReportedAsAFailure() {
-        var records = new ArrayList<RequestRecord>();
+        var records = new ArrayList<MetricsRecord>();
         var recorder = new Recorder();
-        var pipeline = pipeline(service(), b -> b.interceptors(recorder).addObserver(records::add));
+        var pipeline = pipeline(service(), b -> b.interceptors(recorder).addMetricsSink(records::add));
         var exchange = new ObservedExchange(scalars("x"), false);
         pipeline.handle(exchange);
-        assertThat(records.get(0).outcome()).isEqualTo(RequestOutcome.FRAMEWORK_FAILURE);
-        assertThat(records.get(0).error()).isInstanceOf(java.io.IOException.class);
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).property(ServerMetrics.OUTCOME)).isEqualTo(ServerMetrics.OUTCOME_FRAMEWORK_FAILURE);
+        assertThat(records.get(0).property(ServerMetrics.ERROR_TYPE)).isEqualTo("java.io.IOException");
+        assertThat(records.get(0).count(ServerMetrics.TRANSMIT_FAILURE)).isEqualTo(1);
         assertThat(recorder.completion.error()).isInstanceOf(java.io.IOException.class);
         assertThat(recorder.completion.responseComplete()).isFalse();
         // Completion is reported after termination, and the transport was asked to wait for the write.
@@ -763,6 +768,11 @@ class ServerPipelineTest {
         var unobserved = new ObservedExchange(scalars("x"), true);
         pipeline(service(), b -> b).handle(unobserved);
         assertThat(unobserved.events).containsExactly("respond", "terminate:false");
+
+        // A metrics sink is told how the request ended, so the end has to be known.
+        var metered = new ObservedExchange(scalars("x"), true);
+        pipeline(service(), b -> b.addMetricsSink(record -> {})).handle(metered);
+        assertThat(metered.events).containsExactly("respond", "terminate:true");
 
         // A concurrency limit counts a response that is still being written.
         var limited = new ObservedExchange(scalars("x"), true);
@@ -879,17 +889,22 @@ class ServerPipelineTest {
         var key = Context.<String>key("uncopyable", value -> {
             throw new IllegalStateException("cannot copy");
         });
-        var records = new ArrayList<RequestRecord>();
+        var records = new ArrayList<MetricsRecord>();
+        var recorder = new Recorder();
         var pipeline = pipeline(service((input, context) -> {
             context.attributes().put(key, "value");
             return SimpleScalarPropertiesOutput.builder().build();
-        }, (input, context) -> GreetingWithErrorsOutput.builder().build()), b -> b.addObserver(records::add));
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
+                b -> b.interceptors(recorder).addMetricsSink(records::add));
         var exchange = new ObservedExchange(scalars("x"), true);
         pipeline.handle(exchange);
         assertThat(exchange.events).containsExactly("respond", "terminate:true");
+        assertThat(recorder.completion.context().requestId()).isNotEmpty();
+        assertThat(recorder.completion.context().attributes().get(key)).isNull();
         assertThat(records).hasSize(1);
-        assertThat(records.get(0).outcome()).isEqualTo(RequestOutcome.SUCCESS);
-        assertThat(records.get(0).context().requestId()).isNotEmpty();
+        assertThat(records.get(0).property(ServerMetrics.OUTCOME)).isEqualTo(ServerMetrics.OUTCOME_SUCCESS);
+        assertThat(records.get(0).property(ServerMetrics.REQUEST_ID))
+                .isEqualTo(recorder.completion.context().requestId());
     }
 
     private static byte[] toBytes(ByteBuffer buffer) {
@@ -987,7 +1002,7 @@ class ServerPipelineTest {
         }
     }
 
-    private static Service authenticatedService(List<String> seenIdentities) {
+    static Service authenticatedService(List<String> seenIdentities) {
         return Service.builder(RpcV2Protocol.$SCHEMA, TypeRegistry.empty(), new GeneratedSchemaIndex())
                 .protocols(Rpcv2CborTrait.ID)
                 .operation(new Authenticated<>(SimpleScalarProperties.instance()), (input, context) -> {
@@ -997,7 +1012,7 @@ class ServerPipelineTest {
                 .build();
     }
 
-    private static Authenticator bearer() {
+    static Authenticator bearer() {
         return new Authenticator() {
             @Override
             public ShapeId schemeId() {
@@ -1018,7 +1033,7 @@ class ServerPipelineTest {
         };
     }
 
-    private static HttpRequest withAuthorization(HttpRequest request, String value) {
+    static HttpRequest withAuthorization(HttpRequest request, String value) {
         return request.toModifiableCopy().setHeader("authorization", value);
     }
 
@@ -1096,34 +1111,5 @@ class ServerPipelineTest {
         assertThat(first[0].statusCode()).isEqualTo(200);
         // The permit was released.
         assertThat(InProcessExchange.call(pipeline, greeting()).statusCode()).isEqualTo(200);
-    }
-
-    @Test
-    void observersGetOneRecordPerRequestClassifiedByTheErrorsModel() {
-        var records = new ArrayList<RequestRecord>();
-        var pipeline = pipeline(service((input, context) -> {
-            if ("boom".equals(input.getStringValue())) {
-                throw new IllegalStateException("boom");
-            }
-            return SimpleScalarPropertiesOutput.builder().build();
-        }, (input, context) -> {
-            throw InvalidGreeting.builder().message("bad").build();
-        }), b -> b.addObserver(records::add));
-
-        InProcessExchange.call(pipeline, scalars("ok"));
-        InProcessExchange.call(pipeline, greeting());
-        InProcessExchange.call(pipeline, scalars("boom"));
-        InProcessExchange.call(pipeline, request("Nope", ByteBuffer.allocate(0)));
-
-        assertThat(records).extracting(RequestRecord::outcome)
-                .containsExactly(
-                        RequestOutcome.SUCCESS,
-                        RequestOutcome.CLIENT_ERROR,
-                        RequestOutcome.FRAMEWORK_FAILURE,
-                        RequestOutcome.CLIENT_ERROR);
-        assertThat(records).extracting(RequestRecord::statusCode).containsExactly(200, 400, 500, 404);
-        assertThat(records.get(0).operation()).isSameAs(SimpleScalarProperties.instance());
-        assertThat(records.get(0).totalNanos()).isPositive();
-        assertThat(records.get(3).operation()).isNull();
     }
 }

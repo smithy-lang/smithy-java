@@ -29,6 +29,7 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -56,8 +57,12 @@ import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.http.client.connection.HttpVersionPolicy;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.metrics.Metric;
+import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.Server;
+import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.java.server.core.InProcessExchange;
 import software.amazon.smithy.java.server.core.ServerPipeline;
@@ -333,6 +338,79 @@ class EventStreamTest {
             assertThat(response.httpVersion()).isEqualTo(HttpVersion.HTTP_2);
             // Each reply is read before the next event is sent: the two directions are open together.
             converse(toServer, call.output(response).getStream());
+        } finally {
+            server.shutdown().get(20, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void theMetricsRecordOfAnEventStreamClosesWhenTheStreamEndsOverHttp2() throws Exception {
+        var delivered = new LinkedBlockingQueue<MetricsRecord>();
+        // Like DUPLEX, and the thread that writes the events also counts them in the request's record.
+        OperationHandler<DuplexStreamInput, DuplexStreamOutput> counting = (input, context) -> {
+            EventStream<aws.protocoltests.restjson.model.EventStream> output = EventStream.newWriter();
+            var metrics = context.metrics();
+            Thread.startVirtualThread(() -> {
+                try (var writer = output.asWriter()) {
+                    for (var event : input.getStream().asReader()) {
+                        metrics.addCount("EventsAnswered", 1);
+                        writer.write(text(text(event).toUpperCase()));
+                    }
+                }
+            });
+            return DuplexStreamOutput.builder().stream(output).build();
+        };
+        var generated = service(RestJson1Trait.ID);
+        var service = Service.builder(generated.schema(), generated.typeRegistry(), generated.schemaIndex())
+                .protocols(RestJson1Trait.ID)
+                .operation(DuplexStream.instance(), counting)
+                .build();
+        var server = Server.builder()
+                .engine("smithy")
+                .addService(service)
+                .disableAuthentication()
+                .addMetricsSink(delivered::add)
+                .tls(serverTls)
+                .listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
+                .build();
+        server.start();
+        try (var client = software.amazon.smithy.java.http.client.HttpClient.builder()
+                .sslContext(clientTls)
+                .httpVersionPolicy(HttpVersionPolicy.ENFORCE_HTTP_2)
+                .build()) {
+            String base = "https://localhost:" + server.localAddresses().get(0).getPort();
+            EventStream<aws.protocoltests.restjson.model.EventStream> toServer = EventStream.newWriter();
+            var call = call(
+                    new RestJsonClientProtocol(SERVICE_ID),
+                    DuplexStream.instance(),
+                    DuplexStreamInput.builder().stream(toServer).build(),
+                    base);
+            var response = client.send(call.request());
+            var writer = toServer.asWriter();
+            var reader = call.output(response).getStream().asReader();
+            for (String word : List.of("one", "two", "three")) {
+                writer.write(text(word));
+                assertThat(text(reader.read())).isEqualTo(word.toUpperCase());
+                // The handler returned before the first event; the response is not over, so neither is the record.
+                assertThat(delivered).isEmpty();
+            }
+            writer.close();
+            assertThat(reader.read()).isNull();
+
+            var record = delivered.poll(10, TimeUnit.SECONDS);
+            assertThat(record).isNotNull();
+            assertThat(record.isOpen()).isFalse();
+            assertThat(record.find(Metric.Count.class, "EventsAnswered"))
+                    .isEqualTo(new Metric.Count("EventsAnswered", 3, 3, MetricUnit.ONE));
+            assertThat(record.property(ServerMetrics.OPERATION)).isEqualTo("DuplexStream");
+            assertThat(record.property(ServerMetrics.OUTCOME)).isEqualTo(ServerMetrics.OUTCOME_SUCCESS);
+            assertThat(record.property(ServerMetrics.STATUS_CODE)).isEqualTo("200");
+            assertThat(record.count(ServerMetrics.TRANSMIT_FAILURE)).isZero();
+            assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).startsWith("127.0.0.1:");
+            // The life of the stream is transmit time; the handler only started it.
+            assertThat(record.time(ServerMetrics.TRANSMIT_TIME)).isGreaterThan(record.time(ServerMetrics.HANDLER_TIME));
+            assertThat(record.find(Metric.Count.class, ServerMetrics.RESPONSE_BODY_BYTES)).isNull();
+            assertThat(delivered).isEmpty();
         } finally {
             server.shutdown().get(20, TimeUnit.SECONDS);
         }

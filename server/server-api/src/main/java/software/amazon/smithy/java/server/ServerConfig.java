@@ -10,11 +10,11 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import javax.net.ssl.SSLContext;
+import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
-import software.amazon.smithy.java.server.observe.RequestObserver;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -22,7 +22,7 @@ import software.amazon.smithy.model.shapes.ShapeId;
  *
  * @param services the services to host
  * @param interceptors interceptors with their scopes, in registration order
- * @param observers request observers
+ * @param metricsSinks where each request's metrics record goes when the request ends; empty for no metrics
  * @param authenticators authenticators by scheme
  * @param authenticationDisabled whether operations with auth schemes may run without an authenticator
  * @param authorizer the authorizer, or null
@@ -41,7 +41,7 @@ import software.amazon.smithy.model.shapes.ShapeId;
 public record ServerConfig(
         List<Service> services,
         List<ScopedInterceptor> interceptors,
-        List<RequestObserver> observers,
+        List<MetricsSink> metricsSinks,
         List<Authenticator> authenticators,
         boolean authenticationDisabled,
         Authorizer authorizer,
@@ -63,7 +63,7 @@ public record ServerConfig(
     public ServerConfig {
         services = List.copyOf(services);
         interceptors = List.copyOf(interceptors);
-        observers = List.copyOf(observers);
+        metricsSinks = List.copyOf(metricsSinks);
         authenticators = List.copyOf(authenticators);
         additionalProtocols = Set.copyOf(additionalProtocols);
         listeners = List.copyOf(listeners);

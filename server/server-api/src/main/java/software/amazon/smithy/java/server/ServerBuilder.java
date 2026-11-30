@@ -16,11 +16,11 @@ import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
 import javax.net.ssl.SSLContext;
+import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
-import software.amazon.smithy.java.server.observe.RequestObserver;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -33,7 +33,7 @@ public final class ServerBuilder {
 
     private final List<Service> services = new ArrayList<>();
     private final List<ServerConfig.ScopedInterceptor> interceptors = new ArrayList<>();
-    private final List<RequestObserver> observers = new ArrayList<>();
+    private final List<MetricsSink> metricsSinks = new ArrayList<>();
     private final List<Authenticator> authenticators = new ArrayList<>();
     private boolean authenticationDisabled;
     private Authorizer authorizer;
@@ -79,8 +79,16 @@ public final class ServerBuilder {
         return this;
     }
 
-    public ServerBuilder addObserver(RequestObserver observer) {
-        observers.add(Objects.requireNonNull(observer, "observer"));
+    /**
+     * Adds a sink for metrics. Every request then has a {@link software.amazon.smithy.java.metrics.MetricsRecord},
+     * reachable through {@link RequestContext#metrics()}, which the server and the application write to and which
+     * is handed to each sink when the request ends. Records the application makes with {@code newChild()} go to
+     * the same sinks. Access logs, metrics and tracing are built on this.
+     *
+     * <p>Without a sink nothing is measured or recorded.
+     */
+    public ServerBuilder addMetricsSink(MetricsSink sink) {
+        metricsSinks.add(Objects.requireNonNull(sink, "sink"));
         return this;
     }
 
@@ -219,7 +227,7 @@ public final class ServerBuilder {
         return new ServerConfig(
                 services,
                 interceptors,
-                observers,
+                metricsSinks,
                 authenticators,
                 authenticationDisabled,
                 authorizer,

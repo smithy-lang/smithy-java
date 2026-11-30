@@ -21,6 +21,10 @@ import software.amazon.smithy.java.server.ConnectionInfo;
  * <pre>{@code
  * HttpResponse response = InProcessExchange.call(pipeline, request);
  * }</pre>
+ *
+ * <p>A streamed response body is handed to the caller unread, unlike on a network engine, which writes it out
+ * before the exchange ends. So here the exchange ends, the completion hooks run and the request's metrics record
+ * is closed when the response is handed over, before the caller has read any of the stream.
  */
 public final class InProcessExchange implements ServerExchange {
 

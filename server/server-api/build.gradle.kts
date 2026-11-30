@@ -10,6 +10,7 @@ extra["moduleName"] = "software.amazon.smithy.java.server.api"
 dependencies {
     api(project(":core"))
     api(project(":context"))
+    api(project(":metrics"))
     api(project(":auth-api"))
     implementation(project(":logging"))
 }

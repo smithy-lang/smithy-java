@@ -33,6 +33,10 @@ public final class OperationPlan<I extends SerializableStruct, O extends Seriali
     final boolean cors;
     private final boolean streamingInput;
     private final boolean streamingOutput;
+    /** Names for the request's metrics, made once here and not per request. */
+    final String serviceName;
+    final String operationName;
+    final String protocolName;
     ServerProtocol protocol;
     private Object protocolData;
 
@@ -54,6 +58,10 @@ public final class OperationPlan<I extends SerializableStruct, O extends Seriali
         this.cors = cors;
         this.streamingInput = apiOperation.inputStreamMember() != null;
         this.streamingOutput = apiOperation.outputStreamMember() != null;
+        var serviceSchema = operation.getOwningService().schema();
+        this.serviceName = serviceSchema == null ? null : serviceSchema.id().toString();
+        this.operationName = apiOperation.schema().id().getName();
+        this.protocolName = protocolId.toString();
     }
 
     public Operation<I, O> operation() {
