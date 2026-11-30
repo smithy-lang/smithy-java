@@ -72,6 +72,8 @@ java -Xbatch -jar benchmarks/server-benchmarks/build/libs/smithy-java-server-ben
 | `--pool N` | `2048` | Open loop: connections in the pool |
 | `--generator-threads N` | `16` | Open loop: generator threads, each owning an equal share of the pool |
 | `--self-check` | off | Open loop: first run the generator against a server that does no work |
+| `--log-generator-jvm` | off | Print the generator JVM's safepoints, collections, deoptimizations and compilations, where each of its passes over 5 ms spent its time, and the stack of a thread stuck in a pass for 3 ms |
+| `--generator-jvm-flag FLAG` | none | Add a flag to the generator JVM's, for experiments; repeatable; recorded in the results |
 | `--propose-rates FILE` | none | Write a proposed rate table from a closed-loop result to `--output` and exit |
 | `--concurrency LEVELS` | `1,256` | Closed loop: connection counts |
 | `--server-cores N` | `16` | Physical cores the server is pinned to on Linux |
@@ -214,6 +216,16 @@ offer the rate again on a new schedule; settle for 1 to 10 s, until at the end o
 mark a 10 s window; follow every arrival scheduled in it to its outcome, also after it closes
 ```
 
+**Practice windows.** At every mark during warmup and settling the generator also marks a window of half a
+second whose results nobody reads. Its threads run the same loop with and without a window, and the JIT compiles
+that loop on what it has seen: without practice, everything that only happens in a window (the bookkeeping when
+one is adopted, opens and closes, and also ordinary things while one is active, such as queueing an arrival that
+finds no idle connection) would be compiled as if it never happened. The first time a thread did any of it, it
+left its compiled code and ran slowly until the code was compiled again: on m7i.metal-24xl a millisecond or two
+on every thread at the opening of the measured window, or on half of them the first time their pools ran dry,
+which exceeded the generator's tolerances and invalidated the point. With practice windows that happens in the
+first second of warmup.
+
 Warmup slices are the intervals between evenly spaced marks on the running load. A mark waits for
 nothing, so the slices have no gaps. The load stops for the collection because a full collection
 under load would start the window with a backlog; **every result is therefore a window that follows
@@ -286,8 +298,11 @@ collects between windows while no load is offered. `generator.gc_count` is the g
 collections from shortly before a window opens until just after it closes (read outside the edges,
 so one at an edge is never missed and one just outside can be counted) and should be 0; a window with one stays invalid through the
 tolerances. `generator.stalls` lists every loop gap over 1 ms with the wall-clock time it began, and
-`--log-generator-jvm` adds the generator JVM's safepoints and collections to the run's output, to set
-one against the other. The generator's JVM flags are recorded in `metadata.load_generator_jvm_flags`.
+`--log-generator-jvm` adds the generator JVM's safepoints, collections, deoptimizations and compilations
+to the run's output, each with its wall-clock time, to set one against the other. A stall need not be a pause:
+a thread that leaves its compiled code is not stopped and shows in no safepoint. So the same option also prints,
+for every pass over the sockets that took more than 5 ms, how its time divides between reading, dispatching,
+the sweep and the top of the loop, and the stack of any thread that has been in one pass for 3 ms. The generator's JVM flags are recorded in `metadata.load_generator_jvm_flags`.
 
 These are declared tolerances on percentiles, not hard maxima and not proof of an undistorted
 arrival stream. A result inside them can carry that much generator time in its latencies, and more

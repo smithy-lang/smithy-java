@@ -399,6 +399,7 @@ public final class ServerBenchmark {
         if (options.logGeneratorJvm()) {
             flags.addAll(LoadGeneratorClient.JVM_LOG_FLAGS);
         }
+        flags.addAll(options.generatorJvmFlags());
         return flags;
     }
 

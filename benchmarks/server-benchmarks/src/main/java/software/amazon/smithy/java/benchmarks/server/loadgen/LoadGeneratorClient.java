@@ -59,10 +59,14 @@ public final class LoadGeneratorClient implements AutoCloseable {
             "-XX:+AlwaysPreTouch");
 
     /**
-     * Adds the generator JVM's safepoints and collections to its output, each with the wall-clock time in
-     * milliseconds and the JVM's uptime in nanoseconds. For finding what stopped the generator's threads.
+     * Adds the generator JVM's safepoints, collections, deoptimizations and compilations to its output, each
+     * with the wall-clock time in milliseconds and the JVM's uptime in nanoseconds. For finding what stopped or
+     * slowed the generator's threads: a deoptimization stops nothing, and shows in no safepoint, but sends a
+     * thread back to the interpreter until its code is compiled again.
      */
-    public static final List<String> JVM_LOG_FLAGS = List.of("-Xlog:safepoint,gc:stdout:tm,un,tags");
+    public static final List<String> JVM_LOG_FLAGS = List.of(
+            "-Xlog:safepoint,gc,deoptimization=debug,jit+compilation=debug:stdout:tm,un,tags",
+            "-Dsmithy.bench.generator.traceStalls=true");
 
     public static final String RATE_DESCRIPTION =
             "Replay client in a child JVM speaking the run's mode, open loop: a few threads, "

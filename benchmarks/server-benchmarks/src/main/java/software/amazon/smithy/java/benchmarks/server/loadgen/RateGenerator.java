@@ -20,9 +20,11 @@ import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -68,6 +70,8 @@ public final class RateGenerator implements Closeable {
     private static final long LEAD_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
     private static final long SPIN_NANOS = TimeUnit.MICROSECONDS.toNanos(200);
     private static final long TICK_NANOS = TimeUnit.MILLISECONDS.toNanos(5);
+    /** How long a practice window is. Shorter than a warmup slice, so it closes and reports before the next. */
+    private static final long PRACTICE_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
     private static final int READ_BUFFER = 64 * 1024;
     /** The most one thread reads in one pass over its connections before it looks at due arrivals again. */
     static final long DEFAULT_POLL_BYTE_BUDGET = 8L * 1024 * 1024;
@@ -84,6 +88,58 @@ public final class RateGenerator implements Closeable {
     /** Connected, and setting the connection up: the TLS handshake, then the HTTP/2 preface and settings. */
     private static final int OPENING = 4;
     private static final int RESOLVED = 4;
+
+    /**
+     * Prints where every pass over the sockets longer than 5 ms spent its time, and the stack of a thread whose
+     * pass has lasted 3 ms. For finding a stall's cause; {@code --log-generator-jvm} turns it on.
+     */
+    private static final boolean TRACE_STALLS = Boolean.getBoolean("smithy.bench.generator.traceStalls");
+    private static final long TRACE_STALL_NANOS = TimeUnit.MILLISECONDS.toNanos(5);
+
+    /**
+     * For -Dsmithy.bench.generator.traceStalls: a thread that looks at each generator thread every half
+     * millisecond and prints its stack when its pass over the sockets has lasted more than 3 ms.
+     */
+    private static final Set<Shard> WATCHED = ConcurrentHashMap.newKeySet();
+    private static Thread watchdog;
+
+    private static synchronized void watch(Shard shard) {
+        WATCHED.add(shard);
+        if (watchdog == null) {
+            watchdog = new Thread(() -> {
+                var dumped = new HashMap<Shard, Long>();
+                while (true) {
+                    LockSupport.parkNanos(500_000);
+                    long now = System.nanoTime();
+                    for (Shard watched : WATCHED) {
+                        Thread thread = watched.thread;
+                        long started = watched.pollStartNanos;
+                        if (thread == null || !thread.isAlive()) {
+                            WATCHED.remove(watched);
+                            continue;
+                        }
+                        if (now - started > 3_000_000 && !Long.valueOf(started).equals(dumped.get(watched))) {
+                            dumped.put(watched, started);
+                            Thread.State state = thread.getState();
+                            long before = System.nanoTime();
+                            StackTraceElement[] stack = thread.getStackTrace();
+                            long after = System.nanoTime();
+                            var text = new StringBuilder("rategen-" + watched.index + " in a pass for "
+                                    + (before - started) / 1_000 + " us, state " + state + ", stack taken in "
+                                    + (after - before) / 1_000 + " us at epoch us " + LoadGenerator.epochMicros()
+                                    + ":");
+                            for (int i = 0; i < Math.min(stack.length, 14); i++) {
+                                text.append(" | ").append(stack[i]);
+                            }
+                            System.out.println(text);
+                        }
+                    }
+                }
+            }, "rategen-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
+        }
+    }
 
     private static final int COMPLETED = 0;
     private static final int FAILED = 1;
@@ -375,9 +431,10 @@ public final class RateGenerator implements Closeable {
         if (!running) {
             return;
         }
-        if (window != null) {
+        if (window != null && !window.practice) {
             throw new IllegalStateException("A window is open");
         }
+        window = null;
         offering = false;
         long deadline = System.nanoTime() + timeoutNanos + TimeUnit.SECONDS.toNanos(10);
         boolean stopped = joinShards(deadline);
@@ -404,6 +461,7 @@ public final class RateGenerator implements Closeable {
         listener.edge(epochMicrosAt(target));
         hasEdge = true;
         lastEdgeNanos = target;
+        markPracticeWindow();
         var progress = new Progress();
         for (Shard shard : shards) {
             progress.arrivals += shard.publishedArrivals;
@@ -504,6 +562,27 @@ public final class RateGenerator implements Closeable {
             abort();
         }
         return result;
+    }
+
+    /**
+     * Marks a window whose results nobody reads, so that the threads run, before the measured window, the code
+     * they run in it.
+     *
+     * <p>Without this, load before a window runs with no window marked, and the JIT compiles the threads' loop on
+     * that evidence: whatever only happens in a window is compiled as if it never happened. That is the
+     * bookkeeping when a window is adopted, opens and closes, but also ordinary things while one is active, such
+     * as queueing an arrival that finds no idle connection. The first time a thread does any of them it leaves
+     * its compiled code and runs slowly until the code is compiled again. On m7i.metal-24xl that was a millisecond
+     * or two of every thread at the opening of a measured window, or of half of them the first time their pools
+     * ran dry, which was enough to exceed the generator's own tolerances and invalidate the point.
+     *
+     * <p>One is marked at every edge, which the harness calls about once a second throughout warmup and settling,
+     * so the threads go through many whole windows before the one that counts.
+     */
+    private void markPracticeWindow() {
+        long open = System.nanoTime() + LEAD_NANOS;
+        long close = open + PRACTICE_NANOS;
+        window = new Window(open, close, sequenceAtOrAfter(open), sequenceAtOrAfter(close), shards.length, true);
     }
 
     private String stopReason(Window marked, long planned, StopRule rule) {
@@ -776,9 +855,16 @@ public final class RateGenerator implements Closeable {
         final long end;
         /** Counted down by each thread when all its arrivals of the window have an outcome. */
         final CountDownLatch resolved;
+        /** True for a window marked only so that the threads run a window's code. Nobody reads its results. */
+        final boolean practice;
         volatile boolean stop;
 
         Window(long openNanos, long closeNanos, long first, long end, int threads) {
+            this(openNanos, closeNanos, first, end, threads, false);
+        }
+
+        Window(long openNanos, long closeNanos, long first, long end, int threads, boolean practice) {
+            this.practice = practice;
             this.openNanos = openNanos;
             this.closeNanos = closeNanos;
             this.first = first;
@@ -837,7 +923,9 @@ public final class RateGenerator implements Closeable {
             planned = scheduled = sent = completed = failed = timedOut = 0;
             unsentQueueFull = unsentExpired = cancelledWaiting = outstandingAtEnd = notOffered = 0;
             outstandingAtClose = waitingAtClose = resolved = misses = 0;
-            Arrays.fill(onTime, 0);
+            for (int i = 0; i < onTime.length; i++) {
+                onTime[i] = 0;
+            }
             latency.reset();
             service.reset();
             scheduleDelay.reset();
@@ -934,6 +1022,15 @@ public final class RateGenerator implements Closeable {
         int downCount;
         int connecting;
 
+        // For -Dsmithy.bench.generator.traceStalls: the pass in progress.
+        long traceAfterPoll;
+        long traceAfterDispatch;
+        long traceEnd;
+        long traceCompletions;
+        long traceArrivals;
+        boolean traceSwept;
+        boolean traceAdopted;
+
         long nextSequence;
         int active;
         long pollStartNanos;
@@ -985,6 +1082,9 @@ public final class RateGenerator implements Closeable {
         }
 
         void start() {
+            if (TRACE_STALLS) {
+                watch(this);
+            }
             nextSequence = index;
             arrivals = completions = late = lost = queued = 0;
             publish(null);
@@ -1036,6 +1136,7 @@ public final class RateGenerator implements Closeable {
                 Window marked = RateGenerator.this.window;
                 if (marked != window) {
                     adoptWindow(marked);
+                    traceAdopted = true;
                 }
                 if (window != null && window.stop && !reported) {
                     cancelWindow();
@@ -1047,6 +1148,24 @@ public final class RateGenerator implements Closeable {
                 // Receive first: reading is what frees connections for the arrivals that are due.
                 previousPollStartNanos = pollStartNanos;
                 pollStartNanos = System.nanoTime();
+                if (TRACE_STALLS && pollStartNanos - previousPollStartNanos > TRACE_STALL_NANOS) {
+                    // Where the pass that has just ended spent its time, and how much it did.
+                    System.out.println("rategen-" + index + " pass of "
+                            + (pollStartNanos - previousPollStartNanos) / 1_000 + " us ending at epoch us "
+                            + LoadGenerator.epochMicros() + ": poll "
+                            + (traceAfterPoll - previousPollStartNanos) / 1_000
+                            + " us, dispatch " + (traceAfterDispatch - traceAfterPoll) / 1_000
+                            + " us, sweep and checks " + (traceEnd - traceAfterDispatch) / 1_000
+                            + " us, top of loop " + (pollStartNanos - traceEnd) / 1_000
+                            + " us; completions " + (completions - traceCompletions)
+                            + ", arrivals " + (arrivals - traceArrivals) + ", swept " + traceSwept
+                            + ", adopted " + traceAdopted + ", waiting " + waitingCount + ", active " + active
+                            + ", window " + (window != null) + ", reported " + reported);
+                }
+                traceCompletions = completions;
+                traceArrivals = arrivals;
+                traceSwept = false;
+                traceAdopted = false;
                 if (window != null && !reported) {
                     atPollStart(pollStartNanos);
                 }
@@ -1054,6 +1173,9 @@ public final class RateGenerator implements Closeable {
                 inPoll = true;
                 selector.selectNow(this);
                 inPoll = false;
+                if (TRACE_STALLS) {
+                    traceAfterPoll = System.nanoTime();
+                }
                 // Every arrival still waiting now was waiting before this pass over the sockets and is waiting
                 // after it: the pool had no connection for it.
                 while (waitingCounted < waitingCount) {
@@ -1095,12 +1217,17 @@ public final class RateGenerator implements Closeable {
                 }
 
                 long now = System.nanoTime();
+                traceAfterDispatch = now;
                 if (now - lastSweep >= sweepNanos) {
                     sweep(now);
                     lastSweep = now;
+                    traceSwept = true;
                 }
                 if (window != null && !reported) {
                     checkWindow(now);
+                }
+                if (TRACE_STALLS) {
+                    traceEnd = System.nanoTime();
                 }
                 Thread.onSpinWait();
             }
@@ -1115,6 +1242,13 @@ public final class RateGenerator implements Closeable {
                 return;
             }
             stats.reset(System.nanoTime());
+            // A request in flight may belong to the window this one replaces, which can only be a practice
+            // window. Its outcome is nobody's now.
+            for (Conn conn : slots) {
+                if (conn != null) {
+                    conn.member = false;
+                }
+            }
             stats.planned = ownBelow(marked.end) - ownBelow(marked.first);
             // An arrival of the window that this thread has already passed was not followed.
             stats.adoptedLate = (nextSequence - index) / stride > ownBelow(marked.first);

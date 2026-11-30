@@ -89,6 +89,35 @@ class RateGeneratorTest {
     }
 
     @Test
+    void aWindowAfterPracticeWindowsCountsOnlyItsOwnArrivals() throws IOException {
+        generator.prepare(canned.address(), 16, 2, POST, 200, false, BODY);
+        generator.begin(2_000);
+        // Every edge marks a practice window. These come faster than a practice window lasts, so each replaces
+        // one that is still open with requests in flight, and the last is still open when the real one is marked.
+        for (int i = 0; i < 6; i++) {
+            generator.edge(millis(100), edgeEpochMicros -> {});
+        }
+
+        Result result = generator.window(millis(500), WindowListener.NONE, StopRule.NEVER);
+        generator.end();
+
+        assertThat(result.planned).isBetween(999L, 1_001L);
+        assertThat(result.scheduled).isEqualTo(result.planned);
+        assertThat(result.sent).isEqualTo(result.planned);
+        assertThat(result.completed).as("nothing of a practice window is counted").isEqualTo(result.planned);
+        assertThat(result.failed + result.timedOut + result.unsent() + result.outstandingAtEnd).isZero();
+        assertThat(result.conserved()).isTrue();
+        assertThat(result.latency.count()).isEqualTo(result.planned);
+        assertThat(result.scheduleDelay.count()).isEqualTo(result.planned);
+        assertThat(result.receiveGap.count()).isEqualTo(result.planned);
+
+        // Load can end while a practice window is open: it is nobody's to wait for.
+        generator.begin(1_000);
+        generator.edge(millis(50), edgeEpochMicros -> {});
+        generator.end();
+    }
+
+    @Test
     void theWindowOwnsAnExactRangeOfTheScheduleAtAnyRate() throws IOException {
         generator.prepare(canned.address(), 6, 3, POST, 200, false, BODY);
         generator.begin(333.3);

@@ -53,6 +53,7 @@ final class ServerBenchmarkOptions {
     private boolean selfCheck;
     private Path proposeRates;
     private boolean logGeneratorJvm;
+    private final List<String> generatorJvmFlags = new ArrayList<>();
     private List<String> points;
 
     private ServerBenchmarkOptions() {}
@@ -125,6 +126,7 @@ final class ServerBenchmarkOptions {
                 case "--generator-threads" -> options.generatorThreads = (int) positive(value(args, ++i, arg), arg);
                 case "--self-check" -> options.selfCheck = true;
                 case "--log-generator-jvm" -> options.logGeneratorJvm = true;
+                case "--generator-jvm-flag" -> options.generatorJvmFlags.add(value(args, ++i, arg));
                 case "--points" -> {
                     List<String> points = new ArrayList<>();
                     for (String point : value(args, ++i, arg).split(",")) {
@@ -248,6 +250,11 @@ final class ServerBenchmarkOptions {
 
     boolean selfCheck() {
         return selfCheck;
+    }
+
+    /** Flags added to the generator JVM's own, after them, for experiments. They are recorded in the results. */
+    List<String> generatorJvmFlags() {
+        return generatorJvmFlags;
     }
 
     /** True if the generator JVM logs its safepoints and collections to the run's output. */
@@ -403,6 +410,7 @@ final class ServerBenchmarkOptions {
                                                  selected cases at 1.5 times their highest rate
                   --points IDS                   Open loop: run only these points, as ids <case>@r<rate>, each a
                                                  rate the case has
+                  --generator-jvm-flag FLAG      Add a flag to the generator JVM's, for experiments; repeatable
                   --log-generator-jvm            Add the generator JVM's safepoints and collections, with
                                                  wall-clock times, to the run's output
                   --propose-rates FILE           Write a rate table proposed from a closed-loop result file to

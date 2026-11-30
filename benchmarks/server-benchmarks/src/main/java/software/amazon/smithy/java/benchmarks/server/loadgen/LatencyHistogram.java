@@ -8,7 +8,6 @@ package software.amazon.smithy.java.benchmarks.server.loadgen;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
-import java.util.Arrays;
 
 /**
  * A histogram of non-negative durations with a relative error below 1%, for latency percentiles.
@@ -27,6 +26,8 @@ public final class LatencyHistogram {
     /** Values of 2^(MAX_EXPONENT + 1) and above share the last bucket. In nanoseconds that is over two hours. */
     private static final int MAX_EXPONENT = 42;
     static final int BUCKETS = EXACT + (MAX_EXPONENT - SUB_BITS) * SUB_BUCKETS;
+
+    private static final long[] ZEROS = new long[BUCKETS];
 
     private final long[] counts = new long[BUCKETS];
     private long count;
@@ -68,8 +69,15 @@ public final class LatencyHistogram {
         max = Math.max(max, other.max);
     }
 
+    /**
+     * Clears the histogram. A copy, not a fill: {@code Arrays.fill} is a Java loop until it has been compiled, and
+     * the load generator's threads all reset their histograms at the same moment, when a window is marked. If
+     * that loop is still cold then, every thread runs it at once, each iteration updating the same profiling
+     * counters; on m7i.metal-24xl that took 7 to 40 ms and stopped all of them for as long. An array copy is the
+     * same fast code whether or not anything around it has been compiled.
+     */
     public void reset() {
-        Arrays.fill(counts, 0);
+        System.arraycopy(ZEROS, 0, counts, 0, BUCKETS);
         count = 0;
         sum = 0;
         max = 0;
