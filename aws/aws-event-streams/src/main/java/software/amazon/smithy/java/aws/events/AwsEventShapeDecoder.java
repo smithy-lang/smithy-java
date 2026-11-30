@@ -72,7 +72,7 @@ final class AwsEventShapeDecoder<E extends SerializableStruct, IR extends Serial
         };
     }
 
-    private ModeledException decodeModeledException(Message message) {
+    private RuntimeException decodeModeledException(Message message) {
         var exceptionType = expectHeader(message, ":exception-type").getString();
         var memberSchema = eventSchema.member(exceptionType);
         if (memberSchema == null) {
