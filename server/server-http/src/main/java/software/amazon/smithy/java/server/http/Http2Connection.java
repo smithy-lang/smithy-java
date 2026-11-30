@@ -110,7 +110,6 @@ final class Http2Connection {
     private static final int MAX_PRIORITY = 400;
 
     private static final long IDLE_CLAIMED = -1L;
-    private static final long NO_TABLE_CHANGE = -1L;
     /** How many frames one header block may be spread over. Its bytes are bounded separately. */
     private static final int MAX_HEADER_FRAGMENTS = 64;
 
@@ -158,11 +157,6 @@ final class Http2Connection {
     private final ByteBufferOutputStream headerBuffer = new ByteBufferOutputStream(256);
     private byte[] out = new byte[8 * 1024];
     private volatile int peerMaxFrameSize = MAX_FRAME_SIZE;
-    /**
-     * Header table sizes the peer has set and the encoder has not applied yet: the smallest in the high half, the
-     * latest in the low half. Both matter: a table that shrank and grew again has lost its entries.
-     */
-    private final AtomicLong pendingTableSizes = new AtomicLong(NO_TABLE_CHANGE);
     private final ConcurrentLinkedQueue<byte[]> control = new ConcurrentLinkedQueue<>();
     private final AtomicInteger queuedControl = new AtomicInteger();
     /** Parked while nothing is queued. */
@@ -572,6 +566,8 @@ final class Http2Connection {
             throw new ConnectionError(FRAME_SIZE_ERROR, "Malformed SETTINGS");
         }
         settingsFrames = counted(settingsFrames, MAX_SETTINGS, "SETTINGS");
+        // The acknowledgement, followed by the header table sizes this frame set, in order: see flushControlLocked.
+        byte[] ack = frame(TYPE_SETTINGS, FLAG_ACK, 0, 0);
         for (int p = payload; p < payload + length; p += 6) {
             int id = ((in[p] & 0xFF) << 8) | (in[p + 1] & 0xFF);
             int value = getInt(in, p + 2);
@@ -580,11 +576,8 @@ final class Http2Connection {
                     if (value < 0) {
                         throw new ConnectionError(PROTOCOL_ERROR, "Invalid header table size");
                     }
-                    // Applied by the next thread to encode a header block, which holds the write lock.
-                    int size = Math.min(value, 4096);
-                    pendingTableSizes.getAndUpdate(pending -> pending == NO_TABLE_CHANGE
-                            ? ((long) size << 32) | size
-                            : ((long) Math.min((int) (pending >>> 32), size) << 32) | size);
+                    ack = Arrays.copyOf(ack, ack.length + 4);
+                    putInt(ack, ack.length - 4, Math.min(value, 4096));
                 }
                 case SETTINGS_ENABLE_PUSH -> {
                     if (value != 0 && value != 1) {
@@ -626,7 +619,7 @@ final class Http2Connection {
                 }
             }
         }
-        sendControl(frame(TYPE_SETTINGS, FLAG_ACK, 0, 0));
+        sendControl(ack);
     }
 
     private void onWindowUpdate(int streamId, int payload, int length) throws IOException {
@@ -728,6 +721,8 @@ final class Http2Connection {
     private void resetLocked(Http2Stream stream, int code) throws IOException {
         stream.failure = new IOException("Stream reset: HTTP/2 error " + code);
         stream.resetSent = true;
+        // Before the reset is queued: see checkNotReset.
+        stream.resetQueued = true;
         stream.cancelledLocked();
         sendControl(reset(stream.id, code));
     }
@@ -818,6 +813,18 @@ final class Http2Connection {
         byte[] frame;
         while ((frame = control.poll()) != null) {
             queuedControl.decrementAndGet();
+            if (frame.length > FRAME_HEADER && frame[3] == TYPE_SETTINGS && (frame[4] & FLAG_ACK) != 0) {
+                // An acknowledgement of settings that changed the header table size. The sizes ride behind the
+                // frame so that the encoder takes them exactly when the acknowledgement is written, by the thread
+                // that writes it: a size update can then neither go out before the acknowledgement, which the
+                // peer would refuse, nor be missing from the first header block after it. Every size is applied
+                // in order; the encoder tells the peer the smallest and the last.
+                io.write(frame, 0, FRAME_HEADER);
+                for (int p = FRAME_HEADER; p < frame.length; p += 4) {
+                    encoder.setMaxTableSize(getInt(frame, p));
+                }
+                continue;
+            }
             io.write(frame, 0, frame.length);
         }
     }
@@ -841,17 +848,7 @@ final class Http2Connection {
         writeLock.lock();
         try {
             flushControlLocked();
-            long tableSizes = pendingTableSizes.getAndSet(NO_TABLE_CHANGE);
-            if (tableSizes != NO_TABLE_CHANGE) {
-                // The smallest size the peer set since the last block, then the size it settled on: the encoder
-                // evicts down to the first and tells the peer of both.
-                int smallest = (int) (tableSizes >>> 32);
-                int latest = (int) tableSizes;
-                if (smallest < latest) {
-                    encoder.setMaxTableSize(smallest);
-                }
-                encoder.setMaxTableSize(latest);
-            }
+            checkNotReset(stream, bodyLength);
             headerBuffer.reset();
             encoder.beginHeaderBlock(headerBuffer);
             encoder.encodeHeader(headerBuffer, ":status", statusText(status), false);
@@ -921,6 +918,7 @@ final class Http2Connection {
         writeLock.lock();
         try {
             flushControlLocked();
+            checkNotReset(stream, length);
             int max = peerMaxFrameSize;
             int p = 0;
             int remaining = length;
@@ -939,6 +937,32 @@ final class Http2Connection {
         } finally {
             writeLock.unlock();
         }
+    }
+
+    /**
+     * Refuses to write a response frame for a stream this server has reset. Called with the write lock held, after
+     * the queued frames have been written: a reset is queued only after the stream is marked, so if the reset has
+     * gone out the mark is visible here, and if it has not, it goes out after the frame about to be written. A
+     * frame after the reset would be an error the peer may end the whole connection for.
+     *
+     * @param reserved send window taken for the frame, which is given back
+     */
+    private void checkNotReset(Http2Stream stream, int reserved) throws IOException {
+        if (!stream.resetQueued) {
+            return;
+        }
+        if (reserved > 0) {
+            lock.lock();
+            try {
+                connectionSendWindow += reserved;
+                for (Http2Stream other : streams.values()) {
+                    other.changed.signalAll();
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+        throw new IOException("Stream reset");
     }
 
     private int ensureOut(int p, int extra) {

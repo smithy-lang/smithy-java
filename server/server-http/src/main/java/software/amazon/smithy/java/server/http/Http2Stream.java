@@ -64,6 +64,8 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
     private int unacknowledged;
     long sendWindow;
 
+    /** Set before this server queues a reset of the stream. No response frame is written after it. */
+    volatile boolean resetQueued;
     /** Set when the exchange is over: a body stream that some thread still holds reads nothing more. */
     private boolean ended;
     /** The thread reading the response body from its source, which is interrupted if the stream is cancelled. */
@@ -309,8 +311,23 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
                     // an ordinary field
                 }
             }
+            String value = fields.get(i + 1);
+            int length = value.length();
+            if (length > 0 && (isBlank(value.charAt(0)) || isBlank(value.charAt(length - 1)))) {
+                return false;
+            }
+            for (int c = 0; c < length; c++) {
+                char ch = value.charAt(c);
+                if (ch == 0 || ch == '\r' || ch == '\n') {
+                    return false;
+                }
+            }
         }
         return true;
+    }
+
+    private static boolean isBlank(char c) {
+        return c == ' ' || c == '\t';
     }
 
     /**

@@ -624,6 +624,32 @@ class Http2ConnectionTest {
     }
 
     @Test
+    void aHeaderTableSizeChangeIsAnnouncedInTheFirstBlockAfterItsAcknowledgement() throws Exception {
+        start(ECHO);
+        var client = new Client(true);
+        client.await(f -> f.type == SETTINGS && (f.flags & 0x1) != 0);
+        client.frame(SETTINGS, 0, 0, setting(0x1, 0));
+        client.decoder.setMaxTableSize(0);
+        client.post(1, true);
+        // In the order the server wrote them: the acknowledgement, then a block that opens with the new size.
+        Frame first = client.await(f -> f.type == HEADERS || (f.type == SETTINGS && (f.flags & 0x1) != 0));
+        assertThat(first.type).isEqualTo(SETTINGS);
+        Frame head = client.await(f -> f.type == HEADERS && f.stream == 1);
+        assertThat(head.payload[0] & 0xFF).isEqualTo(0x20);
+        client.await(f -> f.type == DATA && f.stream == 1 && (f.flags & 0x1) != 0);
+
+        // Raised again: a decoder that still held the old limit when the block arrived would refuse it.
+        client.frame(SETTINGS, 0, 0, setting(0x1, 4096));
+        client.post(3, true);
+        first = client.await(f -> f.type == HEADERS || (f.type == SETTINGS && (f.flags & 0x1) != 0));
+        assertThat(first.type).isEqualTo(SETTINGS);
+        client.decoder.setMaxTableSize(4096);
+        head = client.await(f -> f.type == HEADERS && f.stream == 3);
+        assertThat(head.payload[0] & 0xE0).isEqualTo(0x20);
+        assertThat(head.fields).containsSequence(":status", "200");
+    }
+
+    @Test
     void malformedTrailersAndAHostThatContradictsTheAuthorityResetTheStream() throws Exception {
         start(ECHO);
         var client = new Client(true);
@@ -635,15 +661,19 @@ class Http2ConnectionTest {
         client.frame(HEADERS, 0x4 | 0x1, 3, client.block("connection", "close"));
         assertThat(client.await(f -> f.type == RST_STREAM && f.stream == 3).errorCode())
                 .isEqualTo(Http2Connection.PROTOCOL_ERROR);
-        // ":authority" is "h" in every request this client sends.
-        client.post(5, true, "host", "elsewhere");
+        client.post(5, false);
+        client.frame(HEADERS, 0x4 | 0x1, 5, client.block("x-checksum", "1\r\nx-injected: 2"));
         assertThat(client.await(f -> f.type == RST_STREAM && f.stream == 5).errorCode())
                 .isEqualTo(Http2Connection.PROTOCOL_ERROR);
+        // ":authority" is "h" in every request this client sends.
+        client.post(7, true, "host", "elsewhere");
+        assertThat(client.await(f -> f.type == RST_STREAM && f.stream == 7).errorCode())
+                .isEqualTo(Http2Connection.PROTOCOL_ERROR);
         // A Host that agrees is fine, and so are well-formed trailers.
-        client.post(7, false, "host", "h");
-        client.data(7, false, "ok".getBytes(StandardCharsets.UTF_8));
-        client.frame(HEADERS, 0x4 | 0x1, 7, client.block("x-checksum", "1"));
-        assertThat(client.response(7)).isEqualTo("200 POST /p|h|ok");
+        client.post(11, false, "host", "h");
+        client.data(11, false, "ok".getBytes(StandardCharsets.UTF_8));
+        client.frame(HEADERS, 0x4 | 0x1, 11, client.block("x-checksum", "1"));
+        assertThat(client.response(11)).isEqualTo("200 POST /p|h|ok");
     }
 
     @Test
