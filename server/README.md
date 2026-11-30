@@ -45,7 +45,7 @@ detail.
 |---|---|
 | `server-api` | What generated code and applications use: `Service`, `OperationHandler`, `RequestContext`, `Server`, `ServerInterceptor`, authentication and observer interfaces. |
 | `server-core` | The request pipeline, the `ServerExchange` seam between the pipeline and an engine, the `ServerProtocol` SPI and an in-process transport. |
-| `server-http` | The built-in engine (`smithy`): HTTP/1.1 with blocking I/O on virtual threads. The default. |
+| `server-http` | The built-in engine (`smithy`): HTTP/1.1 with blocking I/O on virtual threads. The default. On Linux it uses epoll sockets shared with the HTTP client (`http-epoll`); elsewhere, JDK sockets. |
 | `server-netty` | The same pipeline on Netty (`netty`). Select it with `Server.builder().engine("netty")`. |
 | `server-rpcv2-cbor`, `server-rpcv2-json`, `aws-server-restjson` | Protocols. |
 | `server-proxy` | A service that forwards calls to another endpoint. |
@@ -92,6 +92,23 @@ On by default: 16 KB for the request line and headers, 8 MB for a buffered reque
 timeout, a 30 second read timeout for a request that has started to arrive, and a cap on open connections. All
 are settings on `Server.builder()`. Shutdown stops accepting, lets requests in flight finish within
 `shutdownGracePeriod`, then closes what is left.
+
+## The built-in engine
+
+Each connection runs on its own virtual thread, which reads a request, runs the pipeline and the handler, and
+writes the response, with no hand-off to another thread.
+
+On Linux the engine registers each socket once with its own epoll poller threads, which unpark the connection's
+thread directly. Elsewhere it uses JDK sockets, and blocked threads are woken by the JDK's poller. Two system
+properties change this:
+
+| Property | Default | Meaning |
+|---|---|---|
+| `smithy.java.server.http.transport` | `auto` | `jdk` forces JDK sockets; `epoll` fails at start if epoll is not available. |
+| `smithy.java.server.http.epollShards` | `2` | Number of epoll poller threads. More did not raise throughput when measured, and made p99 worse. |
+
+Timeouts are enforced by a sweeper once a second rather than by a timer per read, so they are accurate to about
+a second.
 
 ## Testing without sockets
 

@@ -37,6 +37,7 @@ final class HttpServer implements Server {
     private static final AtomicInteger IDS = new AtomicInteger();
     private static final long TICK_MILLIS = 1000;
     private static final int BACKLOG = 1024;
+    private static final int DEFAULT_SHARDS = 2;
     private static final long CLOSE_WAIT_NANOS = 5_000_000_000L;
     static final String TRANSPORT_PROPERTY = "smithy.java.server.http.transport";
     static final String SHARDS_PROPERTY = "smithy.java.server.http.epollShards";
@@ -178,9 +179,9 @@ final class HttpServer implements Server {
     }
 
     /**
-     * Poller threads: an eighth of the processors, between 1 and 4, unless set by system property. Measured on a
-     * 32-processor server at 256 connections, throughput and CPU per request did not depend on the count, and p99
-     * got worse with more pollers (16 worse than 8, 8 worse than 4).
+     * Poller threads: 2 unless set by system property, the same as the HTTP client's runtime. Measured on a
+     * 32-processor server with 256 connections at up to 1.9 million requests a second, throughput and CPU per
+     * request did not depend on the count, and p99 improved each time it was halved from 16 to 2.
      */
     private static int epollShards() {
         Integer configured = Integer.getInteger(SHARDS_PROPERTY);
@@ -190,7 +191,7 @@ final class HttpServer implements Server {
             }
             return configured;
         }
-        return Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 8));
+        return DEFAULT_SHARDS;
     }
 
     /**
