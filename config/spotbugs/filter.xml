@@ -224,4 +224,9 @@
         <Bug pattern="WA_AWAIT_NOT_IN_LOOP"/>
     </Match>
 
+    <!-- The disabled record is one shared instance on purpose; nothing can be written to it. -->
+    <Match>
+        <Bug pattern="MS_EXPOSE_REP"/>
+        <Class name="software.amazon.smithy.java.metrics.MetricsRecord"/>
+    </Match>
 </FindBugsFilter>
