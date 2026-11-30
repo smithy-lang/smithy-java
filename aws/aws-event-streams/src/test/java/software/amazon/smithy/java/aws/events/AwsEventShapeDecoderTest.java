@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
@@ -132,10 +133,11 @@ class AwsEventShapeDecoderTest {
     public void testDecodeStringMember() {
         // Arrange
         var headers = HeadersBuilder.forEvent()
-                .contentType("text/json")
+                .contentType("text/plain")
                 .eventType("stringMember")
                 .build();
-        var message = new Message(headers, "\"hello world!\"".getBytes(StandardCharsets.UTF_8));
+        // A string payload is the text itself, as the encoder writes it: not a quoted JSON string.
+        var message = new Message(headers, "hello world!".getBytes(StandardCharsets.UTF_8));
         var frame = new AwsEventFrame(message);
 
         // Act
@@ -149,6 +151,22 @@ class AwsEventShapeDecoderTest {
                 .stringMember(StringEvent.builder().payload("hello world!").build())
                 .build();
         assertEquals(expected, actual);
+    }
+
+    @Test
+    public void testDecodeBlobMember() {
+        var headers = HeadersBuilder.forEvent()
+                .contentType("application/octet-stream")
+                .eventType("blobMember")
+                .build();
+        byte[] bytes = {0, 1, 2, (byte) 0xff};
+        var frame = new AwsEventFrame(new Message(headers, bytes));
+
+        var struct = createDecoder(TestOperation.instance()).decode(frame);
+
+        assertInstanceOf(TestEventStream.BlobMemberMember.class, struct);
+        var blob = ((TestEventStream.BlobMemberMember) struct).blobMember().getPayload();
+        assertEquals(ByteBuffer.wrap(bytes), blob);
     }
 
     @Test

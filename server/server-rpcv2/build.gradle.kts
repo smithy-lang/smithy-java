@@ -10,4 +10,6 @@ extra["moduleName"] = "software.amazon.smithy.java.server.rpcv2"
 dependencies {
     api(project(":server:server-api"))
     api(project(":server:server-core"))
+    implementation(project(":aws:aws-event-streams"))
+    implementation(project(":io"))
 }

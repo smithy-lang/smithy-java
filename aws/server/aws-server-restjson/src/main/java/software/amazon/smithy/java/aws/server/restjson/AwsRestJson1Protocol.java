@@ -10,6 +10,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import software.amazon.smithy.aws.traits.protocols.RestJson1Trait;
+import software.amazon.smithy.java.aws.events.AwsEventDecoderFactory;
+import software.amazon.smithy.java.aws.events.AwsEventEncoderFactory;
 import software.amazon.smithy.java.aws.server.restjson.router.UriMatcherMap;
 import software.amazon.smithy.java.aws.server.restjson.router.UriMatcherMapBuilder;
 import software.amazon.smithy.java.aws.server.restjson.router.UriPattern;
@@ -20,6 +22,9 @@ import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.schema.TraitKey;
 import software.amazon.smithy.java.core.serde.Codec;
 import software.amazon.smithy.java.core.serde.SerializationException;
+import software.amazon.smithy.java.core.serde.event.EventEncoderFactory;
+import software.amazon.smithy.java.core.serde.event.EventStreamingException;
+import software.amazon.smithy.java.core.serde.event.Frame;
 import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.binding.HttpBinding;
@@ -80,6 +85,21 @@ final class AwsRestJson1Protocol implements ServerProtocol {
         return RestJson1Trait.ID;
     }
 
+    // The binding serializer is typed for frames in general; the frames here are AWS event stream frames.
+    @SuppressWarnings("unchecked")
+    private EventEncoderFactory<Frame<?>> eventEncoderFactory(OperationPlan<?, ?> plan) {
+        return (EventEncoderFactory<Frame<?>>) (EventEncoderFactory<?>) AwsEventEncoderFactory.forOutputStream(
+                plan.apiOperation(),
+                codec,
+                MEDIA_TYPE,
+                AwsRestJson1Protocol::eventError);
+    }
+
+    /** An error raised while writing events that is not one of the stream's modeled errors: no detail leaves. */
+    private static EventStreamingException eventError(Throwable error) {
+        return new EventStreamingException("InternalFailure", "Internal Server Error");
+    }
+
     @Override
     public boolean claim(ServerCall call) {
         var matcher = matchersByMethod.get(call.method());
@@ -118,18 +138,30 @@ final class AwsRestJson1Protocol implements ServerProtocol {
         }
         HttpHeaders headers = call.headers();
         String contentType = headers.contentType();
-        DataStream body = plan.streamingInput()
-                ? call.streamingBody(contentType)
-                : DataStream.ofByteBuffer(call.body(), contentType);
-        var builder = plan.apiOperation().inputBuilder();
+        var operation = plan.apiOperation();
+        boolean events = operation.inputEventBuilderSupplier() != null;
+        DataStream body;
+        if (events) {
+            // Events are read from the connection as the handler asks for them. Nothing is read ahead: the next
+            // event may not be sent until the peer has seen a response to the last.
+            body = DataStream.ofInputStream(call.bodyStream(), contentType, -1);
+        } else if (plan.streamingInput()) {
+            body = call.streamingBody(contentType);
+        } else {
+            body = DataStream.ofByteBuffer(call.body(), contentType);
+        }
+        var builder = operation.inputBuilder();
         try {
-            httpBinding.requestDeserializer()
+            var deserializer = httpBinding.requestDeserializer()
                     .inputShapeBuilder(builder)
                     .pathLabelValues(labelValues)
                     .request(headers, call.rawQuery(), body)
                     .payloadCodec(codec)
-                    .payloadMediaType(MEDIA_TYPE)
-                    .deserialize();
+                    .payloadMediaType(MEDIA_TYPE);
+            if (events) {
+                deserializer.eventDecoderFactory(AwsEventDecoderFactory.forInputStream(operation, codec, f -> f));
+            }
+            deserializer.deserialize();
             return builder.build();
         } catch (RuntimeException e) {
             throw SerializationException.wrap(e);
@@ -162,6 +194,8 @@ final class AwsRestJson1Protocol implements ServerProtocol {
                 .shapeValue(value);
         if (isError) {
             serializer.errorSchema(value.schema());
+        } else if (plan.apiOperation().outputEventBuilderSupplier() != null) {
+            serializer.eventEncoderFactory(eventEncoderFactory(plan));
         }
         var response = serializer.serializeResponse();
         var headers = response.headers();

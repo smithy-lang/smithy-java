@@ -13,6 +13,7 @@ import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.concurrent.locks.ReentrantLock;
 import javax.net.ssl.SSLSession;
 import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.Http1Syntax;
@@ -144,6 +145,15 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
     private boolean headRequest;
     private boolean committed;
     private boolean terminated;
+    /**
+     * Guards the body's read state once a stream over it has been handed out: the handler may give that stream to
+     * another thread, as an event stream's reader does, and that thread can outlive the exchange.
+     */
+    private final ReentrantLock bodyLock = new ReentrantLock();
+    /** The stream over the current request's body, if one was handed out. Cleared when the exchange ends. */
+    private volatile BodyStream liveBody;
+    /** Set when the exchange ended while another thread was still reading its body: the connection just closes. */
+    private boolean bodyAbandoned;
     private boolean writeFailed;
 
     // Body reading. The body starts in the input buffer after the head and continues on the socket.
@@ -755,7 +765,9 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
     @Override
     public InputStream bodyStream() {
         takeBody();
-        return new BodyStream();
+        var stream = new BodyStream();
+        liveBody = stream;
+        return stream;
     }
 
     /**
@@ -1001,7 +1013,6 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
 
     private final class BodyStream extends InputStream {
         private final byte[] one = new byte[1];
-
         @Override
         public int read() throws IOException {
             int n = read(one, 0, 1);
@@ -1010,11 +1021,20 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
+            bodyLock.lock();
             try {
-                return readBodyBytes(b, off, len);
-            } catch (IOException e) {
-                keepAlive = false;
-                throw e;
+                if (liveBody != this) {
+                    // The connection has moved on: what arrives now belongs to another request, or to none.
+                    throw new IOException("The request has ended");
+                }
+                try {
+                    return readBodyBytes(b, off, len);
+                } catch (IOException e) {
+                    keepAlive = false;
+                    throw e;
+                }
+            } finally {
+                bodyLock.unlock();
             }
         }
     }
@@ -1034,7 +1054,25 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
             // body. If the connection is to be reused, the rest of it is discarded, within a bound. If it is not,
             // nothing is read: the response is finished by closing the output side now, so that whoever is told
             // the request is complete, and whoever is waiting for its permit, does not wait on the peer.
-            if (keepAlive && !server.draining && !finishBody()) {
+            if (liveBody == null) {
+                if (keepAlive && !server.draining && !finishBody()) {
+                    keepAlive = false;
+                }
+            } else if (bodyLock.tryLock()) {
+                // No other thread is in the middle of a read, and none will read after this.
+                try {
+                    liveBody = null;
+                    if (keepAlive && !server.draining && !finishBody()) {
+                        keepAlive = false;
+                    }
+                } finally {
+                    bodyLock.unlock();
+                }
+            } else {
+                // Another thread is reading the body right now. The connection is not shared with it any further:
+                // it closes, which ends that read.
+                liveBody = null;
+                bodyAbandoned = true;
                 keepAlive = false;
             }
             if (!keepAlive || server.draining) {
@@ -1051,7 +1089,7 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
      * peer has not read yet. The response and the request's permit are already done with by now.
      */
     private void lingerBeforeClose() {
-        if (bodyDone || writeFailed || io.timedOut() || !committed || io.isClosed()) {
+        if (bodyDone || bodyAbandoned || writeFailed || io.timedOut() || !committed || io.isClosed()) {
             return;
         }
         // The peer gets the response and the end of the stream at once; only the socket lingers.

@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.aws.events;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
@@ -23,6 +24,7 @@ import software.amazon.smithy.java.core.serde.event.EventDecoder;
 import software.amazon.smithy.java.core.serde.event.EventStream;
 import software.amazon.smithy.java.core.serde.event.EventStreamingException;
 import software.amazon.smithy.java.core.serde.event.EventStreamingProtocolException;
+import software.amazon.smithy.model.shapes.ShapeType;
 
 /**
  * A decoder for AWS events
@@ -79,9 +81,9 @@ final class AwsEventShapeDecoder<E extends SerializableStruct, IR extends Serial
         if (memberSchema == null) {
             throw new EventStreamingProtocolException("Unsupported event type: " + eventType);
         }
-        var codecDeserializer = codec.createDeserializer(message.getPayload());
         var headers = message.getHeaders();
-        var deserializer = new EventStreamDeserializer(codecDeserializer, new HeadersDeserializer(headers));
+        var deserializer =
+                new EventStreamDeserializer(codec, message.getPayload(), new HeadersDeserializer(headers));
         var memberTarget = memberSchema.memberTarget();
         var shapeBuilder = memberTarget.shapeBuilder();
         shapeBuilder.deserialize(deserializer);
@@ -105,9 +107,9 @@ final class AwsEventShapeDecoder<E extends SerializableStruct, IR extends Serial
         var responseDeserializer = new InitialResponseDeserializer(publisherMember, eventStream);
         builder.deserialize(responseDeserializer);
         // Deserialize the rest of the members if any
-        var codecDeserializer = codec.createDeserializer(message.getPayload());
         var headers = message.getHeaders();
-        var deserializer = new EventStreamDeserializer(codecDeserializer, new HeadersDeserializer(headers));
+        var deserializer =
+                new EventStreamDeserializer(codec, message.getPayload(), new HeadersDeserializer(headers));
         builder.deserialize(deserializer);
         return builder.build();
     }
@@ -158,11 +160,13 @@ final class AwsEventShapeDecoder<E extends SerializableStruct, IR extends Serial
     }
 
     static class EventStreamDeserializer extends SpecificShapeDeserializer {
-        private final ShapeDeserializer codecDeserializer;
+        private final Codec codec;
+        private final byte[] payload;
         private final HeadersDeserializer headersDeserializer;
 
-        EventStreamDeserializer(ShapeDeserializer codecDeserializer, HeadersDeserializer headersDeserializer) {
-            this.codecDeserializer = codecDeserializer;
+        EventStreamDeserializer(Codec codec, byte[] payload, HeadersDeserializer headersDeserializer) {
+            this.codec = codec;
+            this.payload = payload;
             this.headersDeserializer = headersDeserializer;
         }
 
@@ -176,10 +180,36 @@ final class AwsEventShapeDecoder<E extends SerializableStruct, IR extends Serial
             }
             var eventPayloadMember = ext.eventPayloadMember();
             if (eventPayloadMember != null) {
-                consumer.accept(builder, eventPayloadMember, codecDeserializer);
+                // A blob or string payload is the event's payload as it is, not a document in the codec's format:
+                // the encoder writes it the same way.
+                var type = eventPayloadMember.type();
+                // The codec is not given such a payload at all: it is not in the codec's format.
+                var source = type == ShapeType.BLOB || type == ShapeType.STRING
+                        ? new RawPayloadDeserializer(payload)
+                        : codec.createDeserializer(payload);
+                consumer.accept(builder, eventPayloadMember, source);
             } else {
-                codecDeserializer.readStruct(schema, builder, consumer);
+                codec.createDeserializer(payload).readStruct(schema, builder, consumer);
             }
+        }
+    }
+
+    /** Reads a blob or string {@code @eventPayload} member straight from the event's payload. */
+    static final class RawPayloadDeserializer extends SpecificShapeDeserializer {
+        private final byte[] payload;
+
+        RawPayloadDeserializer(byte[] payload) {
+            this.payload = payload;
+        }
+
+        @Override
+        public ByteBuffer readBlob(Schema schema) {
+            return ByteBuffer.wrap(payload);
+        }
+
+        @Override
+        public String readString(Schema schema) {
+            return new String(payload, StandardCharsets.UTF_8);
         }
     }
 

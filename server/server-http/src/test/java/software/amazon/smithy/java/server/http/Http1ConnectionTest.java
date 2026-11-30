@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.server.http;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -24,6 +25,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -652,6 +654,55 @@ class Http1ConnectionTest {
         send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n"
                 + "A:\r\n".repeat(2048) + "\r\n");
         assertThat(read().status()).isEqualTo(400);
+    }
+
+    @Test
+    void aBodyStreamKeptPastItsExchangeReadsNothingOfTheNextRequest() throws Exception {
+        var kept = new AtomicReference<InputStream>();
+        start(exchange -> {
+            if (exchange.path().equals("/keep")) {
+                // As an event stream's reader does: the stream outlives the handler, unread.
+                kept.set(exchange.bodyStream());
+                exchange.respond(200, TEXT, ByteBuffer.wrap("kept".getBytes(StandardCharsets.UTF_8)));
+            } else {
+                ECHO.handle(exchange);
+            }
+        });
+        send("POST /keep HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\nabc");
+        assertThat(read().body()).isEqualTo("kept");
+        assertThatThrownBy(() -> kept.get().read(new byte[16])).isInstanceOf(IOException.class)
+                .hasMessageContaining("ended");
+        // The connection carries on, and the next request's body is all there.
+        send("POST /next HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
+        assertThat(read().body()).isEqualTo("POST /next|null|hello");
+        assertThatThrownBy(() -> kept.get().read(new byte[16])).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    void anExchangeThatEndsWhileAnotherThreadReadsItsBodyClosesTheConnection() throws Exception {
+        var outcome = new CompletableFuture<Integer>();
+        start(exchange -> {
+            InputStream body = exchange.bodyStream();
+            Thread.startVirtualThread(() -> {
+                try {
+                    outcome.complete(body.read(new byte[16]));
+                } catch (IOException e) {
+                    outcome.completeExceptionally(e);
+                }
+            });
+            try {
+                // Long enough for the reader to be waiting for the body, which is never sent.
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.respond(200, TEXT, ByteBuffer.wrap("early".getBytes(StandardCharsets.UTF_8)));
+        });
+        send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\n");
+        assertThat(read().body()).isEqualTo("early");
+        // The reader's wait ends with the connection, not with the read timeout.
+        assertThat(closed()).isTrue();
+        assertThatThrownBy(() -> outcome.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(IOException.class);
     }
 
     @Test

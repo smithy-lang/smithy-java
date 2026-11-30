@@ -17,10 +17,16 @@ dependencies {
     implementation(project(":core"))
     implementation(project(":codecs:json-codec", configuration = "shadow"))
     implementation(project(":http:http-binding"))
+    implementation(project(":aws:aws-event-streams"))
 
     itImplementation(project(":server:server-api"))
     itImplementation(project(":server:server-http"))
     itImplementation(project(":aws:client:aws-client-restjson"))
+    // Event streams are tested over both protocols with the shapes generated for this module's tests.
+    itImplementation(project(":server:server-rpcv2-cbor"))
+    itImplementation(project(":client:client-rpcv2-cbor"))
+    itImplementation(project(":client:client-core"))
+    itImplementation(project(":http:http-client"))
     // Protocol test dependencies
     testImplementation(libs.smithy.aws.protocol.tests)
 }
