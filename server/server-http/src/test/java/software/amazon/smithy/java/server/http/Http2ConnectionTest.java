@@ -371,10 +371,15 @@ class Http2ConnectionTest {
             closed = true;
         }
         if (!closed) {
-            Frame goAway = client.await(f -> f.type == GOAWAY);
-            assertThat(goAway.errorCode()).isEqualTo(Http2Connection.ENHANCE_YOUR_CALM);
+            try {
+                Frame goAway = client.await(f -> f.type == GOAWAY);
+                assertThat(goAway.errorCode()).isEqualTo(Http2Connection.ENHANCE_YOUR_CALM);
+                assertThat(client.closed()).isTrue();
+            } catch (IOException e) {
+                // The server closed with the rest of the flood unread, so the kernel reset the connection before
+                // the GOAWAY was read. Disconnected either way.
+            }
         }
-        assertThat(client.closed()).isTrue();
         // Far fewer requests were started than the peer tried to open.
         assertThat(calls.get()).isLessThan(400);
     }
@@ -394,10 +399,15 @@ class Http2ConnectionTest {
             closed = true;
         }
         if (!closed) {
-            Frame goAway = client.await(f -> f.type == GOAWAY);
-            assertThat(goAway.errorCode()).isEqualTo(Http2Connection.ENHANCE_YOUR_CALM);
+            try {
+                Frame goAway = client.await(f -> f.type == GOAWAY);
+                assertThat(goAway.errorCode()).isEqualTo(Http2Connection.ENHANCE_YOUR_CALM);
+                assertThat(client.closed()).isTrue();
+            } catch (IOException e) {
+                // The server closed with the rest of the flood unread, so the kernel reset the connection before
+                // the GOAWAY was read. Disconnected either way.
+            }
         }
-        assertThat(client.closed()).isTrue();
     }
 
     @Test
