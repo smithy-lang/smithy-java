@@ -159,7 +159,8 @@ final class AwsRestJson1Protocol implements ServerProtocol {
                     .payloadCodec(codec)
                     .payloadMediaType(MEDIA_TYPE);
             if (events) {
-                deserializer.eventDecoderFactory(AwsEventDecoderFactory.forInputStream(operation, codec, f -> f));
+                deserializer.eventDecoderFactory(AwsEventDecoderFactory.forInputStream(operation, codec, f -> f)
+                        .withMaxMessageBytes(call.maxEventBytes()));
             }
             deserializer.deserialize();
             return builder.build();

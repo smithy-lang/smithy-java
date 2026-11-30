@@ -14,7 +14,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -124,5 +127,35 @@ class EventPipeStreamTest {
 
         // One flush per event, in order, proving boundaries are preserved (transferTo would coalesce them).
         assertEquals(List.of("syn", "event-two", "fin"), flushes);
+    }
+
+    @Test
+    @Timeout(10)
+    void closingAFullPipeDoesNotWaitAndReleasesAWaitingProducer() throws Exception {
+        var pipe = new EventPipeStream();
+        var blocked = new CountDownLatch(1);
+        var producer = Thread.startVirtualThread(() -> {
+            try {
+                // More than the pipe holds: the producer ends up waiting for room.
+                for (int i = 0; i < 100; i++) {
+                    if (i == 16) {
+                        blocked.countDown();
+                    }
+                    pipe.write(ByteBuffer.wrap(new byte[] {1}));
+                }
+            } catch (IllegalStateException expected) {
+                // The pipe was closed under it.
+            }
+        });
+        blocked.await();
+        Thread.sleep(100);
+
+        // The consumer gives up without having read anything. Nobody else will make room.
+        pipe.close();
+
+        producer.join(5_000);
+        Assertions.assertFalse(producer.isAlive(), "the producer is still waiting");
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> pipe.write(ByteBuffer.wrap(new byte[] {1})));
     }
 }

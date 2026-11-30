@@ -13,6 +13,8 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -38,6 +40,7 @@ import javax.net.ssl.X509TrustManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpVersion;
@@ -323,6 +326,43 @@ class TlsAndHttp2Test {
                     HttpRequest.newBuilder(uri("/small")).POST(HttpRequest.BodyPublishers.ofString("x")).build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(ok.statusCode()).isEqualTo(200);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void aTlsRecordLargerThanTheProtocolAllowsClosesTheConnection() throws Exception {
+        start(ECHO, true);
+        try (var socket = new Socket()) {
+            socket.connect(server.localAddresses().get(0));
+            socket.setSoTimeout(10_000);
+            var out = socket.getOutputStream();
+            // A handshake record that announces 20,000 bytes, and enough of them to fill the server's buffer.
+            out.write(new byte[] {0x16, 0x03, 0x03, 0x4e, 0x20});
+            try {
+                out.write(new byte[20_000]);
+                out.flush();
+            } catch (IOException e) {
+                // Already closed against us.
+            }
+            // The server closes, possibly after an alert. It does not read on for ever, and does not time out:
+            // a read that timed out here would fail the test with a SocketTimeoutException.
+            var in = socket.getInputStream();
+            try {
+                while (in.read() >= 0) {
+                    // an alert record
+                }
+            } catch (SocketTimeoutException e) {
+                throw e;
+            } catch (IOException e) {
+                // reset: closed
+            }
+        }
+        // The server is fine.
+        try (var client = client(HttpClient.Version.HTTP_2)) {
+            var response = client.send(HttpRequest.newBuilder(uri("/after")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).isEqualTo(200);
         }
     }
 }

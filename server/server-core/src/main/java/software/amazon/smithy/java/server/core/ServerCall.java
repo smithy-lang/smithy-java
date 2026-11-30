@@ -173,6 +173,14 @@ public final class ServerCall implements RequestContext {
         }
     }
 
+    /**
+     * The largest single event accepted on an event stream, in bytes: the limit for a buffered request body, since
+     * an event is held whole while it is decoded.
+     */
+    public int maxEventBytes() {
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(16, pipeline.maxRequestBodyBytes));
+    }
+
     /** The request body as a stream, for operations with a streaming input. */
     public InputStream bodyStream() {
         if (body != null) {

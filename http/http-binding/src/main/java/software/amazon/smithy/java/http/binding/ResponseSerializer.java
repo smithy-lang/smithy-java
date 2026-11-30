@@ -176,6 +176,8 @@ public final class ResponseSerializer {
             ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
                     ProtocolEventStreamWriter.of(eventStream);
             writer.setEventEncoderFactory(eventEncoderFactory);
+            // A response is written by a service, which reports a failure to the peer as an event.
+            writer.sendFailuresAsEvents();
             writer.activate();
             builder.setBody(writer.toDataStream());
             serializer.setContentType(eventEncoderFactory.contentType());

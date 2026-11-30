@@ -148,6 +148,14 @@ final class TlsTransport extends Transport {
     private boolean fillNetIn() throws IOException {
         netIn.compact();
         try {
+            if (!netIn.hasRemaining()) {
+                // The buffer holds the largest record TLS allows and the engine still wants more: the record
+                // announces a length no record may have. Reading on would read nothing, forever.
+                throw new SSLException("TLS record larger than the protocol allows");
+            }
+            if (closed) {
+                throw new IOException("Connection closed");
+            }
             int n = inner.read(netIn.array(), netIn.arrayOffset() + netIn.position(), netIn.remaining());
             if (n < 0) {
                 return false;
@@ -213,17 +221,19 @@ final class TlsTransport extends Transport {
 
     @Override
     void shutdownOutput() throws IOException {
-        writeLock.lock();
-        try {
-            // Send close_notify, then end the stream.
-            engine.closeOutbound();
-            netOut.clear();
-            engine.wrap(ByteBuffer.allocate(0), netOut);
-            if (netOut.position() > 0) {
-                inner.write(netOut.array(), netOut.arrayOffset(), netOut.position());
+        // close_notify is a courtesy. If another thread is in the middle of a write, the peer is not taking it
+        // and would not take this either: the stream is ended without it rather than waiting behind that write.
+        if (writeLock.tryLock()) {
+            try {
+                engine.closeOutbound();
+                netOut.clear();
+                engine.wrap(ByteBuffer.allocate(0), netOut);
+                if (netOut.position() > 0) {
+                    inner.write(netOut.array(), netOut.arrayOffset(), netOut.position());
+                }
+            } finally {
+                writeLock.unlock();
             }
-        } finally {
-            writeLock.unlock();
         }
         inner.shutdownOutput();
     }

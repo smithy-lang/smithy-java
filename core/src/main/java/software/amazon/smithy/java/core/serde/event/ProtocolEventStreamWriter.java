@@ -52,6 +52,13 @@ public sealed interface ProtocolEventStreamWriter<T extends SerializableStruct, 
     void addFrameProcessor(FrameProcessor<F> frameProcessor);
 
     /**
+     * Makes {@link #closeWithError} end the stream with an event that describes the failure, encoded by
+     * {@link EventEncoder#encodeFailure}, instead of failing the stream of bytes. A service does this: the peer
+     * is told what went wrong in the stream's own terms. Must be called before {@link #activate()}.
+     */
+    void sendFailuresAsEvents();
+
+    /**
      * Activates the processor after finalizing its setup and allows writes to start. This method must be
      * called after finalizing setting up the writer.
      *

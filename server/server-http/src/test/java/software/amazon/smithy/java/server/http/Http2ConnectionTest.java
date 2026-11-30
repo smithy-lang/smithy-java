@@ -6,30 +6,36 @@
 package software.amazon.smithy.java.server.http;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
-import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.hpack.HpackDecoder;
 import software.amazon.smithy.java.http.hpack.HpackEncoder;
+import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.core.ExchangeHandler;
 
@@ -94,6 +100,13 @@ class Http2ConnectionTest {
                 null);
         server = new HttpServer(config, handler);
         server.start();
+    }
+
+    /** Fails if an error reading from the server is the test's own read timeout rather than a closed connection. */
+    private static void disconnected(IOException e) {
+        if (e instanceof SocketTimeoutException) {
+            throw new AssertionError("The server neither answered nor closed the connection", e);
+        }
     }
 
     /** A frame from the server. A HEADERS frame carries its decoded fields. */
@@ -193,9 +206,9 @@ class Http2ConnectionTest {
                 while (true) {
                     read();
                 }
-            } catch (EOFException e) {
-                return true;
             } catch (IOException e) {
+                // The end of the stream or a reset. A read that timed out is neither.
+                disconnected(e);
                 return true;
             }
         }
@@ -377,7 +390,8 @@ class Http2ConnectionTest {
                 assertThat(client.closed()).isTrue();
             } catch (IOException e) {
                 // The server closed with the rest of the flood unread, so the kernel reset the connection before
-                // the GOAWAY was read. Disconnected either way.
+                // the GOAWAY was read. Disconnected either way; a read that timed out is not a disconnection.
+                disconnected(e);
             }
         }
         // Far fewer requests were started than the peer tried to open.
@@ -405,7 +419,8 @@ class Http2ConnectionTest {
                 assertThat(client.closed()).isTrue();
             } catch (IOException e) {
                 // The server closed with the rest of the flood unread, so the kernel reset the connection before
-                // the GOAWAY was read. Disconnected either way.
+                // the GOAWAY was read. Disconnected either way; a read that timed out is not a disconnection.
+                disconnected(e);
             }
         }
     }
@@ -490,5 +505,311 @@ class Http2ConnectionTest {
         long start = System.nanoTime();
         assertThat(client.closed()).isTrue();
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(8));
+    }
+
+    private static byte[] ints(int... values) {
+        var buffer = ByteBuffer.allocate(values.length * 4);
+        for (int value : values) {
+            buffer.putInt(value);
+        }
+        return buffer.array();
+    }
+
+    private static byte[] setting(int id, int value) {
+        return ByteBuffer.allocate(6).putShort((short) id).putInt(value).array();
+    }
+
+    @Test
+    void dataSentInManyTinyFramesIsReadWholeBufferedOrStreamed() throws Exception {
+        var release = new CountDownLatch(1);
+        start(exchange -> {
+            try {
+                // The data arrives while nothing takes it, so the frames share buffers.
+                release.await(10, TimeUnit.SECONDS);
+                byte[] body;
+                if (exchange.path().equals("/stream")) {
+                    try (var in = exchange.bodyStream()) {
+                        body = in.readAllBytes();
+                    }
+                } else {
+                    var buffer = exchange.readBody(1024 * 1024);
+                    body = new byte[buffer.remaining()];
+                    buffer.get(body);
+                }
+                exchange.respond(200, TEXT, ByteBuffer.wrap(body));
+            } catch (IOException | InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        var client = new Client(true);
+        var expected = new StringBuilder();
+        // Room for both responses at once.
+        client.frame(WINDOW_UPDATE, 0, 0, ints(1024 * 1024));
+        client.request(1, false, "POST", "/stream");
+        client.request(3, false, "POST", "/buffer");
+        for (int i = 0; i < 9000; i++) {
+            // One and two bytes at a time, with a larger frame now and then.
+            String piece = i % 1000 == 999 ? "L".repeat(5000) : (i % 2 == 0 ? "a" : "bc");
+            expected.append(piece);
+            client.data(1, false, piece.getBytes(StandardCharsets.UTF_8));
+            client.data(3, false, piece.getBytes(StandardCharsets.UTF_8));
+        }
+        client.data(1, true, "end".getBytes(StandardCharsets.UTF_8));
+        client.data(3, true, "end".getBytes(StandardCharsets.UTF_8));
+        expected.append("end");
+        release.countDown();
+        // Both responses are read in whatever order their frames arrive.
+        var bodies = new HashMap<Integer, ByteArrayOutputStream>();
+        int ended = 0;
+        while (ended < 2) {
+            Frame frame = client.read();
+            if (frame.type == DATA) {
+                bodies.computeIfAbsent(frame.stream, k -> new ByteArrayOutputStream()).write(frame.payload);
+                ended += frame.flags & 0x1;
+            } else if (frame.type == WINDOW_UPDATE && frame.stream == 0) {
+                // nothing to do: the test never fills the connection window
+                continue;
+            }
+        }
+        assertThat(bodies.get(1).toString(StandardCharsets.UTF_8)).isEqualTo(expected.toString());
+        assertThat(bodies.get(3).toString(StandardCharsets.UTF_8)).isEqualTo(expected.toString());
+    }
+
+    @Test
+    void aSettingsChangeThatOverflowsAStreamWindowEndsTheConnection() throws Exception {
+        var release = new CountDownLatch(1);
+        start(exchange -> {
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ECHO.handle(exchange);
+        });
+        try {
+            var client = new Client(true);
+            client.post(1, false);
+            // The stream's window goes to the largest value allowed, then the initial window grows by one.
+            client.frame(WINDOW_UPDATE, 0, 1, ints(Integer.MAX_VALUE - 65_535));
+            client.frame(SETTINGS, 0, 0, setting(0x4, 65_536));
+            Frame goAway = client.await(f -> f.type == GOAWAY);
+            assertThat(goAway.errorCode()).isEqualTo(Http2Connection.FLOW_CONTROL_ERROR);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void aHeaderTableThatShrankAndGrewAgainIsEmptiedBeforeTheNextResponse() throws Exception {
+        start(ECHO);
+        var client = new Client(true);
+        client.post(1, true);
+        // This response puts fields in the encoder's dynamic table.
+        assertThat(client.response(1)).startsWith("200");
+        // The table goes to nothing and back before the server encodes anything else.
+        client.frame(SETTINGS, 0, 0, setting(0x1, 0));
+        client.frame(SETTINGS, 0, 0, setting(0x1, 4096));
+        client.await(f -> f.type == SETTINGS && (f.flags & 0x1) != 0);
+        client.await(f -> f.type == SETTINGS && (f.flags & 0x1) != 0);
+        client.decoder.setMaxTableSize(0);
+        client.decoder.setMaxTableSize(4096);
+        client.post(3, true);
+        Frame head = client.await(f -> f.type == HEADERS && f.stream == 3);
+        // The block opens with a table size update to 0, then one to 4096, and refers to no evicted entry: the
+        // client's decoder, whose table was emptied, decoded it.
+        assertThat(head.payload[0] & 0xFF).isEqualTo(0x20);
+        assertThat(head.payload[1] & 0xE0).isEqualTo(0x20);
+        assertThat(head.fields).containsSequence(":status", "200");
+        assertThat(head.fields).contains("content-type", "text/plain");
+    }
+
+    @Test
+    void malformedTrailersAndAHostThatContradictsTheAuthorityResetTheStream() throws Exception {
+        start(ECHO);
+        var client = new Client(true);
+        client.post(1, false);
+        client.frame(HEADERS, 0x4 | 0x1, 1, client.block(":path", "/other"));
+        assertThat(client.await(f -> f.type == RST_STREAM && f.stream == 1).errorCode())
+                .isEqualTo(Http2Connection.PROTOCOL_ERROR);
+        client.post(3, false);
+        client.frame(HEADERS, 0x4 | 0x1, 3, client.block("connection", "close"));
+        assertThat(client.await(f -> f.type == RST_STREAM && f.stream == 3).errorCode())
+                .isEqualTo(Http2Connection.PROTOCOL_ERROR);
+        // ":authority" is "h" in every request this client sends.
+        client.post(5, true, "host", "elsewhere");
+        assertThat(client.await(f -> f.type == RST_STREAM && f.stream == 5).errorCode())
+                .isEqualTo(Http2Connection.PROTOCOL_ERROR);
+        // A Host that agrees is fine, and so are well-formed trailers.
+        client.post(7, false, "host", "h");
+        client.data(7, false, "ok".getBytes(StandardCharsets.UTF_8));
+        client.frame(HEADERS, 0x4 | 0x1, 7, client.block("x-checksum", "1"));
+        assertThat(client.response(7)).isEqualTo("200 POST /p|h|ok");
+    }
+
+    @Test
+    void aHeaderBlockInEndlessEmptyFramesIsRefused() throws Exception {
+        start(ECHO);
+        var client = new Client(true);
+        client.frame(HEADERS, 0x1, 1, client.block(":method", "GET", ":scheme", "http", ":path", "/"));
+        boolean closed = false;
+        try {
+            for (int i = 0; i < 200; i++) {
+                // No bytes at all: only the number of frames can bound this.
+                client.frame(CONTINUATION, 0, 1, new byte[0]);
+            }
+        } catch (IOException e) {
+            closed = true;
+        }
+        if (!closed) {
+            try {
+                Frame goAway = client.await(f -> f.type == GOAWAY);
+                assertThat(goAway.errorCode()).isEqualTo(Http2Connection.ENHANCE_YOUR_CALM);
+                assertThat(client.closed()).isTrue();
+            } catch (IOException e) {
+                disconnected(e);
+            }
+        }
+    }
+
+    @Test
+    void aHeaderBlockLeftOpenIsOnADeadlineEvenWhileAnotherStreamIsOpen() throws Exception {
+        var release = new CountDownLatch(1);
+        start(exchange -> {
+            try {
+                release.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ECHO.handle(exchange);
+        }, Duration.ofSeconds(60), Duration.ofSeconds(2));
+        try {
+            var client = new Client(true);
+            // An open stream: the connection is not idle, so the idle timeout does not apply.
+            client.post(1, true);
+            client.frame(HEADERS, 0x1, 3, client.block(":method", "GET", ":scheme", "http", ":path", "/"));
+            // Complete frames keep arriving, slowly, and the block never ends.
+            long start = System.nanoTime();
+            boolean closed = false;
+            try {
+                for (int i = 0; i < 20 && !closed; i++) {
+                    Thread.sleep(500);
+                    client.frame(CONTINUATION, 0, 3, new byte[0]);
+                }
+            } catch (IOException e) {
+                closed = true;
+            }
+            assertThat(closed || client.closed()).isTrue();
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(9));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void aBodyReaderOnAnotherThreadIsEndedWhenTheExchangeIs() throws Exception {
+        var outcome = new CompletableFuture<Integer>();
+        var kept = new AtomicReference<InputStream>();
+        start(exchange -> {
+            InputStream body = exchange.bodyStream();
+            kept.set(body);
+            Thread.startVirtualThread(() -> {
+                try {
+                    outcome.complete(body.read(new byte[16]));
+                } catch (IOException e) {
+                    outcome.completeExceptionally(e);
+                }
+            });
+            try {
+                // Long enough for the reader to be waiting for data, which is never sent.
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.respond(200, TEXT, ByteBuffer.wrap("early".getBytes(StandardCharsets.UTF_8)));
+        });
+        var client = new Client(true);
+        client.post(1, false);
+        assertThat(client.response(1)).isEqualTo("200 early");
+        // The reader's wait ends with the exchange, not with a timeout, and the stream reads nothing afterwards.
+        assertThatThrownBy(() -> outcome.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(IOException.class);
+        assertThatThrownBy(() -> kept.get().read(new byte[16])).isInstanceOf(IOException.class);
+        // The connection is unaffected.
+        client.post(3, true);
+        assertThat(client.response(3)).isEqualTo("200 early");
+    }
+
+    @Test
+    void aResponseWaitingOnItsSourceEndsWhenThePeerResetsTheStream() throws Exception {
+        var outcome = new CompletableFuture<String>();
+        var reading = new CountDownLatch(1);
+        start(exchange -> {
+            if (!exchange.path().equals("/wait")) {
+                ECHO.handle(exchange);
+                return;
+            }
+            // A source that has nothing to give, like an event stream nobody is writing to.
+            var source = new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    reading.countDown();
+                    try {
+                        new CountDownLatch(1).await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Interrupted while reading", e);
+                    }
+                    return -1;
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) throws IOException {
+                    return read();
+                }
+            };
+            try {
+                exchange.respond(200, TEXT, DataStream.ofInputStream(source));
+                outcome.complete("finished");
+            } catch (RuntimeException e) {
+                // What follows on this thread must not find it interrupted.
+                outcome.complete("failed, interrupted=" + Thread.currentThread().isInterrupted());
+            }
+        });
+        var client = new Client(true);
+        client.request(1, true, "GET", "/wait");
+        client.await(f -> f.type == HEADERS && f.stream == 1);
+        assertThat(reading.await(5, TimeUnit.SECONDS)).isTrue();
+        client.frame(RST_STREAM, 0, 1, ints(Http2Connection.CANCEL));
+        assertThat(outcome.get(5, TimeUnit.SECONDS)).isEqualTo("failed, interrupted=false");
+        // The connection is unaffected.
+        client.post(3, true);
+        assertThat(client.response(3)).isEqualTo("200 POST /p|h|");
+    }
+
+    @Test
+    void aPeerThatStopsReadingDoesNotHoldUpOtherConnectionsOrShutdown() throws Exception {
+        start(ECHO, Duration.ofSeconds(60), Duration.ofSeconds(2));
+        // This peer makes the server queue acknowledgements and never reads one of them.
+        var deaf = new Client(true);
+        deaf.socket.setReceiveBufferSize(1024);
+        boolean closed = false;
+        byte[] ping = new byte[8];
+        long start = System.nanoTime();
+        try {
+            while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(12)) {
+                for (int i = 0; i < 150; i++) {
+                    deaf.frame(PING, 0, 0, ping);
+                }
+                // Meanwhile another connection is served, and its timeouts still work: the sweeper is free.
+                var other = new Client(true);
+                other.post(1, true);
+                assertThat(other.response(1)).isEqualTo("200 POST /p|h|");
+                other.socket.close();
+                Thread.sleep(200);
+            }
+        } catch (IOException e) {
+            closed = true;
+        }
+        // The server gave the deaf peer up: for the frames it would not take, or for sending too many.
+        assertThat(closed).isTrue();
     }
 }

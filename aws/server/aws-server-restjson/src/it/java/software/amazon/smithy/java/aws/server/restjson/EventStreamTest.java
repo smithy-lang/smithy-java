@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.aws.server.restjson;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import aws.protocoltests.restjson.model.DuplexStream;
 import aws.protocoltests.restjson.model.DuplexStreamInput;
@@ -46,6 +47,7 @@ import software.amazon.smithy.java.core.schema.ApiOperation;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.core.serde.event.EventStream;
+import software.amazon.smithy.java.core.serde.event.EventStreamingException;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
@@ -142,13 +144,18 @@ class EventStreamTest {
         EventStream<aws.protocoltests.restjson.model.EventStream> output = EventStream.newWriter();
         // The handler returns at once; the conversation continues on this thread.
         Thread.startVirtualThread(() -> {
-            try (var writer = output.asWriter()) {
+            var writer = output.asWriter();
+            try {
                 for (var event : input.asReader()) {
+                    if (text(event).equals("fail")) {
+                        throw new IllegalStateException("a detail that must not leave the server");
+                    }
                     writer.write(text(text(event).toUpperCase()));
                 }
+                writer.close();
             } catch (RuntimeException e) {
                 // Ends the response with an error event instead of leaving the peer waiting.
-                output.asWriter().closeWithError(e);
+                writer.closeWithError(e);
             }
         });
         return output;
@@ -253,6 +260,30 @@ class EventStreamTest {
         // The input's own members arrive in the first event, and so do the output's.
         assertThat(output.getInitialResponseMember()).isEqualTo("re: hello");
         converse(toServer, output.getStream());
+    }
+
+    @Test
+    void aFailureWhileWritingEventsReachesThePeerAsAnErrorEvent() {
+        var pipeline = ServerPipeline.create(
+                Server.builder().addService(service(RestJson1Trait.ID)).disableAuthentication().toConfig());
+        EventStream<aws.protocoltests.restjson.model.EventStream> toServer = EventStream.newWriter();
+        var call = call(
+                new RestJsonClientProtocol(SERVICE_ID),
+                DuplexStream.instance(),
+                DuplexStreamInput.builder().stream(toServer).build(),
+                "http://localhost");
+        var response = InProcessExchange.call(pipeline, call.request());
+        var writer = toServer.asWriter();
+        var reader = call.output(response).getStream().asReader();
+        writer.write(text("one"));
+        assertThat(text(reader.read())).isEqualTo("ONE");
+        writer.write(text("fail"));
+        // The stream ends with an event that says it failed, and nothing of why.
+        assertThatThrownBy(reader::read)
+                .isInstanceOf(EventStreamingException.class)
+                .hasMessageContaining("Internal Server Error")
+                .hasMessageNotContaining("detail");
+        writer.close();
     }
 
     private static HttpResponse send(HttpClient client, HttpRequest request, URI base) throws Exception {

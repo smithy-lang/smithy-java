@@ -211,10 +211,18 @@ final class TimedIo {
             return;
         }
         outputShutdown = true;
+        // Over TLS this writes a close notification, which a peer that is not reading can stall like any other
+        // write: it is on the write deadline, unless a write already in progress is.
+        long record = ((long) server.tick << 2) | WRITING;
+        boolean timed = WRITE_WAIT.compareAndSet(this, (long) BUSY, record);
         try {
             transport.shutdownOutput();
         } catch (IOException e) {
             // The peer is gone; closing follows.
+        } finally {
+            if (timed) {
+                endWait(WRITE_WAIT, record);
+            }
         }
     }
 

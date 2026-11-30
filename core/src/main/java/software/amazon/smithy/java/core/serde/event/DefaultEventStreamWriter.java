@@ -59,6 +59,7 @@ final class DefaultEventStreamWriter<IE extends SerializableStruct, T extends Se
     private EventEncoder<F> eventEncoder;
     private FrameEncoder<F> frameEncoder;
     private volatile Throwable lastError;
+    private boolean failuresAsEvents;
 
     /**
      * Creates a new DefaultEventStreamWriter.
@@ -115,6 +116,11 @@ final class DefaultEventStreamWriter<IE extends SerializableStruct, T extends Se
         }
         this.encoderFactory =
                 encoderFactory.withFrameProcessor(Objects.requireNonNull(frameProcessor, "frameProcessor"));
+    }
+
+    @Override
+    public void sendFailuresAsEvents() {
+        this.failuresAsEvents = true;
     }
 
     @Override
@@ -208,8 +214,22 @@ final class DefaultEventStreamWriter<IE extends SerializableStruct, T extends Se
     public void closeWithError(Exception e) {
         Objects.requireNonNull(e, "exception");
         if (closed.compareAndSet(false, true)) {
-            pipeStream.completeWithError(e);
             lastError = e;
+            if (failuresAsEvents && eventEncoder != null) {
+                try {
+                    // The failure is the stream's last event, and the stream then ends as any other does.
+                    var frame = eventEncoder.encodeFailure(e);
+                    if (frame != null) {
+                        pipeStream.write(frameEncoder.encode(frame));
+                        pipeStream.complete();
+                        return;
+                    }
+                } catch (RuntimeException failure) {
+                    // The consumer has gone, or the failure cannot be encoded: fail the stream of bytes.
+                    LOGGER.debug("Could not send the failure as an event", failure);
+                }
+            }
+            pipeStream.completeWithError(e);
         }
     }
 

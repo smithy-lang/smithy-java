@@ -229,21 +229,15 @@ final class EventPipeStream extends InputStream {
             return;
         }
         closed = true;
+        // No more writes are accepted from here.
+        completed = true;
 
-        // Signal completion if not already done
-        if (!completed) {
-            complete();
-        }
-
-        // Drain the queue to unblock any waiting producers
+        // Nothing here may wait: the queue can be full, and its only consumer may be the caller. Emptying the
+        // queue lets a producer that is waiting for room go, and makes room for the poison pill, which ends any
+        // read still waiting. A producer released this way finds the stream closed on its next write.
         queue.clear();
-        // We add the poison pill here to make sure that
-        // any pending reads con be unblocked.
-        try {
-            queue.put(POISON_PILL);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("Interrupted while adding the posion pill", e);
+        while (!queue.offer(POISON_PILL)) {
+            queue.clear();
         }
     }
 

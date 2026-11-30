@@ -137,7 +137,8 @@ public abstract class AbstractRpcV2ServerProtocol implements ServerProtocol {
             var body = DataStream.ofInputStream(call.bodyStream(), EVENT_STREAM_MEDIA_TYPE, -1);
             var reader = ProtocolEventStreamReader.<I, SerializableStruct, AwsEventFrame>newReader(
                     body,
-                    AwsEventDecoderFactory.forInputStream(operation, codec(), frame -> frame),
+                    AwsEventDecoderFactory.forInputStream(operation, codec(), frame -> frame)
+                            .withMaxMessageBytes(call.maxEventBytes()),
                     true);
             try {
                 return reader.readInitialEvent();
@@ -173,6 +174,7 @@ public abstract class AbstractRpcV2ServerProtocol implements ServerProtocol {
                     true,
                     AbstractRpcV2ServerProtocol::eventError));
             writer.setInitialEvent(output);
+            writer.sendFailuresAsEvents();
             // Encodes the first event and lets the handler's writes through.
             writer.activate();
             call.response(200, eventStreamHeaders, writer.toDataStream());

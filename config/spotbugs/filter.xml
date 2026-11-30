@@ -212,20 +212,16 @@
         <Bug pattern="EQ_COMPARETO_USE_OBJECT_EQUALS"/>
     </Match>
     <!--
-    ~ An HTTP/2 stream waits under the connection's lock, which its caller holds. await() is called from loops
-    ~ that re-examine the stream, and awaitData() gives the lock up to flush queued frames and takes it back.
+    ~ An HTTP/2 stream waits under the connection's lock, which its caller holds, in loops that re-examine the
+    ~ stream.
     -->
     <Match>
         <Class name="software.amazon.smithy.java.server.http.Http2Stream"/>
         <Or>
-            <Method name="await"/>
             <Method name="awaitData"/>
+            <Method name="awaitWindow"/>
         </Or>
-        <Or>
-            <Bug pattern="WA_AWAIT_NOT_IN_LOOP"/>
-            <Bug pattern="UL_UNRELEASED_LOCK"/>
-            <Bug pattern="UL_UNRELEASED_LOCK_EXCEPTION_PATH"/>
-        </Or>
+        <Bug pattern="WA_AWAIT_NOT_IN_LOOP"/>
     </Match>
 
 </FindBugsFilter>

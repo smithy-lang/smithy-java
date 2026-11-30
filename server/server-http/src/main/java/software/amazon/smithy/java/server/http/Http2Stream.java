@@ -37,6 +37,8 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
     private static final ByteBuffer EMPTY = ByteBuffer.allocate(0);
     private static final byte[] NO_BYTES = new byte[0];
     private static final int PREALLOCATION_CAP = 64 * 1024;
+    /** The buffer that small data frames share when they arrive faster than they are taken. */
+    private static final int SLAB = 4096;
 
     private final Http2Connection connection;
     final int id;
@@ -49,7 +51,9 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
 
     // Guarded by the connection's lock.
     final Condition changed;
-    final ArrayDeque<byte[]> chunks = new ArrayDeque<>(4);
+    /** Request data not yet taken. Every array is full except the last, which holds {@link #tailLength} bytes. */
+    private final ArrayDeque<byte[]> chunks = new ArrayDeque<>(4);
+    private int tailLength;
     private int chunkOffset;
     long received;
     boolean remoteClosed;
@@ -60,8 +64,18 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
     private int unacknowledged;
     long sendWindow;
 
-    /** The tick at which this stream's thread began to wait for the peer, or 0. Read by the sweeper. */
-    volatile int waitingSince;
+    /** Set when the exchange is over: a body stream that some thread still holds reads nothing more. */
+    private boolean ended;
+    /** The thread reading the response body from its source, which is interrupted if the stream is cancelled. */
+    private Thread bodyWaiter;
+    private boolean bodyWaiterInterrupted;
+
+    /**
+     * The ticks at which a thread began to wait for request data, and for send window, or 0. Read by the sweeper.
+     * They are separate because the two waits can be two threads: one reads events while another writes them.
+     */
+    volatile int readWaitingSince;
+    volatile int windowWaitingSince;
     private volatile boolean committed;
     private boolean responseEnded;
     private boolean bodyTaken;
@@ -186,11 +200,20 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
                 || method.equals("CONNECT")) {
             return null;
         }
-        if (authority != null && !hasHost) {
-            try {
-                headers.addHeader(Http2Connection.HOST, authority);
-            } catch (RuntimeException e) {
-                return null;
+        if (authority != null) {
+            if (!hasHost) {
+                try {
+                    headers.addHeader(Http2Connection.HOST, authority);
+                } catch (RuntimeException e) {
+                    return null;
+                }
+            } else {
+                // The request has one authority. A Host that says otherwise would send whatever routes or
+                // authorizes on it somewhere the request line did not name.
+                var hosts = headers.allValues(Http2Connection.HOST);
+                if (hosts.size() != 1 || !hosts.get(0).equals(authority)) {
+                    return null;
+                }
             }
         }
         // The same rules as an HTTP/1 request target in origin form.
@@ -264,31 +287,88 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
         }
     }
 
-    /**
-     * Waits for request data, first sending any frames this thread has queued (window updates). They cannot be
-     * written while the lock is held, and nothing else may send them soon: the reader may be waiting for the very
-     * data the window update would allow. Returns with the lock held; the caller re-examines the stream.
-     */
-    private void awaitData() throws IOException {
-        if (connection.hasQueuedControl()) {
-            connection.lock.unlock();
-            try {
-                connection.flushControl();
-            } finally {
-                connection.lock.lock();
+    /** Whether a trailer section is well formed: no pseudo-headers and nothing that describes a connection. */
+    static boolean validTrailers(List<String> fields) {
+        for (int i = 0; i + 1 < fields.size(); i += 2) {
+            String name = fields.get(i);
+            if (name.isEmpty()) {
+                return false;
             }
-            return;
+            for (int c = 0; c < name.length(); c++) {
+                char ch = name.charAt(c);
+                if (ch >= 'A' && ch <= 'Z' || ch <= 0x20 || ch >= 0x7F || ch == ':') {
+                    return false;
+                }
+            }
+            switch (name) {
+                case "connection", "transfer-encoding", "keep-alive", "upgrade", "proxy-connection", "te",
+                        "content-length", "host" -> {
+                    return false;
+                }
+                default -> {
+                    // an ordinary field
+                }
+            }
         }
-        await();
+        return true;
     }
 
-    /** Waits for the reader to signal a change. The sweeper fails a stream that waits too long. */
-    void await() {
-        waitingSince = Math.max(1, connection.io.tick());
+    /**
+     * Queues request data. Caller holds the lock.
+     *
+     * <p>While the handler keeps up nothing is queued, and a frame's data is kept in an array of its own, which
+     * a buffered body can then use as it is. When data is already waiting, small frames share a slab: the memory
+     * a stream retains is then bounded by its window, not by how many frames the peer cut the window into.
+     */
+    void append(byte[] source, int offset, int length, boolean last) {
+        byte[] tail = chunks.peekLast();
+        if (tail != null) {
+            int n = Math.min(tail.length - tailLength, length);
+            if (n > 0) {
+                System.arraycopy(source, offset, tail, tailLength, n);
+                tailLength += n;
+                offset += n;
+                length -= n;
+            }
+            if (length == 0) {
+                return;
+            }
+        }
+        byte[] chunk = new byte[tail == null || last || length >= SLAB ? length : SLAB];
+        System.arraycopy(source, offset, chunk, 0, length);
+        chunks.add(chunk);
+        tailLength = length;
+    }
+
+    /** Wakes everything waiting on this stream after it was reset or failed. Caller holds the lock. */
+    void cancelledLocked() {
+        changed.signalAll();
+        // A response body read from a source that is itself waiting, such as an event stream nobody is writing
+        // to, would not see the change: nothing more can be sent, so the read is ended.
+        Thread waiter = bodyWaiter;
+        if (waiter != null && !bodyWaiterInterrupted) {
+            bodyWaiterInterrupted = true;
+            waiter.interrupt();
+        }
+    }
+
+    /** Waits for the reader to deliver request data. The sweeper fails a stream that waits too long. */
+    private void awaitData() {
+        readWaitingSince = Math.max(1, connection.io.tick());
         try {
             changed.awaitUninterruptibly();
         } finally {
-            waitingSince = 0;
+            readWaitingSince = 0;
+        }
+    }
+
+    /** Waits for the peer to open the send window. The sweeper fails a stream that waits too long. */
+    void awaitWindow() {
+        windowWaitingSince = Math.max(1, connection.io.tick());
+        try {
+            changed.awaitUninterruptibly();
+        } finally {
+            windowWaitingSince = 0;
         }
     }
 
@@ -389,22 +469,23 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
                 while (true) {
                     byte[] chunk;
                     while ((chunk = chunks.poll()) != null) {
-                        if ((long) filled + chunk.length > maxBytes) {
+                        int length = chunks.isEmpty() ? tailLength : chunk.length;
+                        if ((long) filled + length > maxBytes) {
                             throw new ServerHttpException(413, "Request body too large");
                         }
                         if (body == null && chunks.isEmpty() && remoteClosed) {
                             // The whole body in one piece. The chunk is this request's own array.
-                            return ByteBuffer.wrap(chunk);
+                            return ByteBuffer.wrap(chunk, 0, length);
                         }
                         if (body == null) {
-                            long expected = declaredLength >= 0 ? declaredLength : chunk.length * 2L;
-                            body = new byte[(int) Math.max(chunk.length, Math.min(expected, PREALLOCATION_CAP))];
-                        } else if (filled + chunk.length > body.length) {
-                            body = Arrays.copyOf(body, Math.max(filled + chunk.length, body.length * 2));
+                            long expected = declaredLength >= 0 ? declaredLength : length * 2L;
+                            body = new byte[(int) Math.max(length, Math.min(expected, PREALLOCATION_CAP))];
+                        } else if (filled + length > body.length) {
+                            body = Arrays.copyOf(body, Math.max(filled + length, body.length * 2));
                         }
-                        System.arraycopy(chunk, 0, body, filled, chunk.length);
-                        filled += chunk.length;
-                        consumed(chunk.length);
+                        System.arraycopy(chunk, 0, body, filled, length);
+                        filled += length;
+                        consumed(length);
                     }
                     if (remoteClosed) {
                         break;
@@ -414,7 +495,6 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
                 }
             } finally {
                 connection.lock.unlock();
-                connection.flushControl();
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -442,12 +522,17 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
                 connection.lock.lock();
                 try {
                     while (true) {
+                        if (ended) {
+                            // Another thread kept the stream past its exchange. What was queued is gone.
+                            throw new IOException("The request has ended");
+                        }
                         byte[] chunk = chunks.peek();
                         if (chunk != null) {
-                            int n = Math.min(len, chunk.length - chunkOffset);
+                            int length = chunks.size() == 1 ? tailLength : chunk.length;
+                            int n = Math.min(len, length - chunkOffset);
                             System.arraycopy(chunk, chunkOffset, b, off, n);
                             chunkOffset += n;
-                            if (chunkOffset == chunk.length) {
+                            if (chunkOffset == length) {
                                 chunks.poll();
                                 chunkOffset = 0;
                             }
@@ -462,7 +547,6 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
                     }
                 } finally {
                     connection.lock.unlock();
-                    connection.flushControl();
                 }
             }
         };
@@ -564,7 +648,7 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
             byte[] buffer = new byte[Http2Connection.MAX_FRAME_SIZE];
             long written = 0;
             while (true) {
-                int n = stream.read(buffer, 0, buffer.length);
+                int n = readSource(stream, buffer);
                 if (n < 0) {
                     break;
                 }
@@ -590,6 +674,38 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
         }
     }
 
+    /**
+     * Reads the next piece of a streamed response body from its source. The source may wait for as long as it
+     * likes, for instance for the handler's next event, so the wait ends if the stream is reset or fails.
+     */
+    private int readSource(InputStream source, byte[] buffer) throws IOException {
+        connection.lock.lock();
+        try {
+            checkOpenLocked();
+            bodyWaiter = Thread.currentThread();
+        } finally {
+            connection.lock.unlock();
+        }
+        try {
+            return source.read(buffer, 0, buffer.length);
+        } finally {
+            boolean interrupted;
+            connection.lock.lock();
+            try {
+                // The interrupt is only ever sent between the two locked sections, so it has landed by now.
+                bodyWaiter = null;
+                interrupted = bodyWaiterInterrupted;
+                bodyWaiterInterrupted = false;
+            } finally {
+                connection.lock.unlock();
+            }
+            if (interrupted) {
+                // It was meant for the read alone. What follows on this thread must not see it.
+                Thread.interrupted();
+            }
+        }
+    }
+
     @Override
     public boolean terminate(boolean awaitTransmission) {
         if (done) {
@@ -603,6 +719,11 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
             // stream is reset so that the peer stops and knows.
             needReset = !resetSent && !peerReset && (!remoteClosed || !responseEnded);
             resetSent |= needReset;
+            // A body stream given to another thread reads nothing after this, and a thread waiting in one wakes.
+            ended = true;
+            chunks.clear();
+            chunkOffset = 0;
+            changed.signalAll();
         } finally {
             connection.lock.unlock();
         }

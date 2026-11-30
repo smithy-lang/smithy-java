@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.HttpHeaders;
@@ -33,14 +34,17 @@ import software.amazon.smithy.java.logging.InternalLogger;
  *     stops its own window from reopening.</li>
  *     <li>Each request runs on its own virtual thread, which runs the pipeline and the handler and writes the
  *     response.</li>
- *     <li>Writes are serialised by a lock. Frames the reader must send (acknowledgements, window updates, resets)
- *     are queued and flushed by whichever thread next holds or can take the lock, so the reader is never held up
- *     by a response that is waiting on a slow peer.</li>
+ *     <li>Writes are serialised by a lock. Frames that are not part of a response (acknowledgements, window
+ *     updates, resets, GOAWAY) are queued, and written by whichever response writer next holds the lock or by the
+ *     connection's control writer, a second virtual thread that does nothing else. The reader, the server's
+ *     sweeper and shutdown only queue: none of them ever writes to the socket, so a peer that stops reading
+ *     cannot hold any of them up, and the sweeper stays free to time that write out.</li>
  * </ul>
  *
  * <h2>Memory</h2>
  * A stream buffers at most its receive window of request data, plus, for a non-streaming operation, the body being
- * assembled up to the server's body limit. The number of streams is capped, as is the size of a header block and
+ * assembled up to the server's body limit. Data that arrives in small frames faster than it is taken shares
+ * buffers, so the bound holds for the memory retained and not only for the bytes counted. The number of streams is capped, as is the size of a header block and
  * the number of queued control frames.
  *
  * <h2>Abuse</h2>
@@ -106,6 +110,9 @@ final class Http2Connection {
     private static final int MAX_PRIORITY = 400;
 
     private static final long IDLE_CLAIMED = -1L;
+    private static final long NO_TABLE_CHANGE = -1L;
+    /** How many frames one header block may be spread over. Its bytes are bounded separately. */
+    private static final int MAX_HEADER_FRAGMENTS = 64;
 
     final HttpServer server;
     final TimedIo io;
@@ -120,8 +127,10 @@ final class Http2Connection {
     private int headerBlockLength;
     private int headerBlockStream = -1;
     private int headerBlockFlags;
+    private int headerBlockFragments;
     private int lastStreamId;
-    private long connectionReceived;
+    /** Received and not yet returned to the peer's connection window. */
+    private int connectionReceived;
     private int abuseWindowStart;
     private int resets;
     private int pings;
@@ -149,9 +158,16 @@ final class Http2Connection {
     private final ByteBufferOutputStream headerBuffer = new ByteBufferOutputStream(256);
     private byte[] out = new byte[8 * 1024];
     private volatile int peerMaxFrameSize = MAX_FRAME_SIZE;
-    private volatile int pendingEncoderTableSize = -1;
+    /**
+     * Header table sizes the peer has set and the encoder has not applied yet: the smallest in the high half, the
+     * latest in the low half. Both matter: a table that shrank and grew again has lost its entries.
+     */
+    private final AtomicLong pendingTableSizes = new AtomicLong(NO_TABLE_CHANGE);
     private final ConcurrentLinkedQueue<byte[]> control = new ConcurrentLinkedQueue<>();
     private final AtomicInteger queuedControl = new AtomicInteger();
+    /** Parked while nothing is queued. */
+    private volatile Thread controlWriter;
+    private volatile boolean readerDone;
 
     /**
      * @param buffer bytes already read from the connection
@@ -180,12 +196,19 @@ final class Http2Connection {
     void run() {
         try {
             sendPreface();
+            controlWriter = Thread.startVirtualThread(this::writeControl);
             while (true) {
                 readFrame();
-                flushControlIfFree();
                 if (goingAway && activeStreams.get() == 0) {
-                    return;
+                    break;
                 }
+            }
+            // Nothing is in flight. What is still queued (a GOAWAY, the last acknowledgements) goes out first.
+            writeLock.lock();
+            try {
+                flushControlLocked();
+            } finally {
+                writeLock.unlock();
             }
         } catch (ConnectionError e) {
             LOGGER.debug("HTTP/2 connection error", e);
@@ -194,6 +217,31 @@ final class Http2Connection {
             LOGGER.debug("HTTP/2 connection closed", e);
         } finally {
             failAllStreams();
+            readerDone = true;
+            LockSupport.unpark(controlWriter);
+        }
+    }
+
+    /** The control writer: sends queued frames whenever there are any and no response is being written. */
+    private void writeControl() {
+        try {
+            while (true) {
+                while (control.isEmpty()) {
+                    if (readerDone) {
+                        return;
+                    }
+                    LockSupport.park(this);
+                }
+                writeLock.lock();
+                try {
+                    flushControlLocked();
+                } finally {
+                    writeLock.unlock();
+                }
+            }
+        } catch (IOException e) {
+            LOGGER.debug("Could not write control frames", e);
+            io.timeOut();
         }
     }
 
@@ -252,7 +300,10 @@ final class Http2Connection {
             throw new ConnectionError(FRAME_SIZE_ERROR, "Frame of " + length + " bytes");
         }
         ensure(FRAME_HEADER + length);
-        frameSince = 0;
+        if (headerBlockStream < 0) {
+            // A header block that is still open keeps its deadline: complete frames do not extend it.
+            frameSince = 0;
+        }
         int payload = pos + FRAME_HEADER;
         pos = payload + length;
 
@@ -305,10 +356,12 @@ final class Http2Connection {
             throw new ConnectionError(PROTOCOL_ERROR, "DATA on stream 0");
         }
         // The whole frame counts against flow control, padding included.
+        // The connection window is returned as soon as the reader has seen the bytes, so it never runs out and
+        // holds nothing back: what bounds memory is each stream's window, which is enforced below, times the
+        // number of streams.
         connectionReceived += length;
         if (connectionReceived >= CONNECTION_WINDOW / 2) {
-            // The reader has seen the bytes, which is all the connection window bounds; streams bound themselves.
-            sendControl(windowUpdate(0, (int) connectionReceived));
+            sendControl(windowUpdate(0, connectionReceived));
             connectionReceived = 0;
         }
         int dataStart = payload;
@@ -349,7 +402,7 @@ final class Http2Connection {
             // Padding is consumed as soon as it is seen.
             stream.consumed(length - dataLength);
             if (dataLength > 0) {
-                stream.chunks.add(Arrays.copyOfRange(in, dataStart, dataStart + dataLength));
+                stream.append(in, dataStart, dataLength, end);
                 stream.received += dataLength;
             }
             if (end) {
@@ -391,6 +444,11 @@ final class Http2Connection {
             headerBlockStream = streamId;
             headerBlockFlags = flags;
             headerBlockLength = 0;
+            headerBlockFragments = 0;
+            // The whole block is on one deadline from here, however many frames it takes: see readFrame.
+            if (frameSince == 0) {
+                frameSince = Math.max(1, io.tick());
+            }
             appendHeaderBlock(start, end - start);
         }
     }
@@ -399,10 +457,15 @@ final class Http2Connection {
         if (headerBlockStream < 0 || streamId != headerBlockStream) {
             throw new ConnectionError(PROTOCOL_ERROR, "Unexpected CONTINUATION");
         }
+        // Bounded in number as well as in bytes: an empty fragment adds no bytes.
+        if (++headerBlockFragments > MAX_HEADER_FRAGMENTS) {
+            throw new ConnectionError(ENHANCE_YOUR_CALM, "Header block in too many frames");
+        }
         appendHeaderBlock(payload, length);
         if ((flags & FLAG_END_HEADERS) != 0) {
             int stream = headerBlockStream;
             headerBlockStream = -1;
+            frameSince = 0;
             onHeaderBlock(stream, headerBlockFlags, headerBlock, 0, headerBlockLength);
         }
     }
@@ -438,8 +501,8 @@ final class Http2Connection {
         try {
             existing = streams.get(streamId);
             if (existing != null) {
-                // Trailers. They must end the stream; their content is not used.
-                if (!end || existing.remoteClosed) {
+                // Trailers. They must end the stream and be well formed; their content is not used.
+                if (!end || existing.remoteClosed || !Http2Stream.validTrailers(fields)) {
                     resetLocked(existing, PROTOCOL_ERROR);
                     return;
                 }
@@ -471,21 +534,20 @@ final class Http2Connection {
             sendControl(reset(streamId, PROTOCOL_ERROR));
             return;
         }
-        // The connection stops being idle here. If it was given up as idle in the meantime, nothing starts.
-        if (activeStreams.get() == 0) {
-            long word = idle.get();
-            if (word == IDLE_CLAIMED || !idle.compareAndSet(word, 0)) {
-                throw new IOException("Connection closed as idle");
-            }
-        }
+        // Admission, the count of open streams and the idle word change together under the lock, as they do when
+        // a stream finishes: the word is 0 exactly while a stream is open.
         lock.lock();
         try {
             if (streams.size() >= MAX_CONCURRENT_STREAMS) {
-                if (activeStreams.get() == 0) {
-                    idle.set(idleWord(io.tick()));
-                }
                 sendControl(reset(streamId, REFUSED_STREAM));
                 return;
+            }
+            if (activeStreams.get() == 0) {
+                // The connection stops being idle here. If it was given up as idle in the meantime, nothing starts.
+                long word = idle.get();
+                if (word == IDLE_CLAIMED || !idle.compareAndSet(word, 0)) {
+                    throw new IOException("Connection closed as idle");
+                }
             }
             stream.sendWindow = peerInitialWindow;
             streams.put(streamId, stream);
@@ -519,7 +581,10 @@ final class Http2Connection {
                         throw new ConnectionError(PROTOCOL_ERROR, "Invalid header table size");
                     }
                     // Applied by the next thread to encode a header block, which holds the write lock.
-                    pendingEncoderTableSize = Math.min(value, 4096);
+                    int size = Math.min(value, 4096);
+                    pendingTableSizes.getAndUpdate(pending -> pending == NO_TABLE_CHANGE
+                            ? ((long) size << 32) | size
+                            : ((long) Math.min((int) (pending >>> 32), size) << 32) | size);
                 }
                 case SETTINGS_ENABLE_PUSH -> {
                     if (value != 0 && value != 1) {
@@ -533,6 +598,12 @@ final class Http2Connection {
                     lock.lock();
                     try {
                         int delta = value - peerInitialWindow;
+                        // Checked for every stream before any is changed. A window may go below zero.
+                        for (Http2Stream stream : streams.values()) {
+                            if (stream.sendWindow + delta > Integer.MAX_VALUE) {
+                                throw new ConnectionError(FLOW_CONTROL_ERROR, "Stream window overflow");
+                            }
+                        }
                         peerInitialWindow = value;
                         for (Http2Stream stream : streams.values()) {
                             stream.sendWindow += delta;
@@ -610,7 +681,7 @@ final class Http2Connection {
             Http2Stream stream = streams.get(streamId);
             if (stream != null) {
                 stream.peerReset = true;
-                stream.changed.signalAll();
+                stream.cancelledLocked();
             }
         } finally {
             lock.unlock();
@@ -657,7 +728,7 @@ final class Http2Connection {
     private void resetLocked(Http2Stream stream, int code) throws IOException {
         stream.failure = new IOException("Stream reset: HTTP/2 error " + code);
         stream.resetSent = true;
-        stream.changed.signalAll();
+        stream.cancelledLocked();
         sendControl(reset(stream.id, code));
     }
 
@@ -690,7 +761,7 @@ final class Http2Connection {
                 if (stream.failure == null) {
                     stream.failure = new IOException("Connection closed");
                 }
-                stream.changed.signalAll();
+                stream.cancelledLocked();
             }
         } finally {
             lock.unlock();
@@ -719,7 +790,7 @@ final class Http2Connection {
                 if (!wait) {
                     return 0;
                 }
-                stream.await();
+                stream.awaitWindow();
             }
         } finally {
             lock.unlock();
@@ -729,8 +800,9 @@ final class Http2Connection {
     // ---------------------------------------------------------------- writing
 
     /**
-     * Queues a frame the reader, the sweeper or shutdown needs sent, and sends it now if nothing else is writing.
-     * Never waits for a write in progress.
+     * Queues a frame that is not part of a response. It is written by the response writer that next holds the
+     * write lock, or by the control writer. Never writes and never waits: the reader, the sweeper and shutdown
+     * call this, and none of them may be held up by a peer that is not reading.
      */
     void sendControl(byte[] frame) throws IOException {
         if (queuedControl.incrementAndGet() > MAX_QUEUED_CONTROL_FRAMES) {
@@ -739,30 +811,7 @@ final class Http2Connection {
             throw new IOException("Too many frames waiting to be written");
         }
         control.add(frame);
-        // Never written while holding the stream lock: a slow peer must not stall the reader behind it. Whoever
-        // holds the lock flushes after releasing it.
-        if (!lock.isHeldByCurrentThread()) {
-            flushControlIfFree();
-        }
-    }
-
-    boolean hasQueuedControl() {
-        return !control.isEmpty();
-    }
-
-    /** Sends queued control frames if nothing else is writing. Called after releasing the stream lock. */
-    void flushControl() throws IOException {
-        flushControlIfFree();
-    }
-
-    private void flushControlIfFree() throws IOException {
-        while (!control.isEmpty() && writeLock.tryLock()) {
-            try {
-                flushControlLocked();
-            } finally {
-                writeLock.unlock();
-            }
-        }
+        LockSupport.unpark(controlWriter);
     }
 
     private void flushControlLocked() throws IOException {
@@ -792,10 +841,16 @@ final class Http2Connection {
         writeLock.lock();
         try {
             flushControlLocked();
-            int tableSize = pendingEncoderTableSize;
-            if (tableSize >= 0) {
-                pendingEncoderTableSize = -1;
-                encoder.setMaxTableSize(tableSize);
+            long tableSizes = pendingTableSizes.getAndSet(NO_TABLE_CHANGE);
+            if (tableSizes != NO_TABLE_CHANGE) {
+                // The smallest size the peer set since the last block, then the size it settled on: the encoder
+                // evicts down to the first and tells the peer of both.
+                int smallest = (int) (tableSizes >>> 32);
+                int latest = (int) tableSizes;
+                if (smallest < latest) {
+                    encoder.setMaxTableSize(smallest);
+                }
+                encoder.setMaxTableSize(latest);
             }
             headerBuffer.reset();
             encoder.beginHeaderBlock(headerBuffer);
@@ -839,7 +894,6 @@ final class Http2Connection {
         } finally {
             writeLock.unlock();
         }
-        flushControlIfFree();
     }
 
     private static final HttpHeaders.HeaderWithValueConsumer<Http2Connection> HEADER_ENCODER =
@@ -885,7 +939,6 @@ final class Http2Connection {
         } finally {
             writeLock.unlock();
         }
-        flushControlIfFree();
     }
 
     private int ensureOut(int p, int extra) {
@@ -917,13 +970,12 @@ final class Http2Connection {
             return;
         }
         goingAway = true;
+        // Only queued: shutdown must not wait on this peer. The connection closes when its last stream finishes,
+        // or at once through closeIfIdle if none is open.
         try {
             sendControl(goAwayFrame(NO_ERROR));
         } catch (IOException e) {
             LOGGER.debug("Could not send GOAWAY", e);
-        }
-        if (activeStreams.get() == 0) {
-            io.close();
         }
     }
 
@@ -982,21 +1034,21 @@ final class Http2Connection {
         }
         // A write the peer is not taking.
         io.sweepWrites(tick, readTicks);
-        // Frames queued while something else was writing are normally sent by that writer; this is the backstop.
-        try {
-            flushControlIfFree();
-        } catch (IOException e) {
-            io.timeOut();
-            return;
+        // The control writer is woken when a frame is queued; this costs nothing and covers a missed wake-up.
+        if (!control.isEmpty()) {
+            LockSupport.unpark(controlWriter);
         }
         // Streams waiting on the peer for request data or for send window.
         lock.lock();
         try {
             for (Http2Stream stream : streams.values()) {
-                int waiting = stream.waitingSince;
-                if (waiting != 0 && tick - waiting > readTicks && stream.failure == null) {
+                int reading = stream.readWaitingSince;
+                int writing = stream.windowWaitingSince;
+                if (stream.failure == null
+                        && ((reading != 0 && tick - reading > readTicks)
+                                || (writing != 0 && tick - writing > readTicks))) {
                     stream.failure = new IOException("Timed out waiting for the peer");
-                    stream.changed.signalAll();
+                    stream.cancelledLocked();
                 }
             }
         } finally {

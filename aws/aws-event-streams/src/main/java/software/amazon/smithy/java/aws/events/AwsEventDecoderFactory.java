@@ -32,6 +32,7 @@ public final class AwsEventDecoderFactory<E extends SerializableStruct, IR exten
     private final Codec codec;
     private final Supplier<ShapeBuilder<E>> eventBuilder;
     private final FrameProcessor<AwsEventFrame> frameProcessor;
+    private final int maxMessageBytes;
 
     private AwsEventDecoderFactory(
             InitialEventType initialEventType,
@@ -39,8 +40,10 @@ public final class AwsEventDecoderFactory<E extends SerializableStruct, IR exten
             Schema eventSchema,
             Codec codec,
             Supplier<ShapeBuilder<E>> eventBuilder,
-            FrameProcessor<AwsEventFrame> frameProcessor
+            FrameProcessor<AwsEventFrame> frameProcessor,
+            int maxMessageBytes
     ) {
+        this.maxMessageBytes = maxMessageBytes;
         this.initialEventType = Objects.requireNonNull(initialEventType, "initialEventType");
         this.initialEventBuilder = Objects.requireNonNull(initialEventBuilder, "initialEventBuilder");
         this.eventSchema = Objects.requireNonNull(eventSchema, "eventSchema").isMember() ? eventSchema.memberTarget()
@@ -71,7 +74,8 @@ public final class AwsEventDecoderFactory<E extends SerializableStruct, IR exten
                 operation.inputStreamMember(),
                 codec,
                 (Supplier<ShapeBuilder<IE>>) (Supplier<?>) operation.inputEventBuilderSupplier(),
-                frameProcessor);
+                frameProcessor,
+                AwsFrameDecoder.DEFAULT_MAX_MESSAGE_BYTES);
     }
 
     /**
@@ -95,7 +99,23 @@ public final class AwsEventDecoderFactory<E extends SerializableStruct, IR exten
                 operation.outputStreamMember(),
                 codec,
                 (Supplier<ShapeBuilder<OE>>) (Supplier<?>) operation.outputEventBuilderSupplier(),
-                frameProcessor);
+                frameProcessor,
+                AwsFrameDecoder.DEFAULT_MAX_MESSAGE_BYTES);
+    }
+
+    /**
+     * Returns a factory whose frame decoders refuse a message larger than {@code maxMessageBytes}, headers and
+     * framing included, before storing any of it. A server uses this to bound what one event can make it hold.
+     */
+    public AwsEventDecoderFactory<E, IR> withMaxMessageBytes(int maxMessageBytes) {
+        return new AwsEventDecoderFactory<>(
+                initialEventType,
+                initialEventBuilder,
+                eventSchema,
+                codec,
+                eventBuilder,
+                frameProcessor,
+                maxMessageBytes);
     }
 
     @Override
@@ -105,6 +125,6 @@ public final class AwsEventDecoderFactory<E extends SerializableStruct, IR exten
 
     @Override
     public FrameDecoder<AwsEventFrame> newFrameDecoder() {
-        return new AwsFrameDecoder(frameProcessor);
+        return new AwsFrameDecoder(frameProcessor, maxMessageBytes);
     }
 }
