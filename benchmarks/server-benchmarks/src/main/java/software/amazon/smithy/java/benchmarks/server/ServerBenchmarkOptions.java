@@ -14,6 +14,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import software.amazon.smithy.java.benchmarks.server.loadgen.Wire;
 
 final class ServerBenchmarkOptions {
 
@@ -62,11 +63,8 @@ final class ServerBenchmarkOptions {
             String arg = args[i];
             switch (arg) {
                 case "--mode" -> {
-                    options.mode = value(args, ++i, arg).toLowerCase(Locale.ROOT);
-                    if (!MODE_HTTP.equals(options.mode)) {
-                        throw new IllegalArgumentException(
-                                "Mode '" + options.mode + "' is not implemented yet; only http is available");
-                    }
+                    // Fails for a mode that does not exist.
+                    options.mode = Wire.of(value(args, ++i, arg)).mode();
                 }
                 case "--target" -> options.target = value(args, ++i, arg);
                 case "--protocol" -> {
@@ -147,6 +145,13 @@ final class ServerBenchmarkOptions {
         if (options.concurrency.isEmpty()) {
             throw new IllegalArgumentException("--concurrency needs at least one level");
         }
+        if (options.selfCheck && options.wire() != Wire.HTTP) {
+            throw new IllegalArgumentException(
+                    "--self-check runs against a responder that only speaks HTTP/1.1 in plaintext; use --mode http");
+        }
+        if (options.wire().http2() && EngineTarget.NETTY.equals(options.target)) {
+            throw new IllegalArgumentException("The netty target has no HTTP/2; use --mode http or https with it");
+        }
         if (options.pool < options.generatorThreads) {
             throw new IllegalArgumentException("--pool must be at least --generator-threads");
         }
@@ -161,6 +166,11 @@ final class ServerBenchmarkOptions {
 
     String mode() {
         return mode;
+    }
+
+    /** What the load generator and the server speak. */
+    Wire wire() {
+        return Wire.of(mode);
     }
 
     String target() {
@@ -378,7 +388,9 @@ final class ServerBenchmarkOptions {
                 Closed loop (secondary): completed requests per second at fixed connection counts, with
                 latency and CPU per request.
 
-                  --mode MODE                    http (default). https, h2 and stub are not implemented yet
+                  --mode MODE                    http (default), https, h2c (HTTP/2 in plaintext) or h2
+                                                 (HTTP/2 over TLS). One request in flight per connection in
+                                                 every mode
                   --target NAME                  smithy-http (default), netty
                   --protocol NAMES               Comma-separated: %s (default: all)
                   --load MODEL                   open, closed or both (default: both)

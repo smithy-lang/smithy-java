@@ -102,12 +102,28 @@ class ServerBenchmarkOptionsTest {
     }
 
     @Test
+    void acceptsEveryWireMode() {
+        for (String mode : new String[] {"http", "https", "h2c", "h2", "H2"}) {
+            var options = ServerBenchmarkOptions.parse(new String[] {"--mode", mode});
+            assertThat(options.mode()).isEqualTo(mode.toLowerCase(java.util.Locale.ROOT));
+            assertThat(options.wire().mode()).isEqualTo(options.mode());
+        }
+        assertThat(ServerBenchmarkOptions.parse(new String[] {"--mode", "https", "--target", "netty"}).wire().tls())
+                .isTrue();
+    }
+
+    @Test
     void rejectsWhatIsNotImplemented() {
         assertThatIllegalArgumentException()
-                .isThrownBy(() -> ServerBenchmarkOptions.parse(new String[] {"--mode", "h2"}))
-                .withMessageContaining("not implemented");
+                .isThrownBy(() -> ServerBenchmarkOptions.parse(new String[] {"--mode", "h3"}))
+                .withMessageContaining("Unknown mode");
+        // The canned responder of the self-check speaks HTTP/1.1 in plaintext only, and Netty has no HTTP/2.
         assertThatIllegalArgumentException()
-                .isThrownBy(() -> ServerBenchmarkOptions.parse(new String[] {"--mode", "https"}));
+                .isThrownBy(() -> ServerBenchmarkOptions.parse(new String[] {"--mode", "h2", "--self-check"}))
+                .withMessageContaining("--self-check");
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> ServerBenchmarkOptions.parse(new String[] {"--mode", "h2c", "--target", "netty"}))
+                .withMessageContaining("HTTP/2");
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> ServerBenchmarkOptions.parse(new String[] {"--protocol", "restXml"}));
         assertThatIllegalArgumentException()

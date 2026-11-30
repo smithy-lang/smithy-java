@@ -7,6 +7,7 @@ package software.amazon.smithy.java.benchmarks.server;
 
 import java.net.InetSocketAddress;
 import java.util.Map;
+import software.amazon.smithy.java.benchmarks.server.loadgen.Wire;
 import software.amazon.smithy.java.server.Service;
 
 /**
@@ -37,9 +38,17 @@ interface ServerTarget extends AutoCloseable {
     void close() throws Exception;
 
     static ServerTarget create(String name) {
+        return create(name, Wire.HTTP);
+    }
+
+    /**
+     * @param wire what the server is to speak: TLS or not. The engines serve HTTP/1.1 and, where they have it,
+     *        HTTP/2 on the same listener, so only TLS changes how the server is set up.
+     */
+    static ServerTarget create(String name, Wire wire) {
         return switch (name) {
-            case EngineTarget.SMITHY_HTTP -> new EngineTarget(EngineTarget.SMITHY_HTTP, "smithy");
-            case EngineTarget.NETTY -> new EngineTarget(EngineTarget.NETTY, "netty");
+            case EngineTarget.SMITHY_HTTP -> new EngineTarget(EngineTarget.SMITHY_HTTP, "smithy", wire);
+            case EngineTarget.NETTY -> new EngineTarget(EngineTarget.NETTY, "netty", wire);
             default -> throw new IllegalArgumentException("Unknown target '" + name + "'. Expected: "
                     + EngineTarget.SMITHY_HTTP + ", " + EngineTarget.NETTY);
         };

@@ -39,6 +39,7 @@ dependencies {
     implementation(project(":context"))
     implementation(project(":framework-errors"))
     implementation(project(":http:http-api"))
+    implementation(project(":http:http-hpack"))
     implementation(project(":http:http-binding"))
     implementation(project(":codecs:json-codec", configuration = "shadow"))
     implementation(project(":codecs:cbor-codec"))

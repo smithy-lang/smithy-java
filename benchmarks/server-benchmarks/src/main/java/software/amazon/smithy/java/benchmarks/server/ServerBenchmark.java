@@ -36,6 +36,7 @@ import software.amazon.smithy.java.benchmarks.server.loadgen.LoadGeneratorClient
 import software.amazon.smithy.java.benchmarks.server.loadgen.Pinning;
 import software.amazon.smithy.java.benchmarks.server.loadgen.RateGenerator;
 import software.amazon.smithy.java.benchmarks.server.loadgen.RateRules;
+import software.amazon.smithy.java.benchmarks.server.loadgen.Wire;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.model.node.ArrayNode;
 import software.amazon.smithy.model.node.Node;
@@ -123,13 +124,19 @@ public final class ServerBenchmark {
     private static final class Serving implements AutoCloseable {
         private final ServerTarget target;
         private final CurrentCase current;
+        private final Wire wire;
         private final Map<ServerProtocol, CaseClient> clients = new EnumMap<>(ServerProtocol.class);
         private InetSocketAddress address;
         private int restarts;
 
         Serving(ServerTarget target, CurrentCase current) throws Exception {
+            this(target, current, Wire.HTTP);
+        }
+
+        Serving(ServerTarget target, CurrentCase current, Wire wire) throws Exception {
             this.target = target;
             this.current = current;
+            this.wire = wire;
             this.address = target.start(ServerDataPlaneService.create(current));
         }
 
@@ -139,7 +146,7 @@ public final class ServerBenchmark {
 
         CaseClient client(String caseId) {
             return clients.computeIfAbsent(ServerProtocol.forBenchmarkId(caseId),
-                    protocol -> new CaseClient(protocol, address));
+                    protocol -> new CaseClient(protocol, address, wire));
         }
 
         /**
@@ -188,11 +195,12 @@ public final class ServerBenchmark {
                     + (options.openLoop() ? pointRates(options, table, caseId).size() : 0);
         }
 
-        try (ServerTarget target = ServerTarget.create(options.target());
+        try (ServerTarget target = ServerTarget.create(options.target(), options.wire());
                 LoadGeneratorClient generator = LoadGeneratorClient.launch(
                         generatorJvmFlags(options),
                         plan.generatorCommandPrefix());
-                Serving serving = new Serving(target, current)) {
+                Serving serving = new Serving(target, current, options.wire())) {
+            generator.wire(options.wire());
             System.err.println("target: " + target.name() + ", " + target.description());
             System.err.println(plan.pinned()
                     ? "pinned: server on CPUs " + plan.serverCpus() + " (" + plan.serverCores()

@@ -64,7 +64,7 @@ java -Xbatch -jar benchmarks/server-benchmarks/build/libs/smithy-java-server-ben
 
 | Option | Default | Purpose |
 |---|---|---|
-| `--mode http` | `http` | HTTP/1.1 plaintext. `https`, `h2` and `stub` are not implemented |
+| `--mode MODE` | `http` | `http`, `https`, `h2c` or `h2`. See [Modes](#modes) |
 | `--target NAME` | `smithy-http` | Server implementation under test |
 | `--protocol NAMES` | all | `rpcv2Cbor`, `restJson1` |
 | `--load MODEL` | `both` | `open`, `closed` or `both` |
@@ -83,6 +83,47 @@ java -Xbatch -jar benchmarks/server-benchmarks/build/libs/smithy-java-server-ben
 | `--quick` | off | Short warmup and window for smoke tests; marked in the results |
 | `--inject-spin-micros N` | off | Verification: busy-spin in every handler call |
 | `--inject-lock-sleep-micros N` | off | Verification: sleep under one global lock in every handler call |
+
+## Modes
+
+| Mode | What the generator and the server speak |
+|---|---|
+| `http` | HTTP/1.1 in plaintext |
+| `https` | HTTP/1.1 over TLS |
+| `h2c` | HTTP/2 in plaintext, with prior knowledge |
+| `h2` | HTTP/2 over TLS, negotiated with ALPN |
+
+**The workload is the same in every mode: one request in flight per connection**, over the same pool in the
+open loop and the same connection counts in the closed loop. An HTTP/2 connection carries one stream at a time.
+The modes therefore differ in what a request costs on the wire (record encryption, frames, header compression)
+and can be read against each other. They say nothing about many streams sharing a connection, which is where an
+HTTP/2 server's write path and flow control are contended; that needs a multiplexed workload, which does not
+exist yet.
+
+- **The same request.** A case's request is captured once as HTTP/1.1 bytes. On an HTTP/2 connection the
+  generator sends the same method, target, headers and body as frames, leaving out the headers that describe an
+  HTTP/1.1 connection. Each connection compresses headers with its own table, as a client does: the first
+  request spells its headers out and later ones refer to the table. The server compresses its responses the
+  same way and the generator decodes every header block.
+- **The same checks.** Every response is checked for its status, its number of header fields and its body
+  length, in every mode. On HTTP/2 the count leaves out `:status`.
+- **TLS.** The server gets a self-signed EC P-256 certificate made with `keytool` when the run starts, and the
+  generator accepts it unverified: it only ever talks to that server on loopback. Both ends use the JDK's TLS
+  provider. The negotiated version and cipher suite are in `metadata.target_description`. The handshake is
+  outside every measured window, except for a connection the open loop replaces after a timeout.
+- **Flow control.** The generator opens its receive windows as far as they go, so it never holds the server
+  back. It sends a request whole and does not wait for window in the middle of one: a request body larger than
+  the windows the server grants fails the run instead of being sent in violation of them.
+- **The generator pays too.** Encryption and framing cost the generator CPU as well as the server. Whether it
+  kept its schedule is judged by the same tolerances as in `http`; a point it could not carry is invalid, not a
+  server result. `--generator-threads` raises its capacity.
+- **Rates.** The rate table was derived from `http` runs. A server that is slower in another mode is offered
+  the same rates and may fail points it passes in `http`; that is a result. Use `--rates` to explore.
+- **Not available:** `--self-check` outside `http` (its canned responder speaks HTTP/1.1 in plaintext), and
+  HTTP/2 with the `netty` target, which has none.
+
+Results in different modes are different benchmarks: `metadata.mode` records the mode and the comparison script
+refuses to compare runs whose modes differ.
 
 ## Pinning
 

@@ -50,14 +50,16 @@ public final class LoadGeneratorClient implements AutoCloseable {
      */
     public static final List<String> JVM_LOG_FLAGS = List.of("-Xlog:safepoint,gc:stdout:tm,un,tags");
 
-    public static final String RATE_DESCRIPTION = "HTTP/1.1 replay client in a child JVM, open loop: a few threads, "
-            + "each a non-blocking loop over its own share of a fixed connection pool, offer the pre-serialized "
-            + "request on a fixed schedule; latency runs from an arrival's scheduled time to its response fully "
-            + "read; one request per connection, no pipelining";
+    public static final String RATE_DESCRIPTION =
+            "Replay client in a child JVM speaking the run's mode, open loop: a few threads, "
+                    + "each a non-blocking loop over its own share of a fixed connection pool, offer the pre-serialized "
+                    + "request on a fixed schedule; latency runs from an arrival's scheduled time to its response fully "
+                    + "read; one request per connection, no pipelining and one HTTP/2 stream";
 
-    public static final String DESCRIPTION = "HTTP/1.1 replay client in a child JVM: one blocking thread per "
-            + "keep-alive connection writes the pre-serialized request, frames and checks the response, and "
-            + "records the time from just before the write to the response fully read; closed loop, no pipelining";
+    public static final String DESCRIPTION =
+            "Replay client in a child JVM speaking the run's mode: one blocking thread per "
+                    + "keep-alive connection writes the pre-serialized request, frames and checks the response, and "
+                    + "records the time from just before the write to the response fully read; closed loop, no pipelining and one HTTP/2 stream";
 
     private static final int CONTROL_TIMEOUT_MILLIS = 600_000;
     private static final int START_TIMEOUT_SECONDS = 60;
@@ -155,6 +157,14 @@ public final class LoadGeneratorClient implements AutoCloseable {
             socket.close();
             throw e;
         }
+    }
+
+    /** See {@link LoadGenerator#wire}. */
+    public void wire(Wire wire) throws IOException {
+        out.writeByte(LoadGenerator.OP_WIRE);
+        out.writeUTF(wire.mode());
+        out.flush();
+        expectOk("wire");
     }
 
     /** See {@link LoadGenerator#prepare}. */

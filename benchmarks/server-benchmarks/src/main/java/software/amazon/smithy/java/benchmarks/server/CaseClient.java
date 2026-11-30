@@ -18,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import software.amazon.smithy.java.benchmarks.server.loadgen.RawResponse;
 import software.amazon.smithy.java.benchmarks.server.loadgen.ReplayConnection;
+import software.amazon.smithy.java.benchmarks.server.loadgen.Wire;
 import software.amazon.smithy.java.client.core.ClientTransport;
 import software.amazon.smithy.java.client.core.MessageExchange;
 import software.amazon.smithy.java.client.http.HttpMessageExchange;
@@ -34,12 +35,22 @@ final class CaseClient implements AutoCloseable {
 
     private final ServerProtocol protocol;
     private final InetSocketAddress server;
+    private final Wire wire;
     private final Transport transport = new Transport();
     private final Object client;
 
     CaseClient(ServerProtocol protocol, InetSocketAddress server) {
+        this(protocol, server, Wire.HTTP);
+    }
+
+    /**
+     * @param wire what the checked call is sent over. The request is captured as HTTP/1.1 bytes whatever this
+     *        is: on an HTTP/2 connection the same request is sent as the equivalent frames.
+     */
+    CaseClient(ServerProtocol protocol, InetSocketAddress server, Wire wire) {
         this.protocol = protocol;
         this.server = server;
+        this.wire = wire;
         this.client = protocol.newClient(transport, "http://" + server.getHostString() + ":" + server.getPort());
     }
 
@@ -156,7 +167,7 @@ final class CaseClient implements AutoCloseable {
                 String wire = new String(lastRequest, StandardCharsets.ISO_8859_1);
                 System.err.println("captured request head:\n" + wire.substring(0, wire.indexOf("\r\n\r\n")));
             }
-            try (var connection = ReplayConnection.open(server)) {
+            try (var connection = ReplayConnection.open(server, wire)) {
                 lastResponse = connection.exchange(lastRequest, lastHead);
             } catch (IOException e) {
                 throw new UncheckedIOException("The checked call to the server failed", e);

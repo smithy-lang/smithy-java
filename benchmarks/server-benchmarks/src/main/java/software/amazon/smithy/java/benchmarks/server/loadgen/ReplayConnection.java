@@ -6,19 +6,22 @@
 package software.amazon.smithy.java.benchmarks.server.loadgen;
 
 import java.io.Closeable;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * One keep-alive HTTP/1.1 connection that writes pre-serialized request bytes and frames the response.
- * One request at a time, no pipelining. Not thread-safe.
+ * One keep-alive connection that writes pre-serialized request bytes and frames the response, in any of the
+ * modes of {@link Wire}. The request is always given as HTTP/1.1 bytes; on an HTTP/2 connection it is sent as
+ * the equivalent frames. One request at a time, no pipelining and one stream. Not thread-safe.
  */
 public final class ReplayConnection implements Closeable {
 
@@ -38,28 +41,89 @@ public final class ReplayConnection implements Closeable {
     private final Socket socket;
     private final OutputStream out;
     private final InputStream in;
+    /** Reads HTTP/1.1 responses. Null on an HTTP/2 connection. */
     private final Http1ResponseReader reader;
+    /** Null on an HTTP/1.1 connection. */
+    private final Http2Framing http2;
+    private final boolean tls;
+    private final byte[] frameBytes;
+    /** The HTTP/1.1 bytes last sent on an HTTP/2 connection, and what they are in HTTP/2. */
+    private byte[] lastRequest;
+    private Http2Framing.Request lastHttp2Request;
     private long lastWriteNanos;
     private long lastResponseNanos;
 
-    private ReplayConnection(Socket socket) throws IOException {
+    private ReplayConnection(Socket socket, Wire wire) throws IOException {
         this.socket = socket;
         this.out = socket.getOutputStream();
         this.in = socket.getInputStream();
-        this.reader = new Http1ResponseReader(in);
+        this.tls = wire.tls();
+        if (wire.http2()) {
+            this.reader = null;
+            this.http2 = new Http2Framing();
+            this.frameBytes = new byte[32 * 1024];
+            // The connection is ready for a request once the server's settings have arrived.
+            write(http2.preface());
+            while (!http2.ready()) {
+                readFrames();
+            }
+            ByteBuffer acknowledgement = http2.pendingControl();
+            if (acknowledgement != null) {
+                write(acknowledgement);
+            }
+        } else {
+            this.reader = new Http1ResponseReader(in);
+            this.http2 = null;
+            this.frameBytes = null;
+        }
     }
 
+    /** Opens an HTTP/1.1 plaintext connection. */
     public static ReplayConnection open(InetSocketAddress server) throws IOException {
-        var socket = new Socket();
+        return open(server, Wire.HTTP);
+    }
+
+    public static ReplayConnection open(InetSocketAddress server, Wire wire) throws IOException {
+        Socket socket = wire.openSocket(server, CONNECT_TIMEOUT_MILLIS);
         try {
-            socket.setTcpNoDelay(true);
-            socket.connect(server, CONNECT_TIMEOUT_MILLIS);
             socket.setSoTimeout(READ_TIMEOUT_MILLIS);
-            return new ReplayConnection(socket);
+            return new ReplayConnection(socket, wire);
         } catch (IOException | RuntimeException e) {
             socket.close();
             throw e;
         }
+    }
+
+    private void write(ByteBuffer bytes) throws IOException {
+        out.write(bytes.array(), bytes.arrayOffset() + bytes.position(), bytes.remaining());
+    }
+
+    /**
+     * Reads once from the connection and takes the frames read.
+     *
+     * @return true if the awaited response ended
+     */
+    private boolean readFrames() throws IOException {
+        int n = in.read(frameBytes);
+        if (n < 0) {
+            throw new EOFException("The server closed the connection");
+        }
+        ByteBuffer read = ByteBuffer.wrap(frameBytes, 0, n);
+        boolean ended = false;
+        // A response's last frame can be followed by frames that belong to no stream.
+        while (read.hasRemaining()) {
+            ended |= http2.feed(read);
+        }
+        return ended;
+    }
+
+    /** Starts a request on an HTTP/2 connection and returns its frames. */
+    private ByteBuffer http2Request(byte[] request) throws IOException {
+        if (request != lastRequest) {
+            lastHttp2Request = Http2Framing.Request.of(request, tls);
+            lastRequest = request;
+        }
+        return http2.request(lastHttp2Request);
     }
 
     /**
@@ -69,6 +133,22 @@ public final class ReplayConnection implements Closeable {
      * @throws IOException on a framing error, or if the server asks to close the connection
      */
     public int replay(byte[] request, boolean headRequest) throws IOException {
+        if (http2 != null) {
+            // Frames that belong to no stream, such as a window update, may be waiting: they are not a response.
+            while (in.available() > 0) {
+                if (readFrames()) {
+                    throw new IOException("The server sent a response to no request");
+                }
+            }
+            ByteBuffer frames = http2Request(request);
+            lastWriteNanos = System.nanoTime();
+            write(frames);
+            while (!readFrames()) {
+                // more frames to come
+            }
+            lastResponseNanos = System.nanoTime();
+            return http2.status();
+        }
         // One request, one response. Bytes waiting before a request is sent mean the server answered more often
         // than it was asked, and every later response would be taken for the wrong request.
         if (reader.hasUnreadBytes() || in.available() > 0) {
@@ -96,6 +176,18 @@ public final class ReplayConnection implements Closeable {
     public RawResponse exchange(byte[] request, boolean headRequest) throws IOException {
         ScheduledFuture<?> deadline = closeAfterDeadline();
         try {
+            if (http2 != null) {
+                http2.capture(true);
+                try {
+                    write(http2Request(request));
+                    while (!readFrames()) {
+                        // more frames to come
+                    }
+                    return http2.response();
+                } finally {
+                    http2.capture(false);
+                }
+            }
             out.write(request);
             return reader.read(headRequest);
         } catch (IOException e) {
@@ -103,6 +195,15 @@ public final class ReplayConnection implements Closeable {
         } finally {
             deadline.cancel(false);
         }
+    }
+
+    /** Closes {@code target} after a time, unless the returned future is cancelled first. */
+    static ScheduledFuture<?> closeAfter(Closeable target, int millis) {
+        return DEADLINES.schedule(() -> {
+            try {
+                target.close();
+            } catch (IOException e) {}
+        }, millis, TimeUnit.MILLISECONDS);
     }
 
     /** A read has a socket timeout but a write does not, so the deadline is enforced by closing the socket. */
@@ -132,17 +233,17 @@ public final class ReplayConnection implements Closeable {
 
     /** Number of header lines in the last response read. */
     public int lastHeaderCount() {
-        return reader.headerCount();
+        return http2 != null ? http2.headerCount() : reader.headerCount();
     }
 
     /** Body bytes of the last response read by {@link #replay}. */
     public long lastBodyBytes() {
-        return reader.bodyBytes();
+        return http2 != null ? http2.bodyBytes() : reader.bodyBytes();
     }
 
     /** True if the server asked to close after the last response. */
     public boolean connectionClose() {
-        return reader.connectionClose();
+        return http2 == null && reader.connectionClose();
     }
 
     @Override

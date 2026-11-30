@@ -22,6 +22,7 @@ import java.net.Socket;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -65,6 +66,7 @@ public final class LoadGenerator implements Closeable {
     static final byte OP_RATE_WINDOW = 8;
     static final byte OP_RATE_END = 9;
     static final byte OP_COLLECT_GARBAGE = 10;
+    static final byte OP_WIRE = 11;
     static final byte REPLY_OK = 0;
     static final byte REPLY_ERROR = 1;
     static final byte WINDOW_OPENED = 2;
@@ -78,6 +80,7 @@ public final class LoadGenerator implements Closeable {
     private final List<Worker> workers = new ArrayList<>();
     /** The open-loop mode. It has its own connections; the two modes are not used at the same time. */
     private final RateGenerator rate = new RateGenerator();
+    private Wire wire = Wire.HTTP;
     private byte[] request;
     private int expectedStatus;
     private long expectedBodyBytes;
@@ -101,6 +104,15 @@ public final class LoadGenerator implements Closeable {
         }
         // Exit even if a worker thread is stuck in a read.
         System.exit(0);
+    }
+
+    /**
+     * Sets what the connections prepared from now on speak, in both load models. HTTP/1.1 in plaintext until
+     * this is called.
+     */
+    public void wire(Wire wire) {
+        this.wire = Objects.requireNonNull(wire, "wire");
+        rate.wire(wire);
     }
 
     /**
@@ -143,7 +155,7 @@ public final class LoadGenerator implements Closeable {
         this.broken = false;
         try {
             for (int i = 0; i < connections; i++) {
-                var connection = ReplayConnection.open(server);
+                var connection = ReplayConnection.open(server, wire);
                 var worker = new Worker(connection, i);
                 workers.add(worker);
                 // Bounded, unlike a replay inside a run: nothing else watches a connection that stalls here.
@@ -377,6 +389,10 @@ public final class LoadGenerator implements Closeable {
                             throw new ProtocolException("Expected body length " + bodyLength + " is out of range");
                         }
                         prepare(new InetSocketAddress(host, port), connections, bytes, status, head, bodyLength);
+                        out.writeByte(REPLY_OK);
+                    }
+                    case OP_WIRE -> {
+                        wire(Wire.of(in.readUTF()));
                         out.writeByte(REPLY_OK);
                     }
                     case OP_RUN, OP_RUN_FOR -> {

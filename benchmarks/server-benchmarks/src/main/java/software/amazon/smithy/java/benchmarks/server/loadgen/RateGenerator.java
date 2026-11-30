@@ -22,6 +22,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -80,6 +81,8 @@ public final class RateGenerator implements Closeable {
     private static final int IDLE = 1;
     private static final int WRITING = 2;
     private static final int READING = 3;
+    /** Connected, and setting the connection up: the TLS handshake, then the HTTP/2 preface and settings. */
+    private static final int OPENING = 4;
     private static final int RESOLVED = 4;
 
     private static final int COMPLETED = 0;
@@ -87,7 +90,10 @@ public final class RateGenerator implements Closeable {
     private static final int TIMED_OUT = 2;
 
     private InetSocketAddress server;
+    private Wire wire = Wire.HTTP;
     private ByteBuffer request;
+    /** The request as HTTP/2 says it, or null when the connections speak HTTP/1.1. */
+    private Http2Framing.Request http2Request;
     private int expectedStatus;
     private long expectedBodyBytes;
     private int expectedHeaderCount;
@@ -176,6 +182,7 @@ public final class RateGenerator implements Closeable {
         closeShards();
         this.server = server;
         this.request = ByteBuffer.allocateDirect(request.length).put(request).flip().asReadOnlyBuffer();
+        this.http2Request = wire.http2() ? Http2Framing.Request.of(request, wire.tls()) : null;
         this.expectedStatus = expectedStatus;
         this.headRequest = headRequest;
         this.expectedBodyBytes = expectedBodyBytes;
@@ -202,7 +209,10 @@ public final class RateGenerator implements Closeable {
         this.shards = created;
     }
 
-    private SocketChannel checkedConnection(int index, byte[] bytes) throws IOException {
+    private Conn checkedConnection(int index, byte[] bytes) throws IOException {
+        if (wire != Wire.HTTP) {
+            return checkedConnectionOver(index);
+        }
         SocketChannel channel = SocketChannel.open();
         try {
             channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
@@ -234,11 +244,107 @@ public final class RateGenerator implements Closeable {
                 throw new IOException("Connection " + index + ": the server sent more than one response");
             }
             channel.configureBlocking(false);
-            return channel;
+            return new Conn(channel, Link.open(channel, wire, server), null, request);
         } catch (IOException | RuntimeException e) {
             channel.close();
             throw e;
         }
+    }
+
+    /**
+     * Opens a connection over TLS, HTTP/2 or both, sets it up and sends one checked request on it, all in
+     * blocking mode: the same checks as the plaintext HTTP/1.1 path, through the layers a run uses.
+     */
+    private Conn checkedConnectionOver(int index) throws IOException {
+        SocketChannel channel = SocketChannel.open();
+        // A blocking channel read has no timeout of its own: nothing else watches a connection that stalls here.
+        var deadline = ReplayConnection.closeAfter(channel, PREPARE_TIMEOUT_MILLIS);
+        try {
+            channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+            channel.socket().connect(server, PREPARE_TIMEOUT_MILLIS);
+            Link link = Link.open(channel, wire, server);
+            if (link.handshake() != 0) {
+                throw new IOException("Connection " + index + ": the TLS handshake did not finish");
+            }
+            Http2Framing http2 = wire.http2() ? new Http2Framing() : null;
+            Conn conn = new Conn(channel, link, http2, request);
+            ByteBuffer read = ByteBuffer.allocate(READ_BUFFER);
+            ByteBuffer out;
+            if (http2 != null) {
+                writeAll(link, http2.preface());
+                while (!http2.ready()) {
+                    readSome(link, read);
+                    while (read.hasRemaining()) {
+                        if (http2.feed(read)) {
+                            throw new IOException("Connection " + index + ": a response to no request");
+                        }
+                    }
+                }
+                out = http2.request(http2Request);
+            } else {
+                conn.parser.reset(headRequest);
+                out = conn.out.clear();
+            }
+            writeAll(link, out);
+            boolean ended = false;
+            while (!ended) {
+                readSome(link, read);
+                while (read.hasRemaining()) {
+                    if (http2 != null) {
+                        ended |= http2.feed(read);
+                    } else if (conn.parser.feed(read)) {
+                        ended = true;
+                        if (read.hasRemaining()) {
+                            throw new IOException("Connection " + index + ": the server sent more than one response");
+                        }
+                    }
+                }
+            }
+            if (conn.status() != expectedStatus) {
+                throw new IOException("Connection " + index + " got status " + conn.status() + ", expected "
+                        + expectedStatus);
+            }
+            if (conn.bodyBytes() != expectedBodyBytes) {
+                throw new IOException("Connection " + index + " got a response body of " + conn.bodyBytes()
+                        + " bytes, expected " + expectedBodyBytes);
+            }
+            if (index == 0) {
+                expectedHeaderCount = conn.headerCount();
+            } else if (conn.headerCount() != expectedHeaderCount) {
+                throw new IOException("Connection " + index + " got " + conn.headerCount()
+                        + " response headers, connection 0 got " + expectedHeaderCount);
+            }
+            if (conn.connectionClose()) {
+                throw new IOException("Connection " + index + ": the server asked to close the connection; "
+                        + "replay needs keep-alive");
+            }
+            channel.configureBlocking(false);
+            return conn;
+        } catch (IOException | RuntimeException e) {
+            channel.close();
+            if (deadline.isDone() && !deadline.isCancelled()) {
+                throw new IOException("Connection " + index + " was not ready within " + PREPARE_TIMEOUT_MILLIS
+                        + " ms", e);
+            }
+            throw e;
+        } finally {
+            deadline.cancel(false);
+        }
+    }
+
+    private static void writeAll(Link link, ByteBuffer bytes) throws IOException {
+        if (!link.write(bytes)) {
+            throw new IOException("A blocking write did not write everything");
+        }
+    }
+
+    private static void readSome(Link link, ByteBuffer into) throws IOException {
+        into.clear();
+        int n = link.read(into);
+        if (n < 0) {
+            throw new EOFException("The server closed the connection");
+        }
+        into.flip();
     }
 
     /**
@@ -593,6 +699,14 @@ public final class RateGenerator implements Closeable {
         closeShards();
     }
 
+    /** Sets what the connections prepared from now on speak. HTTP/1.1 in plaintext until this is called. */
+    public void wire(Wire wire) {
+        if (running) {
+            throw new IllegalStateException("Call end before changing the wire");
+        }
+        this.wire = Objects.requireNonNull(wire, "wire");
+    }
+
     private void closeShards() {
         for (Shard shard : shards) {
             shard.close();
@@ -745,10 +859,16 @@ public final class RateGenerator implements Closeable {
 
     /** One connection for as long as its channel lives. A replacement is another object. */
     private static final class Conn {
-        final int slot;
+        int slot;
         final SocketChannel channel;
-        final ByteBuffer out;
+        /** The socket, or TLS over it. */
+        final Link link;
+        /** The HTTP/2 side of the connection, or null on an HTTP/1.1 connection. */
+        final Http2Framing http2;
+        /** The bytes being written: the request, or for HTTP/2 whatever the framing produced last. */
+        ByteBuffer out;
         final Http1ResponseParser parser = new Http1ResponseParser();
+        boolean prefaceSent;
         SelectionKey key;
         int state;
         /** Set when the channel is given up, so a key selected earlier in the same poll is ignored. */
@@ -765,10 +885,27 @@ public final class RateGenerator implements Closeable {
         /** Passes over the sockets in which bytes of the current response were looked for. */
         int readPasses;
 
-        Conn(int slot, SocketChannel channel, ByteBuffer request) {
-            this.slot = slot;
+        Conn(SocketChannel channel, Link link, Http2Framing http2, ByteBuffer request) {
             this.channel = channel;
-            this.out = request.duplicate();
+            this.link = link;
+            this.http2 = http2;
+            this.out = http2 == null ? request.duplicate() : null;
+        }
+
+        int status() {
+            return http2 != null ? http2.status() : parser.status();
+        }
+
+        int headerCount() {
+            return http2 != null ? http2.headerCount() : parser.headerCount();
+        }
+
+        long bodyBytes() {
+            return http2 != null ? http2.bodyBytes() : parser.bodyBytes();
+        }
+
+        boolean connectionClose() {
+            return http2 == null && parser.connectionClose();
         }
     }
 
@@ -844,9 +981,9 @@ public final class RateGenerator implements Closeable {
             this.waitingMask = capacity - 1;
         }
 
-        void adopt(SocketChannel channel) throws IOException {
-            var conn = new Conn(adopted, channel, request);
-            conn.key = channel.register(selector, SelectionKey.OP_READ, conn);
+        void adopt(Conn conn) throws IOException {
+            conn.slot = adopted;
+            conn.key = conn.channel.register(selector, SelectionKey.OP_READ, conn);
             conn.state = IDLE;
             slots[adopted++] = conn;
             idle.add(conn);
@@ -1229,8 +1366,10 @@ public final class RateGenerator implements Closeable {
             conn.partial = false;
             conn.readPasses = 0;
             conn.state = WRITING;
-            conn.out.clear();
-            conn.parser.reset(headRequest);
+            if (conn.http2 == null) {
+                conn.out.clear();
+                conn.parser.reset(headRequest);
+            }
             active++;
             if (conn.member) {
                 stats.sent++;
@@ -1239,6 +1378,9 @@ public final class RateGenerator implements Closeable {
                 }
             }
             try {
+                if (conn.http2 != null) {
+                    conn.out = conn.http2.request(http2Request);
+                }
                 write(conn);
             } catch (IOException e) {
                 connectionFailed(conn);
@@ -1246,8 +1388,7 @@ public final class RateGenerator implements Closeable {
         }
 
         private void write(Conn conn) throws IOException {
-            conn.channel.write(conn.out);
-            if (conn.out.hasRemaining()) {
+            if (!conn.link.write(conn.out)) {
                 if (!conn.partial) {
                     conn.partial = true;
                     conn.key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
@@ -1278,9 +1419,13 @@ public final class RateGenerator implements Closeable {
                 if (conn.state == CONNECTING) {
                     if (key.isConnectable() && conn.channel.finishConnect()) {
                         key.interestOps(SelectionKey.OP_READ);
-                        connecting--;
-                        release(conn);
+                        conn.state = OPENING;
+                        open(conn);
                     }
+                    return;
+                }
+                if (conn.state == OPENING) {
+                    open(conn);
                     return;
                 }
                 if (key.isWritable() && conn.state == WRITING) {
@@ -1292,6 +1437,54 @@ public final class RateGenerator implements Closeable {
             } catch (IOException e) {
                 connectionFailed(conn);
             }
+        }
+
+        /**
+         * Sets a connected connection up as far as it goes without waiting: the TLS handshake, then the HTTP/2
+         * preface and the server's settings. When that is done the connection comes into service. Called again
+         * whenever its socket is ready.
+         */
+        private void open(Conn conn) throws IOException {
+            int interest = conn.link.handshake();
+            if (interest != 0) {
+                conn.key.interestOps(interest | SelectionKey.OP_READ);
+                return;
+            }
+            if (conn.http2 != null) {
+                if (!conn.prefaceSent) {
+                    if (conn.out == null) {
+                        conn.out = conn.http2.preface();
+                    }
+                    if (!conn.link.write(conn.out)) {
+                        conn.key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+                        return;
+                    }
+                    conn.prefaceSent = true;
+                }
+                conn.key.interestOps(SelectionKey.OP_READ);
+                // Requests wait for the server's settings: they say how much it accepts.
+                ByteBuffer in = buffer;
+                while (!conn.http2.ready()) {
+                    in.clear();
+                    int n = conn.link.read(in);
+                    if (n < 0) {
+                        throw new EOFException("The server closed the connection");
+                    }
+                    if (n == 0) {
+                        return;
+                    }
+                    in.flip();
+                    while (in.hasRemaining()) {
+                        if (conn.http2.feed(in)) {
+                            throw new IOException("A response to no request");
+                        }
+                    }
+                }
+            } else {
+                conn.key.interestOps(SelectionKey.OP_READ);
+            }
+            connecting--;
+            release(conn);
         }
 
         private void read(Conn conn) throws IOException {
@@ -1317,7 +1510,7 @@ public final class RateGenerator implements Closeable {
                     return;
                 }
                 in.clear();
-                int n = conn.channel.read(in);
+                int n = conn.link.read(in);
                 if (n < 0) {
                     throw new EOFException("The server closed the connection");
                 }
@@ -1329,6 +1522,21 @@ public final class RateGenerator implements Closeable {
                 }
                 pollBudget -= n;
                 in.flip();
+                if (conn.http2 != null) {
+                    // Frames that belong to no stream may come at any time, also after a response: the framing
+                    // tells them from a response nobody asked for, which fails the connection.
+                    while (in.hasRemaining()) {
+                        if (conn.http2.feed(in)) {
+                            // The response has just been read to its end. Nothing comes between that and the clock.
+                            long end = System.nanoTime();
+                            complete(conn, end);
+                            if (conn.retired) {
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 while (in.hasRemaining()) {
                     if (conn.state != WRITING && conn.state != READING) {
                         throw new CheckFailure("The server sent " + in.remaining()
@@ -1348,7 +1556,6 @@ public final class RateGenerator implements Closeable {
         }
 
         private void complete(Conn conn, long end) {
-            Http1ResponseParser parser = conn.parser;
             Interference hook = interference;
             if (hook != null) {
                 hook.beforeOutcome(index, conn.member);
@@ -1358,20 +1565,20 @@ public final class RateGenerator implements Closeable {
                 connectionFailed(conn);
                 return;
             }
-            if (parser.status() != expectedStatus) {
+            if (conn.status() != expectedStatus) {
                 resolve(conn, FAILED, end);
             } else {
-                if (parser.headerCount() != expectedHeaderCount) {
-                    throw new CheckFailure("Got " + parser.headerCount() + " response headers, expected "
+                if (conn.headerCount() != expectedHeaderCount) {
+                    throw new CheckFailure("Got " + conn.headerCount() + " response headers, expected "
                             + expectedHeaderCount);
                 }
-                if (parser.bodyBytes() != expectedBodyBytes) {
-                    throw new CheckFailure("Got a response body of " + parser.bodyBytes() + " bytes, expected "
+                if (conn.bodyBytes() != expectedBodyBytes) {
+                    throw new CheckFailure("Got a response body of " + conn.bodyBytes() + " bytes, expected "
                             + expectedBodyBytes);
                 }
                 resolve(conn, COMPLETED, end);
             }
-            if (parser.connectionClose()) {
+            if (conn.connectionClose()) {
                 replace(conn);
             } else {
                 release(conn);
@@ -1461,7 +1668,7 @@ public final class RateGenerator implements Closeable {
                 return;
             }
             conn.retired = true;
-            if (conn.state == CONNECTING) {
+            if (conn.state == CONNECTING || conn.state == OPENING) {
                 connecting--;
             }
             try {
@@ -1490,17 +1697,25 @@ public final class RateGenerator implements Closeable {
                 channel.configureBlocking(false);
                 channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
                 boolean connected = channel.connect(server);
-                var conn = new Conn(slot, channel, request);
+                var conn = new Conn(
+                        channel,
+                        Link.open(channel, wire, server),
+                        wire.http2() ? new Http2Framing() : null,
+                        request);
+                conn.slot = slot;
                 conn.key = channel.register(selector,
                         connected ? SelectionKey.OP_READ : SelectionKey.OP_CONNECT,
                         conn);
                 slots[slot] = conn;
+                conn.state = connected ? OPENING : CONNECTING;
+                conn.connectStartNanos = System.nanoTime();
+                connecting++;
                 if (connected) {
-                    release(conn);
-                } else {
-                    conn.state = CONNECTING;
-                    conn.connectStartNanos = System.nanoTime();
-                    connecting++;
+                    try {
+                        open(conn);
+                    } catch (IOException e) {
+                        connectionFailed(conn);
+                    }
                 }
             } catch (IOException e) {
                 if (channel != null) {
@@ -1530,7 +1745,8 @@ public final class RateGenerator implements Closeable {
                         // The response may still come. It must not be taken for the answer to another request.
                         replace(conn);
                     }
-                } else if (conn.state == CONNECTING && now - conn.connectStartNanos > timeoutNanos) {
+                } else if ((conn.state == CONNECTING || conn.state == OPENING)
+                        && now - conn.connectStartNanos > timeoutNanos) {
                     replace(conn);
                 }
             }
