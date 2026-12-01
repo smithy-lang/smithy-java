@@ -11,18 +11,23 @@ import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
 
 /**
- * The keys of what the server writes into each request's
- * {@link software.amazon.smithy.java.metrics.MetricsRecord}. A sink reads with them
- * ({@code record.property(ServerMetrics.OPERATION)}, {@code record.timeNanos(ServerMetrics.TIME)}); the name of
- * each, for a sink that works with names, is its {@code name()}.
+ * The keys of what the server writes for each request, to the request's
+ * {@link software.amazon.smithy.java.metrics.MetricsRecord} or to the writer of the server's metrics factory. A
+ * sink reads a record with them ({@code record.property(ServerMetrics.OPERATION)},
+ * {@code record.timeNanos(ServerMetrics.TIME)}); the name of each, for a sink that works with names and for a
+ * factory's writer, is its {@code name()}.
  *
- * <p>The names are reserved for the server: a property an application writes under one of them is overwritten
- * when the request ends, a count or a time adds to the server's, and a count in another unit than the server's is
- * refused with an {@code IllegalArgumentException}.
+ * <p>The names are reserved for the server.
  *
- * <p>{@link #REQUEST_ID} is written when the request starts and {@link #SERVICE}, {@link #OPERATION} and
- * {@link #PROTOCOL} once it is routed, so that a child record delivered while the request runs can be matched to
- * it through {@code record.root()}. Everything else is written when the exchange has ended.
+ * <p>In a record, a property an application writes under one of them is overwritten when the request ends, a
+ * count or a time adds to the server's, and a count in another unit than the server's is refused with an
+ * {@code IllegalArgumentException}. {@link #REQUEST_ID} is written when the request starts and {@link #SERVICE},
+ * {@link #OPERATION} and {@link #PROTOCOL} once it is routed, so that a child record delivered while the request
+ * runs can be matched to it through {@code record.root()}. Everything else is written when the exchange has
+ * ended.
+ *
+ * <p>To a factory's writer the server writes each of them once, all when the request is over, after whatever the
+ * application wrote; what becomes of a name written twice is then the rule of where the writer writes to.
  */
 public final class ServerMetrics {
 

@@ -104,9 +104,17 @@ See `ServerInterceptor` for what each may do and how errors move through them.
 
 ## Metrics
 
-Every request is one unit of work with one `MetricsRecord`. The server writes what it measured into it, the
-handler and the interceptors write into the same record through `RequestContext.metrics()`, and when the request
-ends the record goes to the sinks registered on the builder. Access logs, metrics and tracing are sinks.
+Every request is one unit of work. The handler and the interceptors write to it through
+`RequestContext.metrics()`, a `MetricsWriter`; the server writes what it measured to the same unit. Where it
+goes is the server's configuration:
+
+- **Sinks** (`addMetricsSink`). The unit of work is a `MetricsRecord`, which keeps what is written to it and
+  goes to the sinks when the request ends. Access logs, metrics and tracing are sinks. This is most of this
+  section.
+- **A factory** (`metricsFactory`). The unit of work is whatever the factory opens, and everything is written
+  straight through to it: the way to make a request's metrics another library's own object. See
+  [Writing to another metrics library](#writing-to-another-metrics-library).
+- **Neither.** Nothing is measured.
 
 ```java
 // The application's metrics, each declared once.
@@ -133,6 +141,9 @@ mixed, and a sink reads either way. Prefer keys: the name is spelled once, a sec
 fails when the class that declares it loads instead of on some request, and the record finds the entry without
 hashing or comparing a string. Keys are never freed, so a name that is made from data (one per customer) is
 written by name.
+
+A writer cannot be read. A handler or an interceptor that wants to read what the request's record holds so
+far asks for the record: `context.metrics().unwrap(MetricsRecord.class)`.
 
 ```java
 MetricsSink accessLog = record -> {
@@ -181,12 +192,13 @@ request is still running.
 
 Things to know:
 
-- **Without a sink nothing is measured.** `context.metrics()` is then `MetricsRecord.disabled()`, on which every
-  call returns at once, so code that records needs no check. The arguments of a call are still computed; guard an
-  expensive one with `metrics.isEnabled()`.
-- **The record is on loan.** The server closes it, after the response has been sent and `readAfterExecution` has
-  run; an interceptor can still add to it in `readAfterExecution`. Calling `close()` on it does nothing.
-- **Any thread may write to it** until it is closed. Later writes are dropped, without an error.
+- **Without a sink or a factory nothing is measured.** `context.metrics()` is then `MetricsWriter.disabled()`,
+  on which every call returns at once, so code that records needs no check. The arguments of a call are still
+  computed; guard an expensive one with `metrics.isEnabled()`.
+- **The request's unit is on loan.** The server ends it, after the response has been sent and
+  `readAfterExecution` has run; an interceptor can still add to it in `readAfterExecution`. Calling `close()`
+  on it does nothing.
+- **Any thread may write to it** until it has ended. Later writes are dropped, without an error.
 - **Reserved names.** A property written under one of the server's names is overwritten when the request ends. A
   count or a time adds to the server's, which is then wrong. A count in another unit than the server's is
   refused with an `IllegalArgumentException` where it is written.
@@ -206,6 +218,69 @@ Things to know:
 - **Not recorded:** the caller's identity, headers and the query string (add what you may log from an
   interceptor), and requests the engine refuses before they reach the pipeline, such as an unparseable request
   line or headers over the limit.
+
+### Writing to another metrics library
+
+A service whose metrics belong to another library can make each request's unit of work that library's own
+object. The server then keeps nothing itself: what the handler and the server write goes straight through,
+and a library that wants the object itself is handed it.
+
+```java
+// One writer: six methods over the library's object. No lock, no memory of having been closed.
+final class LibraryWriter implements MetricsWriter {
+    private final LibraryMetrics metrics;
+
+    public void addCount(String name, double sum, MetricUnit unit, int samples) { metrics.count(name, sum, samples); }
+    public void addTimeNanos(String name, long totalNanos, int samples) { metrics.time(name, totalNanos, samples); }
+    public void addLevel(String name, double sum, MetricUnit unit, int samples) { metrics.level(name, sum, samples); }
+    public void addProperty(String name, Object value) { metrics.property(name, value.toString()); }
+    public MetricsWriter newChild() { return new LibraryWriter(metrics.child()); }
+    public void close() { metrics.close(); }
+    public <T> T unwrap(Class<T> type) { return type.isInstance(metrics) ? type.cast(metrics) : null; }
+}
+
+Server.builder()
+        .addService(service)
+        .metricsFactory(() -> new LibraryWriter(library.newMetrics()))
+
+// In a handler: write as always, or take the library's object for code that wants it.
+context.metrics().addCount(ITEMS, input.items().size());
+LibraryMetrics metrics = context.metrics().unwrap(LibraryMetrics.class);
+```
+
+The server stands between the application and the factory's writer, so that each side can be promised
+something whatever the other does:
+
+- **To the application**, everything under "Things to know" that is not about records: the request's unit is
+  on loan, any thread may write, late writes are dropped, event streams keep it open.
+- **To the writer:** it is never called by two threads at once, never from inside one of its own calls, and
+  never after its `close()`, which the server calls exactly once for every unit `open()` returned, whatever
+  happens to the request. A child it returns from `newChild()` is treated the same way and is closed when the
+  application closes it. A property value arrives as a `String` or a boxed primitive.
+- **A factory or a writer that fails costs the request nothing but its metrics.** What it throws, to the
+  server or to the application's own calls, is logged (once for each unit of work) and goes no further. So in
+  this mode an argument a writer cannot take is a log line, not an exception in the handler.
+
+What stays with the implementation: two requests, or a unit and its child, are written at the same time, so
+whatever they share must be safe for that; a write must return promptly and must not call back into a writer
+the server handed out; `open()` returns a new unit each time (or `MetricsWriter.disabled()` to leave a request
+out); and what `unwrap` hands out is used on the library's own terms, outside all of the above.
+
+What is different from a record:
+
+- **The server writes its entries once, when the request is over**, after `readAfterExecution`. While the
+  request runs the unit holds only what the application wrote: no `RequestId`, no `Operation`. A child that
+  should carry the request's id is given it by the application (`child.addProperty("RequestId",
+  context.requestId())`).
+- **What becomes of two writes under one name is the library's rule.** The server writes last; where a
+  property replaces, its value stands.
+- **What a child is, is the writer's choice**: a part of the request's own report, or a report of its own. If
+  it is a part, the report may wait for the last child to be closed, and a child's names are the request's.
+- **`newChild()` on a unit that has ended gives the writer that records nothing.**
+- **An abandoned unit** has the property `Abandoned` and what the application wrote, and no request id.
+- **`unwrap(MetricsRecord.class)` is null**, unless a record is what the factory's writer has underneath.
+- A server has sinks or a factory, not both: the builder refuses the two together. `addMetricKeys` means
+  nothing to a factory.
 
 The API is the `metrics` module, which depends on nothing but the JDK.
 

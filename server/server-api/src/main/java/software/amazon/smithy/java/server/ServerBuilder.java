@@ -89,7 +89,7 @@ public final class ServerBuilder {
      * is handed to each sink when the request ends. Records the application makes with {@code newChild()} go to
      * the same sinks. Access logs, metrics and tracing are built on this.
      *
-     * <p>Without a sink nothing is measured or recorded.
+     * <p>Without a sink, and without a {@link #metricsFactory metrics factory}, nothing is measured or recorded.
      */
     public ServerBuilder addMetricsSink(MetricsSink sink) {
         metricsSinks.add(Objects.requireNonNull(sink, "sink"));

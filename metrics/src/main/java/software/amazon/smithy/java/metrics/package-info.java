@@ -4,16 +4,28 @@
  */
 
 /**
- * Unit-of-work metrics: a {@link software.amazon.smithy.java.metrics.MetricsRecord} collects the counts, times,
- * levels and properties of one piece of work, and is handed to a
- * {@link software.amazon.smithy.java.metrics.MetricsSink} when the work ends.
+ * Unit-of-work metrics: the counts, times, levels and properties of one piece of work, such as one request,
+ * written by whoever takes part in it.
  *
- * <p>A metric is written and read by name or by a {@link software.amazon.smithy.java.metrics.MetricKey}, a
- * constant that carries the name, the kind and the unit:
- * {@link software.amazon.smithy.java.metrics.CountKey}, {@link software.amazon.smithy.java.metrics.TimeKey},
- * {@link software.amazon.smithy.java.metrics.LevelKey} and
- * {@link software.amazon.smithy.java.metrics.PropertyKey}. Code that opens a record for every unit of work, as
- * a server does for every request, opens them with a {@link software.amazon.smithy.java.metrics.MetricsLayout},
- * which gives each of its keys a fixed place in the record.
+ * <p>They are written through a {@link software.amazon.smithy.java.metrics.MetricsWriter}, which cannot be read.
+ * What is written goes where the implementation sends it:
+ * <ul>
+ * <li>a {@link software.amazon.smithy.java.metrics.MetricsRecord} keeps it, and is handed to a
+ *     {@link software.amazon.smithy.java.metrics.MetricsSink} when the work ends. A record can be read: by the
+ *     sink, and before that by whoever holds it. This is the implementation of this library, and
+ *     {@link software.amazon.smithy.java.metrics.MetricsWriter#disabled()}, the writer for when nobody listens,
+ *     is one of them;
+ * <li>a writer made by a {@link software.amazon.smithy.java.metrics.MetricsWriterFactory} writes it straight
+ *     through to another metrics library, with nothing kept in between.
+ *     {@link software.amazon.smithy.java.metrics.MetricsWriter#unwrap} gives a caller that library's own object.
+ * </ul>
+ *
+ * <p>A metric is written by name or by a {@link software.amazon.smithy.java.metrics.MetricKey}, a constant that
+ * carries the name, the kind and the unit: {@link software.amazon.smithy.java.metrics.CountKey},
+ * {@link software.amazon.smithy.java.metrics.TimeKey}, {@link software.amazon.smithy.java.metrics.LevelKey} and
+ * {@link software.amazon.smithy.java.metrics.PropertyKey}. To a writer that goes somewhere else a key is its
+ * name and its unit. Code that opens a record for every unit of work, as a server does for every request, opens
+ * them with a {@link software.amazon.smithy.java.metrics.MetricsLayout}, which gives each of its keys a fixed
+ * place in the record.
  */
 package software.amazon.smithy.java.metrics;
