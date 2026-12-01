@@ -23,6 +23,7 @@ import software.amazon.smithy.java.io.ByteBufferUtils;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.MetricsRecord;
+import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.auth.AuthenticationRequest;
@@ -42,7 +43,7 @@ public final class ServerCall implements RequestContext {
     private final ServerPipeline pipeline;
     private final ServerExchange exchange;
     final long startNanos;
-    /** The request's metrics, or null if the server has no metrics sink. */
+    /** The request's metrics, or null if the request has none: the server has no metrics sink and no factory. */
     final CallMeter meter;
 
     // Request head. Starts as the exchange's; replaced only by modifyBeforeRouting.
@@ -346,9 +347,9 @@ public final class ServerCall implements RequestContext {
     }
 
     @Override
-    public MetricsRecord metrics() {
+    public MetricsWriter metrics() {
         var m = meter;
-        return m == null ? MetricsRecord.disabled() : m.record;
+        return m == null ? MetricsRecord.disabled() : m.writer;
     }
 
     /** A read-only view of the buffered body, for authenticators and interceptors. */

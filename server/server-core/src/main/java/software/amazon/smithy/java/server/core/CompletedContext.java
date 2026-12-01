@@ -11,7 +11,7 @@ import javax.net.ssl.SSLSession;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.schema.ApiOperation;
-import software.amazon.smithy.java.metrics.MetricsRecord;
+import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.RequestContext;
 
@@ -29,7 +29,7 @@ final class CompletedContext implements RequestContext, ConnectionInfo {
     private final SocketAddress localAddress;
     private final SSLSession tlsSession;
     private final boolean cancelled;
-    private final MetricsRecord metrics;
+    private final MetricsWriter metrics;
 
     /**
      * @param copyAttributes false to report no attributes, used when copying them failed
@@ -91,7 +91,7 @@ final class CompletedContext implements RequestContext, ConnectionInfo {
     }
 
     @Override
-    public MetricsRecord metrics() {
+    public MetricsWriter metrics() {
         return metrics;
     }
 

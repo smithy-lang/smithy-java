@@ -39,6 +39,8 @@ import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
+import software.amazon.smithy.java.metrics.acmeshaped.AcmeWriter;
+import software.amazon.smithy.java.metrics.acmeshaped.SummingAcmeMetrics;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.Server;
@@ -67,9 +69,10 @@ public class ServerRequestBenchmark {
 
     /**
      * {@code none}: no metrics sink. {@code noop}: a sink that does nothing. {@code accessLog}: a sink that reads
-     * what an access log line is made of.
+     * what an access log line is made of. {@code factory}: no sink, and a metrics factory whose writer writes
+     * straight through to a Acme-shaped object that adds up what it is given.
      */
-    @Param({"none", "noop", "accessLog"})
+    @Param({"none", "noop", "accessLog", "factory"})
     public String sink;
 
     private HttpRequest request;
@@ -93,12 +96,19 @@ public class ServerRequestBenchmark {
     private ServerPipeline writesRegisteredKeys;
     /** The plain handler, with three registered keys that nothing writes. */
     private ServerPipeline unusedRegisteredKeys;
+    /** The handler times something. */
+    private ServerPipeline timesSomething;
+    /** The handler writes one count to a child of its own. */
+    private ServerPipeline writesAChild;
+
+    private final SummingAcmeMetrics.Factory acme = new SummingAcmeMetrics.Factory();
+    private OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer;
 
     @Setup
     public void setup() throws UnknownHostException {
         var output = SimpleScalarPropertiesOutput.builder().stringValue("x").build();
         OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> plain = (input, context) -> output;
-        OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer = (input, context) -> {
+        writer = (input, context) -> {
             var metrics = context.metrics();
             metrics.addCount(ITEMS, 3);
             metrics.addTimeNanos(INVENTORY, 1500);
@@ -118,6 +128,17 @@ public class ServerRequestBenchmark {
         writesKeys = pipeline(writer, false);
         writesRegisteredKeys = pipeline(writer, true);
         unusedRegisteredKeys = pipeline(plain, true);
+        timesSomething = pipeline((input, context) -> {
+            try (var timer = context.metrics().startTimer(INVENTORY)) {
+                return output;
+            }
+        }, false);
+        writesAChild = pipeline((input, context) -> {
+            try (var child = context.metrics().newChild()) {
+                child.addCount(ITEMS, 1);
+            }
+            return output;
+        }, false);
 
         ByteBuffer body = Rpcv2CborCodec.builder()
                 .build()
@@ -153,6 +174,14 @@ public class ServerRequestBenchmark {
             OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> handler,
             boolean registerKeys
     ) {
+        return pipeline(handler, registerKeys, sink);
+    }
+
+    private ServerPipeline pipeline(
+            OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> handler,
+            boolean registerKeys,
+            String sink
+    ) {
         var implementation = (RpcV2Protocol) Proxy.newProxyInstance(
                 RpcV2Protocol.class.getClassLoader(),
                 new Class<?>[] {RpcV2Protocol.class},
@@ -170,6 +199,7 @@ public class ServerRequestBenchmark {
             }
             case "noop" -> builder.addMetricsSink(record -> {});
             case "accessLog" -> builder.addMetricsSink(accessLog);
+            case "factory" -> builder.metricsFactory(AcmeWriter.factory(acme));
             default -> throw new IllegalArgumentException(sink);
         }
         if (registerKeys) {
@@ -218,6 +248,44 @@ public class ServerRequestBenchmark {
     @Benchmark
     public HttpResponse registeredKeysNotWritten() {
         return InProcessExchange.call(unusedRegisteredKeys, request);
+    }
+
+    @Benchmark
+    public HttpResponse handlerTimesSomething() {
+        return InProcessExchange.call(timesSomething, request);
+    }
+
+    @Benchmark
+    public HttpResponse handlerWritesAChild() {
+        return InProcessExchange.call(writesAChild, request);
+    }
+
+    /**
+     * A second server in the same JVM that keeps its metrics the other way, and that has served many requests
+     * with the very handler {@link #handlerWritesKeysBesideAnotherKindOfServer} is measured with: a factory if
+     * the measured server has a sink or nothing, a sink if it has a factory. The handler's calls on
+     * {@code context.metrics()} have then seen both of the classes a server hands out.
+     */
+    @State(Scope.Thread)
+    public static class Mixed {
+        ServerPipeline measured;
+
+        @Setup
+        public void setup(ServerRequestBenchmark benchmark) {
+            measured = benchmark.pipeline(benchmark.writer, false);
+            String other = benchmark.sink.equals("factory") ? "noop" : "factory";
+            ServerPipeline otherKind = benchmark.pipeline(benchmark.writer, false, other);
+            for (int i = 0; i < 300_000; i++) {
+                InProcessExchange.call(otherKind, benchmark.request);
+                InProcessExchange.call(measured, benchmark.request);
+            }
+        }
+    }
+
+    /** {@link #handlerWritesKeys}, in a JVM where the same handler also serves a server of the other kind. */
+    @Benchmark
+    public HttpResponse handlerWritesKeysBesideAnotherKindOfServer(Mixed mixed) {
+        return InProcessExchange.call(mixed.measured, request);
     }
 
     /** Reads what an access log line needs and keeps it from being optimized away, without formatting a line. */

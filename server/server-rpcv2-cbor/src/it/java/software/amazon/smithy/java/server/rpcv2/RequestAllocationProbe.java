@@ -24,6 +24,10 @@ import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsWriter;
+import software.amazon.smithy.java.metrics.acmeshaped.AcmeWriter;
+import software.amazon.smithy.java.metrics.acmeshaped.SummingAcmeMetrics;
 import software.amazon.smithy.java.server.ServerBuilder;
 import software.amazon.smithy.java.server.core.InProcessExchange;
 
@@ -40,7 +44,9 @@ import software.amazon.smithy.java.server.core.InProcessExchange;
  * <p>Measured with Corretto 25 on arm64, default options (compressed references, 12-byte headers): 912 bytes per
  * request without a sink before the metrics API existed and 880 with it, because the phase timestamps left
  * {@code ServerCall}; 2064 with a sink at first, and 1440 since the server's metrics have fixed places in the
- * record.
+ * record. Both are unchanged by the write-side interface. With a metrics factory whose writer does nothing, 1176:
+ * the 880 of a request without metrics, the guard (24), the same {@code CallMeter} as with a sink (104), the
+ * request id the server writes at the end (152) and the writer itself (16); no record.
  */
 @EnabledIfEnvironmentVariable(named = "SMITHY_JAVA_ALLOCATION_PROBE", matches = "true")
 class RequestAllocationProbe {
@@ -52,14 +58,43 @@ class RequestAllocationProbe {
         long withoutReadingId = measure(b -> b, true);
         long with = measure(b -> b.addMetricsSink(record -> {}), false);
         long withReadingId = measure(b -> b.addMetricsSink(record -> {}), true);
+        long withFactory = measure(b -> b.metricsFactory(NoopWriter::new), false);
+        long withAcmeShapedFactory =
+                measure(b -> b.metricsFactory(AcmeWriter.factory(new SummingAcmeMetrics.Factory())), false);
         System.out.println("PROBE without a metrics sink: " + without + " bytes/request");
         System.out.println("PROBE without a sink, with a request timeout: " + withTimeout + " bytes/request");
         System.out
                 .println("PROBE without a sink, handler reads the request id: " + withoutReadingId + " bytes/request");
         System.out.println("PROBE with a metrics sink:    " + with + " bytes/request");
         System.out.println("PROBE with a sink, handler reads the request id: " + withReadingId + " bytes/request");
+        System.out.println("PROBE with a factory whose writer does nothing: " + withFactory + " bytes/request");
+        System.out.println("PROBE with the Acme-shaped bridge over an object that adds up: "
+                + withAcmeShapedFactory + " bytes/request");
         assertThat(without).isLessThan(with);
         assertThat(withTimeout).isEqualTo(without);
+    }
+
+    /** A factory's writer that keeps nothing, so that what is measured is what the server adds around it. */
+    private static final class NoopWriter implements MetricsWriter {
+        @Override
+        public void addCount(String name, double sum, MetricUnit unit, int samples) {}
+
+        @Override
+        public void addTimeNanos(String name, long totalNanos, int samples) {}
+
+        @Override
+        public void addLevel(String name, double sum, MetricUnit unit, int samples) {}
+
+        @Override
+        public void addProperty(String name, Object value) {}
+
+        @Override
+        public MetricsWriter newChild() {
+            return new NoopWriter();
+        }
+
+        @Override
+        public void close() {}
     }
 
     private static long measure(UnaryOperator<ServerBuilder> configure, boolean readId) {

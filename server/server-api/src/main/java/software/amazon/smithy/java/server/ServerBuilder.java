@@ -18,6 +18,7 @@ import java.util.Set;
 import javax.net.ssl.SSLContext;
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
@@ -35,6 +36,7 @@ public final class ServerBuilder {
     private final List<Service> services = new ArrayList<>();
     private final List<ServerConfig.ScopedInterceptor> interceptors = new ArrayList<>();
     private final List<MetricsSink> metricsSinks = new ArrayList<>();
+    private MetricsWriterFactory metricsFactory;
     private final List<MetricKey> metricKeys = new ArrayList<>();
     private final List<Authenticator> authenticators = new ArrayList<>();
     private boolean authenticationDisabled;
@@ -114,6 +116,37 @@ public final class ServerBuilder {
         for (MetricKey key : keys) {
             metricKeys.add(Objects.requireNonNull(key, "key"));
         }
+        return this;
+    }
+
+    /**
+     * Makes each request's metrics go where the factory sends them, in place of a
+     * {@link software.amazon.smithy.java.metrics.MetricsRecord} handed to sinks: the server opens a unit of work
+     * with the factory when a request starts, the application writes to it through
+     * {@link RequestContext#metrics()} as the request runs, the server adds its own entries when the request is
+     * over, and then closes it. This is how a service whose metrics are another library's makes the request's
+     * unit of work that library's own object, with nothing kept in between.
+     *
+     * <pre>{@code
+     * Server.builder()
+     *         .addService(service)
+     *         .metricsFactory(() -> new LibraryWriter(library.newUnitOfWork()))
+     *         .build();
+     * }</pre>
+     *
+     * <p>The server stands between the application and the factory's writer. Whatever the writer is, the
+     * application may write from any thread, cannot end the request's unit of work, and has late writes dropped;
+     * the writer is never called from two threads at once or after its {@code close()}, which the server calls
+     * exactly once whatever happens to the request; and a factory or a writer that fails is logged and costs
+     * the request nothing but its metrics. See
+     * {@link software.amazon.smithy.java.metrics.MetricsWriterFactory}. What the server writes is in
+     * {@link ServerMetrics}.
+     *
+     * <p>A server has sinks or a factory: {@link #addMetricsSink} together with this is refused when the server
+     * is built. Keys named with {@link #addMetricKeys} mean nothing to a factory.
+     */
+    public ServerBuilder metricsFactory(MetricsWriterFactory factory) {
+        this.metricsFactory = Objects.requireNonNull(factory, "factory");
         return this;
     }
 
@@ -246,6 +279,10 @@ public final class ServerBuilder {
         if (httpsEndpoint && tls == null) {
             throw new IllegalStateException("An https endpoint needs a TLS context: call tls(SSLContext)");
         }
+        if (metricsFactory != null && !metricsSinks.isEmpty()) {
+            throw new IllegalStateException("A server has metrics sinks or a metrics factory, not both: call "
+                    + "addMetricsSink(...) or metricsFactory(...)");
+        }
         var listen = listeners.isEmpty()
                 ? List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 8080))
                 : listeners;
@@ -254,6 +291,7 @@ public final class ServerBuilder {
                 interceptors,
                 metricsSinks,
                 metricKeys,
+                metricsFactory,
                 authenticators,
                 authenticationDisabled,
                 authorizer,

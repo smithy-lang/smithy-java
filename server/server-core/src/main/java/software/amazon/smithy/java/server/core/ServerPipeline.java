@@ -38,6 +38,8 @@ import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.metrics.MetricsLayout;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.MetricsWriter;
+import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.Operation;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.Service;
@@ -78,13 +80,23 @@ public final class ServerPipeline implements ExchangeHandler {
     /** Every interceptor regardless of scope, for hooks that run without an operation. */
     private final InterceptorSet serverInterceptors;
     /**
-     * Where the metrics of each request go, or null if the server has no metrics sink. Everything a request does
-     * for metrics is behind a test of this, or of the request's {@link CallMeter}, which is null exactly when this
-     * is: without a sink a request reads no clock, allocates nothing and records nothing for metrics.
+     * Whether requests have metrics: the server has a metrics sink or a metrics factory. Everything a request
+     * does for metrics is behind a test of this, or of the request's {@link CallMeter}, which is null when this
+     * is false: without either a request reads no clock, allocates nothing and records nothing for metrics.
+     */
+    private final boolean metered;
+    /**
+     * Where each request's metrics record goes, or null if the server has no metrics sink. With one, a request's
+     * unit of work is a record that the server writes to directly.
      */
     private final MetricsSink metricsSink;
     /** The shape of each request's metrics record, and the only thing that can close one. Null without a sink. */
     private final MetricsLayout metricsLayout;
+    /**
+     * What opens each request's unit of work instead, or null. With one, the server and the application write
+     * through {@link MetricsWriter} to whatever it opened. A configuration has sinks or a factory, never both.
+     */
+    private final MetricsWriterFactory metricsFactory;
     private final Authorizer authorizer;
     private final AtomicInteger inFlight;
     private final int maxConcurrentRequests;
@@ -104,6 +116,8 @@ public final class ServerPipeline implements ExchangeHandler {
         // Only with a sink: a server that records nothing does not make the server's metric keys either, so it
         // cannot disagree about a name with whatever else in the process uses the metrics API.
         this.metricsLayout = metricsSink == null ? null : CallMeter.layout(config.metricKeys());
+        this.metricsFactory = config.metricsFactory();
+        this.metered = metricsSink != null || metricsFactory != null;
         this.authorizer = config.authorizer();
         this.maxConcurrentRequests = config.maxConcurrentRequests();
         this.inFlight = maxConcurrentRequests > 0 ? new AtomicInteger() : null;
@@ -271,16 +285,29 @@ public final class ServerPipeline implements ExchangeHandler {
 
     @Override
     public void handle(ServerExchange exchange) {
-        var sink = metricsSink;
-        if (sink == null) {
+        if (!metered) {
             handle(exchange, null, requestTimeoutNanos > 0 ? System.nanoTime() : 0);
             return;
         }
-        // The request's metrics record is open from here. Whatever happens below, it is closed exactly once:
-        // by finish() on every path the pipeline knows, and by the finally if something escapes them all.
-        var meter = new CallMeter(sink, metricsLayout);
+        var sink = metricsSink;
+        CallMeter meter;
+        long startNanos;
+        if (sink != null) {
+            meter = new CallMeter(sink, metricsLayout);
+            startNanos = meter.recordStartNanos();
+        } else {
+            startNanos = System.nanoTime();
+            meter = CallMeter.open(metricsFactory, startNanos);
+            if (meter == null) {
+                // The factory failed or left this request out: it runs as one of a server without metrics.
+                handle(exchange, null, startNanos);
+                return;
+            }
+        }
+        // The request's unit of work is open from here. Whatever happens below, it is ended exactly once: by
+        // finish() on every path the pipeline knows, and by the finally if something escapes them all.
         try {
-            handle(exchange, meter, meter.startNanos());
+            handle(exchange, meter, startNanos);
         } finally {
             meter.abandonIfOpen(metricsLayout);
         }

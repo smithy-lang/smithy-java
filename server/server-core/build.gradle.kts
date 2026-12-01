@@ -1,5 +1,6 @@
 plugins {
     id("smithy-java.module-conventions")
+    id("smithy-java.jmh-conventions")
 }
 
 description = "This module provides the core server functionality"
@@ -16,4 +17,7 @@ dependencies {
     implementation(libs.smithy.model)
     implementation(project(":io"))
     implementation(project(":logging"))
+
+    // The benchmark of the guard writes through the bridge the tests use.
+    jmh(testFixtures(project(":metrics")))
 }

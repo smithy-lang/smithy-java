@@ -18,12 +18,15 @@ dependencies {
     itImplementation(project(":server:server-http"))
     itImplementation(project(":client:client-rpcv2-cbor"))
     itImplementation(testFixtures(project(":codecs:cbor-codec")))
+    // A copy of the shape of Acme's metrics types, for a server whose metrics are written through to one.
+    itImplementation(testFixtures(project(":metrics")))
 
     // The benchmarks use the service generated for the protocol tests.
     jmh(sourceSets["it"].output)
     jmh(project(":server:server-api"))
     jmh(project(":server:server-core"))
     jmh(project(":codecs:cbor-codec"))
+    jmh(testFixtures(project(":metrics")))
 
     // Protocol test dependencies
     testImplementation(libs.smithy.aws.protocol.tests)

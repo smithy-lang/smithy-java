@@ -12,6 +12,7 @@ import java.util.Set;
 import javax.net.ssl.SSLContext;
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
@@ -25,6 +26,7 @@ import software.amazon.smithy.model.shapes.ShapeId;
  * @param interceptors interceptors with their scopes, in registration order
  * @param metricsSinks where each request's metrics record goes when the request ends; empty for no metrics
  * @param metricKeys keys of the application's own metrics that get a fixed place in each request's record
+ * @param metricsFactory what opens and ends each request's unit of work in place of a record and sinks, or null
  * @param authenticators authenticators by scheme
  * @param authenticationDisabled whether operations with auth schemes may run without an authenticator
  * @param authorizer the authorizer, or null
@@ -45,6 +47,7 @@ public record ServerConfig(
         List<ScopedInterceptor> interceptors,
         List<MetricsSink> metricsSinks,
         List<MetricKey> metricKeys,
+        MetricsWriterFactory metricsFactory,
         List<Authenticator> authenticators,
         boolean authenticationDisabled,
         Authorizer authorizer,
@@ -63,7 +66,7 @@ public record ServerConfig(
     /** An interceptor and the operations it applies to. */
     public record ScopedInterceptor(ServerInterceptor interceptor, InterceptorScope scope) {}
 
-    /** A configuration with no metric keys registered. */
+    /** A configuration with no metric keys registered and no metrics factory. */
     public ServerConfig(
             List<Service> services,
             List<ScopedInterceptor> interceptors,
@@ -88,6 +91,7 @@ public record ServerConfig(
                 interceptors,
                 metricsSinks,
                 List.of(),
+                null,
                 authenticators,
                 authenticationDisabled,
                 authorizer,
@@ -104,11 +108,63 @@ public record ServerConfig(
                 tls);
     }
 
+    /** A configuration with no metrics factory. */
+    public ServerConfig(
+            List<Service> services,
+            List<ScopedInterceptor> interceptors,
+            List<MetricsSink> metricsSinks,
+            List<MetricKey> metricKeys,
+            List<Authenticator> authenticators,
+            boolean authenticationDisabled,
+            Authorizer authorizer,
+            Set<ShapeId> additionalProtocols,
+            List<InetSocketAddress> listeners,
+            long maxRequestBodyBytes,
+            int maxHeaderBytes,
+            Duration idleTimeout,
+            Duration headerReadTimeout,
+            Duration requestTimeout,
+            int maxConnections,
+            int maxConcurrentRequests,
+            Duration shutdownGracePeriod,
+            SSLContext tls
+    ) {
+        this(
+                services,
+                interceptors,
+                metricsSinks,
+                metricKeys,
+                null,
+                authenticators,
+                authenticationDisabled,
+                authorizer,
+                additionalProtocols,
+                listeners,
+                maxRequestBodyBytes,
+                maxHeaderBytes,
+                idleTimeout,
+                headerReadTimeout,
+                requestTimeout,
+                maxConnections,
+                maxConcurrentRequests,
+                shutdownGracePeriod,
+                tls);
+    }
+
+    /**
+     * @throws IllegalArgumentException if there are metrics sinks and a metrics factory: a sink receives the
+     *         records the server makes, and with a factory it makes none
+     */
     public ServerConfig {
         services = List.copyOf(services);
         interceptors = List.copyOf(interceptors);
         metricsSinks = List.copyOf(metricsSinks);
         metricKeys = List.copyOf(metricKeys);
+        if (metricsFactory != null && !metricsSinks.isEmpty()) {
+            throw new IllegalArgumentException("A server has metrics sinks or a metrics factory, not both: a sink "
+                    + "receives the MetricsRecord the server opens for each request, and with a metrics factory "
+                    + "the server opens none. Write to both from the factory's writer instead.");
+        }
         authenticators = List.copyOf(authenticators);
         additionalProtocols = Set.copyOf(additionalProtocols);
         listeners = List.copyOf(listeners);
