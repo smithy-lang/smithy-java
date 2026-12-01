@@ -14,7 +14,9 @@ import java.util.Objects;
 
 /**
  * The metrics of one unit of work, such as one request: counts, times, levels and properties, written by whoever
- * takes part in the work and handed to a {@link MetricsSink} when the work ends.
+ * takes part in the work and handed to a {@link MetricsSink} when the work ends. This is the {@link MetricsWriter}
+ * that keeps what is written to it, so it can also be read: by a sink once it is closed, and before that by
+ * whoever holds it.
  *
  * <pre>{@code
  * var metrics = context.metrics();
@@ -54,7 +56,7 @@ import java.util.Objects;
  * {@link #newChild()} starts a unit of work of its own, for a part of the work that should be reported separately
  * or that outlives its parent. It is delivered to the sink when it is closed itself.
  */
-public final class MetricsRecord implements AutoCloseable {
+public final class MetricsRecord implements MetricsWriter {
 
     private static final MetricsRecord DISABLED = new MetricsRecord(null, null, null, MetricsLayout.EMPTY, 0, 0);
     private static final Timer NO_TIMER = new Timer(null, null, 0);
@@ -174,6 +176,7 @@ public final class MetricsRecord implements AutoCloseable {
      * Whether anything written to this record can reach a sink. False only for {@link #disabled()}. Use it to skip
      * computing a value that nobody will read.
      */
+    @Override
     public boolean isEnabled() {
         return sink != null;
     }
@@ -186,12 +189,14 @@ public final class MetricsRecord implements AutoCloseable {
     // ---- counts
 
     /** Adds to a count of things that happened. */
+    @Override
     public void addCount(String name, double value) {
         if (sink != null && !closed) {
             add(COUNT, name, Double.doubleToRawLongBits(value), MetricUnit.ONE, 1);
         }
     }
 
+    @Override
     public void addCount(String name, double value, MetricUnit unit) {
         if (sink != null && !closed) {
             add(COUNT, name, Double.doubleToRawLongBits(value), unit, 1);
@@ -204,6 +209,7 @@ public final class MetricsRecord implements AutoCloseable {
      * @param sum the sum of the values
      * @param samples how many values the sum is of; at least 1
      */
+    @Override
     public void addCount(String name, double sum, MetricUnit unit, int samples) {
         if (sink != null && !closed) {
             add(COUNT, name, Double.doubleToRawLongBits(sum), unit, samples);
@@ -211,6 +217,7 @@ public final class MetricsRecord implements AutoCloseable {
     }
 
     /** Adds to a count of things that happened, in the unit of the key. */
+    @Override
     public void addCount(CountKey key, double value) {
         if (sink != null && !closed) {
             add(key, Double.doubleToRawLongBits(value), 1);
@@ -222,6 +229,7 @@ public final class MetricsRecord implements AutoCloseable {
      *
      * @param samples how many values the sum is of; at least 1
      */
+    @Override
     public void addCount(CountKey key, double sum, int samples) {
         if (sink != null && !closed) {
             add(key, Double.doubleToRawLongBits(sum), samples);
@@ -231,12 +239,14 @@ public final class MetricsRecord implements AutoCloseable {
     // ---- times
 
     /** Adds how long something took. */
+    @Override
     public void addTime(String name, Duration time) {
         if (sink != null && !closed) {
             add(TIME, name, time.toNanos(), MetricUnit.NANOSECONDS, 1);
         }
     }
 
+    @Override
     public void addTimeNanos(String name, long nanos) {
         if (sink != null && !closed) {
             add(TIME, name, nanos, MetricUnit.NANOSECONDS, 1);
@@ -248,6 +258,7 @@ public final class MetricsRecord implements AutoCloseable {
      *
      * @param samples how many times the total is of; at least 1
      */
+    @Override
     public void addTimeNanos(String name, long totalNanos, int samples) {
         if (sink != null && !closed) {
             add(TIME, name, totalNanos, MetricUnit.NANOSECONDS, samples);
@@ -255,12 +266,14 @@ public final class MetricsRecord implements AutoCloseable {
     }
 
     /** Adds how long something took. */
+    @Override
     public void addTime(TimeKey key, Duration time) {
         if (sink != null && !closed) {
             add(key, time.toNanos(), 1);
         }
     }
 
+    @Override
     public void addTimeNanos(TimeKey key, long nanos) {
         if (sink != null && !closed) {
             add(key, nanos, 1);
@@ -272,6 +285,7 @@ public final class MetricsRecord implements AutoCloseable {
      *
      * @param samples how many times the total is of; at least 1
      */
+    @Override
     public void addTimeNanos(TimeKey key, long totalNanos, int samples) {
         if (sink != null && !closed) {
             add(key, totalNanos, samples);
@@ -287,6 +301,7 @@ public final class MetricsRecord implements AutoCloseable {
      * }
      * }</pre>
      */
+    @Override
     public Timer startTimer(String name) {
         if (sink == null || closed) {
             return NO_TIMER;
@@ -295,6 +310,7 @@ public final class MetricsRecord implements AutoCloseable {
     }
 
     /** Starts timing. Closing the timer adds the elapsed time to the entry of {@code key}. */
+    @Override
     public Timer startTimer(TimeKey key) {
         if (sink == null || closed) {
             return NO_TIMER;
@@ -305,12 +321,14 @@ public final class MetricsRecord implements AutoCloseable {
     // ---- levels
 
     /** Adds a sample of a value that goes up and down, such as a queue depth. */
+    @Override
     public void addLevel(String name, double value) {
         if (sink != null && !closed) {
             add(LEVEL, name, Double.doubleToRawLongBits(value), MetricUnit.ONE, 1);
         }
     }
 
+    @Override
     public void addLevel(String name, double value, MetricUnit unit) {
         if (sink != null && !closed) {
             add(LEVEL, name, Double.doubleToRawLongBits(value), unit, 1);
@@ -322,6 +340,7 @@ public final class MetricsRecord implements AutoCloseable {
      *
      * @param samples how many samples the sum is of; at least 1
      */
+    @Override
     public void addLevel(String name, double sum, MetricUnit unit, int samples) {
         if (sink != null && !closed) {
             add(LEVEL, name, Double.doubleToRawLongBits(sum), unit, samples);
@@ -329,6 +348,7 @@ public final class MetricsRecord implements AutoCloseable {
     }
 
     /** Adds a sample of a value that goes up and down, in the unit of the key. */
+    @Override
     public void addLevel(LevelKey key, double value) {
         if (sink != null && !closed) {
             add(key, Double.doubleToRawLongBits(value), 1);
@@ -340,6 +360,7 @@ public final class MetricsRecord implements AutoCloseable {
      *
      * @param samples how many samples the sum is of; at least 1
      */
+    @Override
     public void addLevel(LevelKey key, double sum, int samples) {
         if (sink != null && !closed) {
             add(key, Double.doubleToRawLongBits(sum), samples);
@@ -358,6 +379,7 @@ public final class MetricsRecord implements AutoCloseable {
      * @throws IllegalStateException if the value has to be turned into text here and the calling thread holds the
      *         record's monitor
      */
+    @Override
     public void addProperty(String name, Object value) {
         if (sink == null || closed || value == null) {
             return;
@@ -388,6 +410,7 @@ public final class MetricsRecord implements AutoCloseable {
      * @throws IllegalStateException if the value has to be turned into text here and the calling thread holds the
      *         record's monitor
      */
+    @Override
     public void addProperty(PropertyKey key, Object value) {
         if (sink == null || closed || value == null) {
             return;
@@ -429,6 +452,7 @@ public final class MetricsRecord implements AutoCloseable {
      *
      * @return the child, or {@link #disabled()} if this is the disabled record
      */
+    @Override
     public MetricsRecord newChild() {
         if (sink == null) {
             return this;
@@ -1193,7 +1217,7 @@ public final class MetricsRecord implements AutoCloseable {
      * Times a piece of work; made by {@link MetricsRecord#startTimer}. Closing it adds the elapsed time to the
      * record, once. Use it from one thread.
      */
-    public static final class Timer implements AutoCloseable {
+    public static final class Timer implements MetricsTimer {
         private final MetricsRecord record;
         /** The name or the {@link TimeKey} to add the time to. */
         private final Object id;
