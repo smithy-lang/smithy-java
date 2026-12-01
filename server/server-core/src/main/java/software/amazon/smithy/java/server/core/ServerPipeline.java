@@ -392,12 +392,18 @@ public final class ServerPipeline implements ExchangeHandler {
                 }
             }
 
-            if (plan.authenticators.length != 0 || !plan.anonymousAllowed
-                    || (mask & (Hook.READ_BEFORE_AUTHENTICATION.bit | Hook.READ_AFTER_AUTHENTICATION.bit)) != 0) {
+            boolean authenticates = plan.authenticators.length != 0 || !plan.anonymousAllowed
+                    || (mask & (Hook.READ_BEFORE_AUTHENTICATION.bit | Hook.READ_AFTER_AUTHENTICATION.bit)) != 0;
+            if (authenticates) {
                 authenticate(plan, call);
             }
             if (meter != null) {
-                meter.next(CallMeter.DESERIALIZATION);
+                if (authenticates || inFlight != null || (mask & Hook.READ_AFTER_ROUTING.bit) != 0) {
+                    meter.next(CallMeter.DESERIALIZATION);
+                } else {
+                    // Nothing was done since routing: not worth a look at the clock.
+                    meter.skip(CallMeter.DESERIALIZATION);
+                }
             }
 
             if (mask != 0 && interceptors.has(Hook.READ_BEFORE_DESERIALIZATION)) {

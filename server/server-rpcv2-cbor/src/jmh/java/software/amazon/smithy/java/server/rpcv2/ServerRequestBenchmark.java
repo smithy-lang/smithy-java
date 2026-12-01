@@ -155,7 +155,7 @@ public class ServerRequestBenchmark {
                     + length(record.property(ServerMetrics.OPERATION))
                     + length(record.property(ServerMetrics.STATUS_CODE))
                     + length(record.property(ServerMetrics.OUTCOME))
-                    + record.time(ServerMetrics.TIME).toNanos()
+                    + record.timeNanos(ServerMetrics.TIME)
                     + length(record.property(ServerMetrics.REQUEST_ID));
         }
 

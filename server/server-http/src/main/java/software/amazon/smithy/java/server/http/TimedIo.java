@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.net.SocketAddress;
+import software.amazon.smithy.java.server.core.ServerExchange;
 
 /**
  * A transport whose reads and writes are bounded in time without a timer per operation.
@@ -57,6 +58,8 @@ final class TimedIo {
     private long writeWait = BUSY;
     /** Set once a wait on either side has been claimed. Read before every operation. */
     private volatile boolean timedOut;
+    /** See {@link #remoteAddressText()}. */
+    private volatile String remoteAddressText;
     private boolean outputShutdown;
 
     TimedIo(HttpServer server, Transport transport) {
@@ -241,6 +244,22 @@ final class TimedIo {
 
     SocketAddress localAddress() {
         return transport.localAddress();
+    }
+
+    /**
+     * The peer's address as text, or null if there is none. Made the first time it is asked for and kept for the
+     * life of the connection. Requests that ask first at the same moment, on one HTTP/2 connection, may each make
+     * it; the texts are equal.
+     */
+    String remoteAddressText() {
+        String text = remoteAddressText;
+        if (text == null) {
+            SocketAddress address = transport.remoteAddress();
+            // Empty stands for "asked, and there is none".
+            text = address == null ? "" : ServerExchange.addressText(address);
+            remoteAddressText = text;
+        }
+        return text.isEmpty() ? null : text;
     }
 
     Transport transport() {

@@ -657,6 +657,11 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
     }
 
     @Override
+    public String remoteAddressText() {
+        return io.remoteAddressText();
+    }
+
+    @Override
     public SocketAddress localAddress() {
         return io.localAddress();
     }

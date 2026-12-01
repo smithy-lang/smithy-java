@@ -409,7 +409,7 @@ class EventStreamTest {
             assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).startsWith("127.0.0.1:");
             // The life of the stream is transmit time; the handler only started it.
             assertThat(record.time(ServerMetrics.TRANSMIT_TIME)).isGreaterThan(record.time(ServerMetrics.HANDLER_TIME));
-            assertThat(record.find(Metric.Count.class, ServerMetrics.RESPONSE_BODY_BYTES)).isNull();
+            assertThat(record.find(ServerMetrics.RESPONSE_BODY_BYTES)).isNull();
             assertThat(delivered).isEmpty();
         } finally {
             server.shutdown().get(20, TimeUnit.SECONDS);

@@ -5,16 +5,14 @@
 
 package software.amazon.smithy.java.server.core;
 
-import java.net.Inet6Address;
-import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import software.amazon.smithy.java.core.error.ModeledException;
 import software.amazon.smithy.java.core.schema.TraitKey;
 import software.amazon.smithy.java.framework.model.InternalFailureException;
 import software.amazon.smithy.java.logging.InternalLogger;
-import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsLayout;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.TimeKey;
 import software.amazon.smithy.java.server.ServerMetrics;
 
 /**
@@ -38,14 +36,35 @@ final class CallMeter {
     static final int SERIALIZATION = 4;
     static final int TRANSMIT = 5;
 
-    private static final String[] PHASE_NAMES = {
+    /**
+     * A place in every request's record for each thing the server writes, so that writing them searches nothing
+     * and the record is no larger than they need. {@link ServerMetrics#ABANDONED} is not among them: it is
+     * written to one record in a great many. The layout also closes the records, so that only the pipeline can.
+     */
+    static final MetricsLayout LAYOUT = MetricsLayout.of(
+            ServerMetrics.REQUEST_ID,
+            ServerMetrics.SERVICE,
+            ServerMetrics.OPERATION,
+            ServerMetrics.PROTOCOL,
+            ServerMetrics.HTTP_METHOD,
+            ServerMetrics.PATH,
+            ServerMetrics.REMOTE_ADDRESS,
+            ServerMetrics.STATUS_CODE,
+            ServerMetrics.OUTCOME,
+            ServerMetrics.ERROR_TYPE,
+            ServerMetrics.FAULT,
+            ServerMetrics.ERROR,
+            ServerMetrics.FAILURE,
+            ServerMetrics.TRANSMIT_FAILURE,
+            ServerMetrics.REQUEST_BODY_BYTES,
+            ServerMetrics.RESPONSE_BODY_BYTES,
+            ServerMetrics.TIME,
             ServerMetrics.ROUTING_TIME,
             ServerMetrics.AUTHENTICATION_TIME,
             ServerMetrics.DESERIALIZATION_TIME,
             ServerMetrics.HANDLER_TIME,
             ServerMetrics.SERIALIZATION_TIME,
-            ServerMetrics.TRANSMIT_TIME
-    };
+            ServerMetrics.TRANSMIT_TIME);
 
     /** The text of every status code, so that recording one allocates nothing. */
     private static final String[] STATUS_TEXT = new String[600];
@@ -56,23 +75,27 @@ final class CallMeter {
         }
     }
 
-    /** The request's record. Opened with this meter as its key, so only the pipeline can close it. */
+    /** The request's record. Opened by {@link #LAYOUT}, so only the pipeline can close it. */
     final MetricsRecord record;
 
-    /** The phase in progress, when it began being timed, and the time each phase has taken. */
+    /** The phase in progress, when it began being timed, which phases were entered and the time each has taken. */
     private int phase = ROUTING;
-    private long last;
     private int entered;
-    private final long[] phaseNanos = new long[PHASE_NAMES.length];
-    private long totalNanos;
+    private long last;
+    private long routingNanos;
+    private long authenticationNanos;
+    private long deserializationNanos;
+    private long handlerNanos;
+    private long serializationNanos;
+    private long transmitNanos;
 
     // Read from the exchange while it could still be read.
-    private SocketAddress remoteAddress;
+    private String remoteAddress;
     private long requestBodyBytes = -1;
     private long responseBodyBytes = -1;
 
     CallMeter(MetricsSink sink) {
-        this.record = MetricsRecord.open(sink, this);
+        this.record = LAYOUT.open(sink);
         this.last = record.startNanos();
     }
 
@@ -89,8 +112,16 @@ final class CallMeter {
      * phase that is never reached is never charged.
      */
     void next(int next) {
-        long now = System.nanoTime();
-        charge(now);
+        charge(System.nanoTime());
+        phase = next;
+    }
+
+    /**
+     * Ends a phase in which nothing was done, without reading the clock for it: the phase was entered and took
+     * no time worth measuring, and what little it took goes to the next.
+     */
+    void skip(int next) {
+        entered |= 1 << phase;
         phase = next;
     }
 
@@ -100,11 +131,18 @@ final class CallMeter {
      */
     void end(long endNanos) {
         charge(endNanos);
-        totalNanos = endNanos - record.startNanos();
     }
 
     private void charge(long now) {
-        phaseNanos[phase] += now - last;
+        long nanos = now - last;
+        switch (phase) {
+            case ROUTING -> routingNanos += nanos;
+            case AUTHENTICATION -> authenticationNanos += nanos;
+            case DESERIALIZATION -> deserializationNanos += nanos;
+            case HANDLER -> handlerNanos += nanos;
+            case SERIALIZATION -> serializationNanos += nanos;
+            default -> transmitNanos += nanos;
+        }
         entered |= 1 << phase;
         last = now;
     }
@@ -148,7 +186,9 @@ final class CallMeter {
             LOGGER.warn("Could not read the request's length for its metrics", t);
         }
         try {
-            remoteAddress = exchange.connection().remoteAddress();
+            // Rendering a transport's address runs the transport's code. If that fails the request is recorded
+            // without it; it must not cost the rest.
+            remoteAddress = exchange.remoteAddressText();
         } catch (Throwable t) {
             LOGGER.warn("Could not read the peer's address for the request's metrics", t);
         }
@@ -176,17 +216,23 @@ final class CallMeter {
         try {
             String outcome = classify(plan, failure, transmitError);
             Throwable error = failure != null ? failure : transmitError;
-            // Rendering a transport's address runs the transport's code. If that fails the request is recorded
-            // without it; it must not cost the rest.
-            String address = null;
-            try {
-                address = remoteAddress == null ? null : text(remoteAddress);
-            } catch (Throwable t) {
-                LOGGER.warn("Could not record the peer's address", t);
-            }
+            String errorType = error == null
+                    ? null
+                    : error instanceof ModeledException modeled
+                            ? modeled.schema().id().toString()
+                            : error.getClass().getName();
             String protocol = plan != null
                     ? plan.protocolName
                     : call.protocol == null ? null : call.protocol.id().toString();
+            String statusText = status == 0
+                    ? null
+                    : status >= 100 && status < STATUS_TEXT.length ? STATUS_TEXT[status] : Integer.toString(status);
+            boolean failed = ServerMetrics.OUTCOME_FRAMEWORK_FAILURE.equals(outcome);
+            boolean fault = failed || ServerMetrics.OUTCOME_SERVER_FAULT.equals(outcome);
+            boolean clientError = ServerMetrics.OUTCOME_CLIENT_ERROR.equals(outcome);
+            var record = this.record;
+            // One acquisition of the record's monitor for the whole batch. Every key has its place in the record,
+            // so each line is a store; a null value is one that is skipped.
             synchronized (record) {
                 record.addProperty(ServerMetrics.REQUEST_ID, call.requestId());
                 if (plan != null) {
@@ -196,61 +242,45 @@ final class CallMeter {
                 record.addProperty(ServerMetrics.PROTOCOL, protocol);
                 record.addProperty(ServerMetrics.HTTP_METHOD, call.method());
                 record.addProperty(ServerMetrics.PATH, call.path());
-                record.addProperty(ServerMetrics.REMOTE_ADDRESS, address);
-                if (status != 0) {
-                    record.addProperty(ServerMetrics.STATUS_CODE,
-                            status >= 100 && status < STATUS_TEXT.length
-                                    ? STATUS_TEXT[status]
-                                    : Integer.toString(status));
-                }
+                record.addProperty(ServerMetrics.REMOTE_ADDRESS, remoteAddress);
+                record.addProperty(ServerMetrics.STATUS_CODE, statusText);
                 record.addProperty(ServerMetrics.OUTCOME, outcome);
-                if (error != null) {
-                    record.addProperty(ServerMetrics.ERROR_TYPE,
-                            error instanceof ModeledException modeled
-                                    ? modeled.schema().id().toString()
-                                    : error.getClass().getName());
-                }
-                boolean failed = ServerMetrics.OUTCOME_FRAMEWORK_FAILURE.equals(outcome);
-                count(ServerMetrics.FAULT,
-                        failed || ServerMetrics.OUTCOME_SERVER_FAULT.equals(outcome) ? 1 : 0,
-                        MetricUnit.ONE);
-                count(ServerMetrics.ERROR, ServerMetrics.OUTCOME_CLIENT_ERROR.equals(outcome) ? 1 : 0, MetricUnit.ONE);
-                count(ServerMetrics.FAILURE, failed ? 1 : 0, MetricUnit.ONE);
-                count(ServerMetrics.TRANSMIT_FAILURE, responseComplete ? 0 : 1, MetricUnit.ONE);
+                record.addProperty(ServerMetrics.ERROR_TYPE, errorType);
+                record.addCount(ServerMetrics.FAULT, fault ? 1 : 0);
+                record.addCount(ServerMetrics.ERROR, clientError ? 1 : 0);
+                record.addCount(ServerMetrics.FAILURE, failed ? 1 : 0);
+                record.addCount(ServerMetrics.TRANSMIT_FAILURE, responseComplete ? 0 : 1);
                 if (requestBodyBytes >= 0) {
-                    count(ServerMetrics.REQUEST_BODY_BYTES, requestBodyBytes, MetricUnit.BYTES);
+                    record.addCount(ServerMetrics.REQUEST_BODY_BYTES, requestBodyBytes);
                 }
                 if (responseBodyBytes >= 0) {
-                    count(ServerMetrics.RESPONSE_BODY_BYTES, responseBodyBytes, MetricUnit.BYTES);
+                    record.addCount(ServerMetrics.RESPONSE_BODY_BYTES, responseBodyBytes);
                 }
-                record.addTimeNanos(ServerMetrics.TIME, totalNanos);
-                for (int i = 0; i < PHASE_NAMES.length; i++) {
-                    if ((entered & (1 << i)) != 0) {
-                        record.addTimeNanos(PHASE_NAMES[i], phaseNanos[i]);
-                    }
-                }
+                // After end(), the last mark is the moment the exchange was terminated.
+                record.addTimeNanos(ServerMetrics.TIME, last - record.startNanos());
+                int entered = this.entered;
+                time(record, entered, ROUTING, ServerMetrics.ROUTING_TIME, routingNanos);
+                time(record, entered, AUTHENTICATION, ServerMetrics.AUTHENTICATION_TIME, authenticationNanos);
+                time(record, entered, DESERIALIZATION, ServerMetrics.DESERIALIZATION_TIME, deserializationNanos);
+                time(record, entered, HANDLER, ServerMetrics.HANDLER_TIME, handlerNanos);
+                time(record, entered, SERIALIZATION, ServerMetrics.SERIALIZATION_TIME, serializationNanos);
+                time(record, entered, TRANSMIT, ServerMetrics.TRANSMIT_TIME, transmitNanos);
             }
         } catch (Throwable t) {
             LOGGER.warn("Could not record the request's metrics", t);
         }
     }
 
-    /**
-     * Adds one of the server's counts. If the application has used the name for something in another unit, this
-     * count is lost and the rest are still written.
-     */
-    private void count(String name, double value, MetricUnit unit) {
-        try {
-            record.addCount(name, value, unit);
-        } catch (IllegalArgumentException e) {
-            LOGGER.warn("{} is reserved for the server and was not recorded: {}", name, e.getMessage());
+    private static void time(MetricsRecord record, int entered, int phase, TimeKey key, long nanos) {
+        if ((entered & (1 << phase)) != 0) {
+            record.addTimeNanos(key, nanos);
         }
     }
 
-    /** Hands the record to the sinks. */
+    /** Hands the record to the sinks. Never called with the record's monitor held. */
     void close() {
         try {
-            record.close(this);
+            LAYOUT.close(record);
         } catch (Throwable t) {
             LOGGER.warn("Could not deliver the request's metrics", t);
         }
@@ -298,21 +328,5 @@ final class CallMeter {
             }
         }
         return ServerMetrics.OUTCOME_FRAMEWORK_FAILURE;
-    }
-
-    /**
-     * An address as text that does not change: numeric, never the host name an {@code InetAddress} may have cached
-     * since.
-     */
-    static String text(SocketAddress address) {
-        if (address instanceof InetSocketAddress inet) {
-            var ip = inet.getAddress();
-            if (ip == null) {
-                return inet.getHostString() + ':' + inet.getPort();
-            }
-            String host = ip.getHostAddress();
-            return ip instanceof Inet6Address ? "[" + host + "]:" + inet.getPort() : host + ':' + inet.getPort();
-        }
-        return address.toString();
     }
 }

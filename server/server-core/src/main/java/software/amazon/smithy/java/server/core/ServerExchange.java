@@ -6,6 +6,9 @@
 package software.amazon.smithy.java.server.core;
 
 import java.io.InputStream;
+import java.net.Inet6Address;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpVersion;
@@ -98,6 +101,34 @@ public interface ServerExchange {
      */
     default boolean terminate(boolean awaitTransmission) {
         return true;
+    }
+
+    /**
+     * The peer's address as text for logs and metrics, or null if the transport has none: numeric, never a host
+     * name, as {@link #addressText} makes it. The pipeline asks for it once per request when the server has a
+     * metrics sink, so a transport whose connection serves many requests should make the text once per connection
+     * and override this to return it.
+     */
+    default String remoteAddressText() {
+        SocketAddress address = connection().remoteAddress();
+        return address == null ? null : addressText(address);
+    }
+
+    /**
+     * An address as text that does not change: {@code ip:port}, {@code [ip]:port} for IPv6, {@code host:port} for
+     * an address that was never resolved, and {@code toString()} for any other kind of address. Never the host
+     * name an {@code InetAddress} may have cached since.
+     */
+    static String addressText(SocketAddress address) {
+        if (address instanceof InetSocketAddress inet) {
+            var ip = inet.getAddress();
+            if (ip == null) {
+                return inet.getHostString() + ':' + inet.getPort();
+            }
+            String host = ip.getHostAddress();
+            return ip instanceof Inet6Address ? "[" + host + "]:" + inet.getPort() : host + ':' + inet.getPort();
+        }
+        return address.toString();
     }
 
     /** Whether the peer is known to have gone away. */

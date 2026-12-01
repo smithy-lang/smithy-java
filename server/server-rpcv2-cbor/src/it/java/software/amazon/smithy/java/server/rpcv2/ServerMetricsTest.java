@@ -54,6 +54,7 @@ import software.amazon.smithy.java.metrics.Metric;
 import software.amazon.smithy.java.metrics.MetricUnit;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.TimeKey;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.ServerBuilder;
@@ -78,7 +79,7 @@ import software.amazon.smithy.java.server.rpcv2.ServerPipelineTest.Recorder;
 @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class ServerMetricsTest {
 
-    private static final List<String> PHASES = List.of(
+    private static final List<TimeKey> PHASES = List.of(
             ServerMetrics.ROUTING_TIME,
             ServerMetrics.AUTHENTICATION_TIME,
             ServerMetrics.DESERIALIZATION_TIME,
@@ -109,8 +110,8 @@ class ServerMetricsTest {
         return record;
     }
 
-    private static List<String> phases(MetricsRecord record) {
-        var present = new ArrayList<String>();
+    private static List<TimeKey> phases(MetricsRecord record) {
+        var present = new ArrayList<TimeKey>();
         for (var phase : PHASES) {
             if (record.time(phase) != null) {
                 present.add(phase);
@@ -130,15 +131,15 @@ class ServerMetricsTest {
                 ServerMetrics.ERROR,
                 ServerMetrics.FAILURE,
                 ServerMetrics.TRANSMIT_FAILURE)) {
-            var entry = record.find(Metric.Count.class, count);
-            assertThat(entry).as(count).isNotNull();
-            assertThat(entry.samples()).as(count).isEqualTo(1);
-            assertThat(entry.sum()).as(count).isIn(0.0, 1.0);
+            var entry = record.find(count);
+            assertThat(entry).as(count.name()).isNotNull();
+            assertThat(entry.samples()).as(count.name()).isEqualTo(1);
+            assertThat(entry.sum()).as(count.name()).isIn(0.0, 1.0);
         }
         // The phases that ran account for the whole request.
         long sum = 0;
         for (var phase : phases(record)) {
-            assertThat(record.find(Metric.Time.class, phase).samples()).as(phase).isEqualTo(1);
+            assertThat(record.find(phase).samples()).as(phase.name()).isEqualTo(1);
             sum += record.time(phase).toNanos();
         }
         assertThat(record.time(ServerMetrics.TIME)).isEqualTo(Duration.ofNanos(sum)).isPositive();
@@ -179,11 +180,11 @@ class ServerMetricsTest {
         // The in-process transport has no peer.
         assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).isNull();
         assertThat(record.count(ServerMetrics.TRANSMIT_FAILURE)).isZero();
-        assertThat(record.find(Metric.Count.class, ServerMetrics.REQUEST_BODY_BYTES))
-                .isEqualTo(new Metric.Count(ServerMetrics.REQUEST_BODY_BYTES, bodyLength, 1, MetricUnit.BYTES));
-        assertThat(record.find(Metric.Count.class, ServerMetrics.RESPONSE_BODY_BYTES))
+        assertThat(record.find(ServerMetrics.REQUEST_BODY_BYTES))
+                .isEqualTo(new Metric.Count(ServerMetrics.REQUEST_BODY_BYTES.name(), bodyLength, 1, MetricUnit.BYTES));
+        assertThat(record.find(ServerMetrics.RESPONSE_BODY_BYTES))
                 .isEqualTo(new Metric.Count(
-                        ServerMetrics.RESPONSE_BODY_BYTES,
+                        ServerMetrics.RESPONSE_BODY_BYTES.name(),
                         response.body().contentLength(),
                         1,
                         MetricUnit.BYTES));
@@ -620,13 +621,21 @@ class ServerMetricsTest {
     }
 
     @Test
-    void anApplicationEntryUnderAReservedNameCostsOnlyThatEntry() {
+    void anApplicationCountUnderAReservedNameInAnotherUnitIsRefusedWhereItIsWritten() {
         var plain = new Recorder();
         InProcessExchange.call(pipeline(failing(), b -> b.interceptors(plain)), scalars("ok"));
 
+        var refused = new ArrayList<Throwable>();
         var recorder = new Recorder();
         var pipeline = pipeline(service((input, context) -> {
-            context.metrics().addCount(ServerMetrics.FAULT, 5, MetricUnit.BYTES);
+            try {
+                context.metrics().addCount("Fault", 5, MetricUnit.BYTES);
+            } catch (IllegalArgumentException e) {
+                refused.add(e);
+            }
+            // In the server's unit it is accepted, and adds to what the server writes.
+            context.metrics().addCount("Error", 2);
+            context.metrics().addProperty("Operation", "Mine");
             return SimpleScalarPropertiesOutput.builder().build();
         }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
                 b -> b.interceptors(recorder).addMetricsSink(records::add));
@@ -638,17 +647,23 @@ class ServerMetricsTest {
         assertThat(recorder.calls).isEqualTo(plain.calls);
         assertThat(exchange.events).containsExactly("respond", "terminate:true");
 
+        assertThat(refused).hasSize(1);
+        assertThat(refused.get(0)).hasMessageContaining("Fault").hasMessageContaining("BYTES");
         var record = only();
-        // The application's entry stands; the server's Fault is lost, and nothing after it is.
-        assertThat(record.find(Metric.Count.class, ServerMetrics.FAULT))
-                .isEqualTo(new Metric.Count(ServerMetrics.FAULT, 5, 1, MetricUnit.BYTES));
-        assertThat(record.find(Metric.Count.class, ServerMetrics.ERROR)).isNotNull();
-        assertThat(record.find(Metric.Count.class, ServerMetrics.FAILURE)).isNotNull();
-        assertThat(record.find(Metric.Count.class, ServerMetrics.TRANSMIT_FAILURE)).isNotNull();
-        assertThat(record.find(Metric.Count.class, ServerMetrics.RESPONSE_BODY_BYTES)).isNotNull();
+        // Every entry of the server is there, the refused one as the server wrote it.
+        assertThat(record.find(ServerMetrics.FAULT))
+                .isEqualTo(new Metric.Count("Fault", 0, 1, MetricUnit.ONE));
+        assertThat(record.find(ServerMetrics.ERROR)).isEqualTo(new Metric.Count("Error", 2, 2, MetricUnit.ONE));
+        assertThat(record.find(ServerMetrics.FAILURE)).isNotNull();
+        assertThat(record.find(ServerMetrics.TRANSMIT_FAILURE)).isNotNull();
+        assertThat(record.find(ServerMetrics.RESPONSE_BODY_BYTES)).isNotNull();
         assertThat(record.time(ServerMetrics.TIME)).isPositive();
         assertThat(phases(record)).isEqualTo(PHASES);
         assertThat(record.property(ServerMetrics.OUTCOME)).isEqualTo(ServerMetrics.OUTCOME_SUCCESS);
+        // A property under a reserved name is overwritten at the end, and names and keys are one entry.
+        assertThat(record.property(ServerMetrics.OPERATION)).isEqualTo("SimpleScalarProperties");
+        assertThat(record.property("Operation")).isEqualTo("SimpleScalarProperties");
+        assertThat(record.metrics().stream().filter(m -> m.name().equals("Operation"))).hasSize(1);
     }
 
     /** An exchange with a peer, as an engine's has. */
@@ -703,7 +718,7 @@ class ServerMetricsTest {
         assertComplete(record);
         assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
         assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).isNull();
-        assertThat(record.find(Metric.Count.class, ServerMetrics.REQUEST_BODY_BYTES)).isNotNull();
+        assertThat(record.find(ServerMetrics.REQUEST_BODY_BYTES)).isNotNull();
         assertThat(phases(record)).isEqualTo(PHASES);
     }
 
@@ -727,7 +742,7 @@ class ServerMetricsTest {
         assertComplete(record);
         assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
         assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).isNull();
-        assertThat(record.find(Metric.Count.class, ServerMetrics.REQUEST_BODY_BYTES)).isNotNull();
+        assertThat(record.find(ServerMetrics.REQUEST_BODY_BYTES)).isNotNull();
     }
 
     @Test
@@ -768,7 +783,7 @@ class ServerMetricsTest {
         var record = only();
         assertComplete(record);
         assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
-        assertThat(record.find(Metric.Count.class, ServerMetrics.REQUEST_BODY_BYTES)).isNull();
+        assertThat(record.find(ServerMetrics.REQUEST_BODY_BYTES)).isNull();
         // The address was read all the same.
         assertThat(record.property(ServerMetrics.REMOTE_ADDRESS)).isEqualTo("10.0.0.9:9000");
     }
@@ -980,7 +995,7 @@ class ServerMetricsTest {
         assertThat(record.count(ServerMetrics.TRANSMIT_FAILURE)).isEqualTo(1);
         assertThat(record.property(ServerMetrics.ERROR_TYPE)).isEqualTo("java.io.UncheckedIOException");
         // The size is of the body last prepared, which was the fallback's.
-        assertThat(record.find(Metric.Count.class, ServerMetrics.RESPONSE_BODY_BYTES)).isNotNull();
+        assertThat(record.find(ServerMetrics.RESPONSE_BODY_BYTES)).isNotNull();
         assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
     }
 
@@ -1172,7 +1187,7 @@ class ServerMetricsTest {
                 .isEqualTo(new Metric.Count("Events", 3, 3, MetricUnit.ONE));
         assertThat(record.property("Completion")).isEqualTo("seen");
         // A streamed body has no size to report.
-        assertThat(record.find(Metric.Count.class, ServerMetrics.RESPONSE_BODY_BYTES)).isNull();
+        assertThat(record.find(ServerMetrics.RESPONSE_BODY_BYTES)).isNull();
         // The stream's life is transmit time, not handler time.
         assertThat(record.time(ServerMetrics.TRANSMIT_TIME)).isGreaterThan(record.time(ServerMetrics.HANDLER_TIME));
 

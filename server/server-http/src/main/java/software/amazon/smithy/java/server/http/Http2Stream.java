@@ -443,6 +443,11 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
     }
 
     @Override
+    public String remoteAddressText() {
+        return connection.io.remoteAddressText();
+    }
+
+    @Override
     public SocketAddress localAddress() {
         return connection.io.localAddress();
     }

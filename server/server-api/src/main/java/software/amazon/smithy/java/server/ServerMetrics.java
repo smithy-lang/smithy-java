@@ -5,10 +5,20 @@
 
 package software.amazon.smithy.java.server;
 
+import software.amazon.smithy.java.metrics.CountKey;
+import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.PropertyKey;
+import software.amazon.smithy.java.metrics.TimeKey;
+
 /**
- * The names of what the server writes into each request's
- * {@link software.amazon.smithy.java.metrics.MetricsRecord}. They are reserved for the server: a property an
- * application writes under one of them is overwritten when the request ends, and a count adds to the server's.
+ * The keys of what the server writes into each request's
+ * {@link software.amazon.smithy.java.metrics.MetricsRecord}. A sink reads with them
+ * ({@code record.property(ServerMetrics.OPERATION)}, {@code record.timeNanos(ServerMetrics.TIME)}); the name of
+ * each, for a sink that works with names, is its {@code name()}.
+ *
+ * <p>The names are reserved for the server: a property an application writes under one of them is overwritten
+ * when the request ends, a count or a time adds to the server's, and a count in another unit than the server's is
+ * refused with an {@code IllegalArgumentException}.
  *
  * <p>{@link #REQUEST_ID} is written when the request starts and {@link #SERVICE}, {@link #OPERATION} and
  * {@link #PROTOCOL} once it is routed, so that a child record delivered while the request runs can be matched to
@@ -21,23 +31,23 @@ public final class ServerMetrics {
     // ---- properties
 
     /** The request id, as {@link RequestContext#requestId()}. */
-    public static final String REQUEST_ID = "RequestId";
+    public static final PropertyKey REQUEST_ID = PropertyKey.of("RequestId");
 
     /** The shape id of the service. Absent if the request was not routed. */
-    public static final String SERVICE = "Service";
+    public static final PropertyKey SERVICE = PropertyKey.of("Service");
 
     /** The name of the operation, without its namespace. Absent if the request was not routed. */
-    public static final String OPERATION = "Operation";
+    public static final PropertyKey OPERATION = PropertyKey.of("Operation");
 
     /** The shape id of the protocol that claimed the request. Absent if none did. */
-    public static final String PROTOCOL = "Protocol";
+    public static final PropertyKey PROTOCOL = PropertyKey.of("Protocol");
 
     /**
      * How the request ended, taken from the error's model ({@code @error}) and not from the status code: one of
      * {@link #OUTCOME_SUCCESS}, {@link #OUTCOME_CLIENT_ERROR}, {@link #OUTCOME_SERVER_FAULT} and
      * {@link #OUTCOME_FRAMEWORK_FAILURE}.
      */
-    public static final String OUTCOME = "Outcome";
+    public static final PropertyKey OUTCOME = PropertyKey.of("Outcome");
 
     public static final String OUTCOME_SUCCESS = "Success";
 
@@ -51,21 +61,21 @@ public final class ServerMetrics {
     public static final String OUTCOME_FRAMEWORK_FAILURE = "FrameworkFailure";
 
     /** The shape id of a modeled error, or the class name of any other. Absent if the request succeeded. */
-    public static final String ERROR_TYPE = "ErrorType";
+    public static final PropertyKey ERROR_TYPE = PropertyKey.of("ErrorType");
 
     /** The status code sent. Absent if no response was committed. */
-    public static final String STATUS_CODE = "StatusCode";
+    public static final PropertyKey STATUS_CODE = PropertyKey.of("StatusCode");
 
-    public static final String HTTP_METHOD = "HttpMethod";
+    public static final PropertyKey HTTP_METHOD = PropertyKey.of("HttpMethod");
 
     /** The request path, percent-encoded, without the query string. */
-    public static final String PATH = "Path";
+    public static final PropertyKey PATH = PropertyKey.of("Path");
 
     /**
      * The peer's address in numeric form: {@code ip:port}, {@code [ip]:port} for IPv6. Absent if the transport has
      * none.
      */
-    public static final String REMOTE_ADDRESS = "RemoteAddress";
+    public static final PropertyKey REMOTE_ADDRESS = PropertyKey.of("RemoteAddress");
 
     /**
      * Present, with the value {@code true}, only on a record the pipeline had to give up on: something failed
@@ -73,35 +83,35 @@ public final class ServerMetrics {
      * no times. It has the request id unless the request failed before it had one, and the service, operation and
      * protocol if the request was routed.
      */
-    public static final String ABANDONED = "Abandoned";
+    public static final PropertyKey ABANDONED = PropertyKey.of("Abandoned");
 
     // ---- counts, each 0 or 1 and always present
 
     /** 1 if the outcome is a server fault or a framework failure. */
-    public static final String FAULT = "Fault";
+    public static final CountKey FAULT = CountKey.of("Fault");
 
     /** 1 if the outcome is a client error. */
-    public static final String ERROR = "Error";
+    public static final CountKey ERROR = CountKey.of("Error");
 
     /** 1 if the outcome is a framework failure. */
-    public static final String FAILURE = "Failure";
+    public static final CountKey FAILURE = CountKey.of("Failure");
 
     /**
      * 1 if the response was not completely handed to the transport. Independent of the outcome: a client error
      * whose response could not be written is still a client error.
      */
-    public static final String TRANSMIT_FAILURE = "TransmitFailure";
+    public static final CountKey TRANSMIT_FAILURE = CountKey.of("TransmitFailure");
 
     // ---- counts in bytes
 
     /** The length the request declared for its body. Absent if it declared none. */
-    public static final String REQUEST_BODY_BYTES = "RequestBodyBytes";
+    public static final CountKey REQUEST_BODY_BYTES = CountKey.of("RequestBodyBytes", MetricUnit.BYTES);
 
     /**
      * The size of the body prepared for the response. Absent for a streamed response. This is not bytes on the
      * wire: the transport sends none of it in answer to HEAD, or with a 204 or 304.
      */
-    public static final String RESPONSE_BODY_BYTES = "ResponseBodyBytes";
+    public static final CountKey RESPONSE_BODY_BYTES = CountKey.of("ResponseBodyBytes", MetricUnit.BYTES);
 
     // ---- times. A phase is present if it was entered; a phase that failed runs up to its failure.
 
@@ -109,32 +119,32 @@ public final class ServerMetrics {
      * From the start of the exchange to the moment it was terminated. The phases below add up to it. It does not
      * include {@code readAfterExecution}, which runs afterwards; the record's own {@code duration()} does.
      */
-    public static final String TIME = "Time";
+    public static final TimeKey TIME = TimeKey.of("Time");
 
     /** The hooks before routing, the protocol claim and routing. */
-    public static final String ROUTING_TIME = "RoutingTime";
+    public static final TimeKey ROUTING_TIME = TimeKey.of("RoutingTime");
 
     /**
      * From the end of routing to the end of authentication: admission, {@code readAfterRouting}, authentication
      * and its hooks. A request refused by the concurrency limit ends here.
      */
-    public static final String AUTHENTICATION_TIME = "AuthenticationTime";
+    public static final TimeKey AUTHENTICATION_TIME = TimeKey.of("AuthenticationTime");
 
     /** Deserialization and validation, with their hooks. */
-    public static final String DESERIALIZATION_TIME = "DeserializationTime";
+    public static final TimeKey DESERIALIZATION_TIME = TimeKey.of("DeserializationTime");
 
     /**
      * From the end of validation to the handler's return or failure: the hooks after validation, authorization,
      * the interceptors wrapped around the handler, and the handler.
      */
-    public static final String HANDLER_TIME = "HandlerTime";
+    public static final TimeKey HANDLER_TIME = TimeKey.of("HandlerTime");
 
     /** The hooks after invocation and the serialization of the output or of the error. */
-    public static final String SERIALIZATION_TIME = "SerializationTime";
+    public static final TimeKey SERIALIZATION_TIME = TimeKey.of("SerializationTime");
 
     /**
      * The response hooks, handing the response to the transport, and ending the exchange. For a streamed response
      * this lasts as long as the stream.
      */
-    public static final String TRANSMIT_TIME = "TransmitTime";
+    public static final TimeKey TRANSMIT_TIME = TimeKey.of("TransmitTime");
 }
