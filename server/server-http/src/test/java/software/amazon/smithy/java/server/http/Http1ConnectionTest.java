@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -167,6 +168,24 @@ class Http1ConnectionTest {
             assertThat(response.body()).isEqualTo("POST /a/b?x=" + i + "|v" + i + "|abc");
             assertThat(response.headers()).containsEntry("content-type", "text/plain").doesNotContainKey("connection");
         }
+    }
+
+    @Test
+    void makesThePeersAddressTextOncePerConnection() throws Exception {
+        var texts = new CopyOnWriteArrayList<String>();
+        start(exchange -> {
+            texts.add(exchange.remoteAddressText());
+            texts.add(exchange.remoteAddressText());
+            ECHO.handle(exchange);
+        });
+        for (int i = 0; i < 2; i++) {
+            send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+            assertThat(read().status()).isEqualTo(200);
+        }
+        assertThat(texts).hasSize(4);
+        assertThat(texts.get(0)).isEqualTo("127.0.0.1:" + socket.getLocalPort());
+        // The same object every time: made once, for the connection.
+        assertThat(texts).allSatisfy(text -> assertThat(text).isSameAs(texts.get(0)));
     }
 
     @Test

@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
 import javax.net.ssl.SSLContext;
+import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
@@ -34,6 +35,7 @@ public final class ServerBuilder {
     private final List<Service> services = new ArrayList<>();
     private final List<ServerConfig.ScopedInterceptor> interceptors = new ArrayList<>();
     private final List<MetricsSink> metricsSinks = new ArrayList<>();
+    private final List<MetricKey> metricKeys = new ArrayList<>();
     private final List<Authenticator> authenticators = new ArrayList<>();
     private boolean authenticationDisabled;
     private Authorizer authorizer;
@@ -89,6 +91,29 @@ public final class ServerBuilder {
      */
     public ServerBuilder addMetricsSink(MetricsSink sink) {
         metricsSinks.add(Objects.requireNonNull(sink, "sink"));
+        return this;
+    }
+
+    /**
+     * Names keys of the application's own metrics, the ones its handlers and interceptors write for most requests,
+     * so that each has a place of its own in every request's record, as the server's own metrics have. Writing
+     * one is then a store, by key or by name, and the record does not grow to hold it.
+     *
+     * <pre>{@code
+     * static final CountKey ITEMS = CountKey.of("ItemsOrdered");
+     * static final TimeKey INVENTORY = TimeKey.of("InventoryTime");
+     *
+     * Server.builder().addMetricsSink(sink).addMetricKeys(ITEMS, INVENTORY)
+     * }</pre>
+     *
+     * <p>This is only for speed: a key that is not named here works the same way. Each key named costs a few bytes
+     * in every request's record, whether the request writes it or not, so name the ones that are usually written.
+     * Naming a key twice, or one of the server's own, changes nothing. Without a metrics sink this does nothing.
+     */
+    public ServerBuilder addMetricKeys(MetricKey... keys) {
+        for (MetricKey key : keys) {
+            metricKeys.add(Objects.requireNonNull(key, "key"));
+        }
         return this;
     }
 
@@ -228,6 +253,7 @@ public final class ServerBuilder {
                 services,
                 interceptors,
                 metricsSinks,
+                metricKeys,
                 authenticators,
                 authenticationDisabled,
                 authorizer,

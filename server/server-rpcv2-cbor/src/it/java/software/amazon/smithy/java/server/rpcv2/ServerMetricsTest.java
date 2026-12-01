@@ -50,13 +50,16 @@ import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.Metric;
 import software.amazon.smithy.java.metrics.MetricUnit;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.RequestContext;
+import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerBuilder;
 import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.Service;
@@ -594,6 +597,128 @@ class ServerMetricsTest {
         assertThat(attempts).hasSize(2);
         assertThat(ids).containsExactly(only().property(ServerMetrics.REQUEST_ID),
                 only().property(ServerMetrics.REQUEST_ID));
+    }
+
+    @Test
+    void theRequestIdIsTheSameWhoeverReadsItFirst() throws Exception {
+        // Read by a child's sink on another thread through root(), before the handler asks for it; then by the
+        // handler; then by the request's own sink. And the other way round.
+        for (boolean childFirst : new boolean[] {true, false}) {
+            records.clear();
+            var fromChild = new AtomicReference<String>();
+            var fromHandler = new AtomicReference<String>();
+            MetricsSink sink = record -> {
+                records.add(record);
+                if (record.parent() != null) {
+                    fromChild.set(record.root().property(ServerMetrics.REQUEST_ID));
+                }
+            };
+            var pipeline = pipeline(service((input, context) -> {
+                if (!childFirst) {
+                    fromHandler.set(context.requestId());
+                }
+                var child = context.metrics().newChild();
+                var thread = new Thread(child::close);
+                thread.start();
+                try {
+                    thread.join();
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+                if (childFirst) {
+                    fromHandler.set(context.requestId());
+                }
+                return SimpleScalarPropertiesOutput.builder().build();
+            }, (input, context) -> GreetingWithErrorsOutput.builder().build()), b -> b.addMetricsSink(sink));
+            InProcessExchange.call(pipeline, scalars("x"));
+
+            assertThat(records).hasSize(2);
+            String id = records.get(1).property(ServerMetrics.REQUEST_ID);
+            assertThat(id).hasSize(32).matches("[0-9a-f]+");
+            assertThat(fromChild.get()).isEqualTo(id);
+            assertThat(fromHandler.get()).isEqualTo(id);
+            assertThat(records.get(1).property("RequestId")).isEqualTo(id);
+            assertThat(records.get(1).find(ServerMetrics.REQUEST_ID)).isEqualTo(new Metric.Property("RequestId", id));
+        }
+    }
+
+    // ---- the application's keys
+
+    private static final CountKey ITEMS = CountKey.of("ServerMetricsTest.Items");
+    private static final TimeKey INVENTORY = TimeKey.of("ServerMetricsTest.Inventory");
+    private static final PropertyKey TIER = PropertyKey.of("ServerMetricsTest.Tier");
+    private static final CountKey NOT_REGISTERED = CountKey.of("ServerMetricsTest.NotRegistered");
+
+    @Test
+    void keysTheApplicationRegistersAreWrittenAndReadLikeAnyOther() {
+        var service = service((input, context) -> {
+            var metrics = context.metrics();
+            metrics.addCount(NOT_REGISTERED, 1);
+            metrics.addCount(ITEMS, 3);
+            metrics.addTimeNanos("ServerMetricsTest.Inventory", 1500);
+            metrics.addProperty(TIER, "gold");
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build());
+
+        // Registered more than once, in several calls, together with one of the server's own keys.
+        InProcessExchange.call(pipeline(service,
+                b -> b.addMetricsSink(records::add)
+                        .addMetricKeys(ITEMS, INVENTORY, ServerMetrics.FAULT)
+                        .addMetricKeys(TIER, ITEMS, ServerMetrics.TIME)),
+                scalars("x"));
+        var registered = only();
+        records.clear();
+        InProcessExchange.call(pipeline(service, b -> b.addMetricsSink(records::add)), scalars("x"));
+        var plain = only();
+
+        for (var record : List.of(registered, plain)) {
+            assertComplete(record);
+            assertThat(record.count(ITEMS)).isEqualTo(3);
+            assertThat(record.count("ServerMetricsTest.Items")).isEqualTo(3);
+            assertThat(record.timeNanos(INVENTORY)).isEqualTo(1500);
+            assertThat(record.property("ServerMetricsTest.Tier")).isEqualTo("gold");
+            assertThat(record.count(NOT_REGISTERED)).isEqualTo(1);
+            assertThat(record.count(ServerMetrics.FAULT)).isZero();
+            // Each entry once, whatever was registered.
+            assertThat(record.metrics()).extracting(Metric::name).doesNotHaveDuplicates();
+        }
+        // With and without registration the record holds the same entries; registered keys follow the server's.
+        assertThat(registered.metrics()).extracting(Metric::name)
+                .containsExactlyInAnyOrderElementsOf(plain.metrics().stream().map(Metric::name).toList());
+        var names = registered.metrics().stream().map(Metric::name).toList();
+        assertThat(names.subList(names.size() - 4, names.size())).containsExactly(
+                "ServerMetricsTest.Items",
+                "ServerMetricsTest.Inventory",
+                "ServerMetricsTest.Tier",
+                "ServerMetricsTest.NotRegistered");
+        assertThatThrownBy(() -> Server.builder().addMetricKeys(ITEMS, null)).isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    void anAuthenticationPhaseInWhichNothingRunsIsPresentAndTakesNoTime() {
+        InProcessExchange.call(pipeline(failing(), b -> b.addMetricsSink(records::add)), scalars("ok"));
+        var record = only();
+        assertComplete(record);
+        assertThat(phases(record)).isEqualTo(PHASES);
+        assertThat(record.find(ServerMetrics.AUTHENTICATION_TIME))
+                .isEqualTo(new Metric.Time("AuthenticationTime", Duration.ZERO, 1));
+
+        // With something to do in it, the phase is timed: here a hook that takes a while.
+        records.clear();
+        var slow = new ServerInterceptor() {
+            @Override
+            public void readAfterRouting(OperationRequestHook<?, ?, ?> hook) {
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+        };
+        InProcessExchange.call(pipeline(failing(), b -> b.interceptors(slow).addMetricsSink(records::add)),
+                scalars("ok"));
+        assertThat(only().time(ServerMetrics.AUTHENTICATION_TIME)).isGreaterThanOrEqualTo(Duration.ofMillis(15));
+        assertComplete(only());
     }
 
     // ---- recording never disturbs the request

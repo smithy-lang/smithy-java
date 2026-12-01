@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import javax.net.ssl.SSLContext;
+import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
@@ -23,6 +24,7 @@ import software.amazon.smithy.model.shapes.ShapeId;
  * @param services the services to host
  * @param interceptors interceptors with their scopes, in registration order
  * @param metricsSinks where each request's metrics record goes when the request ends; empty for no metrics
+ * @param metricKeys keys of the application's own metrics that get a fixed place in each request's record
  * @param authenticators authenticators by scheme
  * @param authenticationDisabled whether operations with auth schemes may run without an authenticator
  * @param authorizer the authorizer, or null
@@ -42,6 +44,7 @@ public record ServerConfig(
         List<Service> services,
         List<ScopedInterceptor> interceptors,
         List<MetricsSink> metricsSinks,
+        List<MetricKey> metricKeys,
         List<Authenticator> authenticators,
         boolean authenticationDisabled,
         Authorizer authorizer,
@@ -60,10 +63,52 @@ public record ServerConfig(
     /** An interceptor and the operations it applies to. */
     public record ScopedInterceptor(ServerInterceptor interceptor, InterceptorScope scope) {}
 
+    /** A configuration with no metric keys registered. */
+    public ServerConfig(
+            List<Service> services,
+            List<ScopedInterceptor> interceptors,
+            List<MetricsSink> metricsSinks,
+            List<Authenticator> authenticators,
+            boolean authenticationDisabled,
+            Authorizer authorizer,
+            Set<ShapeId> additionalProtocols,
+            List<InetSocketAddress> listeners,
+            long maxRequestBodyBytes,
+            int maxHeaderBytes,
+            Duration idleTimeout,
+            Duration headerReadTimeout,
+            Duration requestTimeout,
+            int maxConnections,
+            int maxConcurrentRequests,
+            Duration shutdownGracePeriod,
+            SSLContext tls
+    ) {
+        this(
+                services,
+                interceptors,
+                metricsSinks,
+                List.of(),
+                authenticators,
+                authenticationDisabled,
+                authorizer,
+                additionalProtocols,
+                listeners,
+                maxRequestBodyBytes,
+                maxHeaderBytes,
+                idleTimeout,
+                headerReadTimeout,
+                requestTimeout,
+                maxConnections,
+                maxConcurrentRequests,
+                shutdownGracePeriod,
+                tls);
+    }
+
     public ServerConfig {
         services = List.copyOf(services);
         interceptors = List.copyOf(interceptors);
         metricsSinks = List.copyOf(metricsSinks);
+        metricKeys = List.copyOf(metricKeys);
         authenticators = List.copyOf(authenticators);
         additionalProtocols = Set.copyOf(additionalProtocols);
         listeners = List.copyOf(listeners);

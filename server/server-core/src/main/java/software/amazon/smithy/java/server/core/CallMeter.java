@@ -5,10 +5,13 @@
 
 package software.amazon.smithy.java.server.core;
 
+import java.util.LinkedHashSet;
+import java.util.List;
 import software.amazon.smithy.java.core.error.ModeledException;
 import software.amazon.smithy.java.core.schema.TraitKey;
 import software.amazon.smithy.java.framework.model.InternalFailureException;
 import software.amazon.smithy.java.logging.InternalLogger;
+import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsLayout;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
@@ -37,11 +40,10 @@ final class CallMeter {
     static final int TRANSMIT = 5;
 
     /**
-     * A place in every request's record for each thing the server writes, so that writing them searches nothing
-     * and the record is no larger than they need. {@link ServerMetrics#ABANDONED} is not among them: it is
-     * written to one record in a great many. The layout also closes the records, so that only the pipeline can.
+     * What the server writes into every request's record. {@link ServerMetrics#ABANDONED} is not among them: it
+     * is written to one record in a great many.
      */
-    static final MetricsLayout LAYOUT = MetricsLayout.of(
+    private static final List<MetricKey> SERVER_KEYS = List.of(
             ServerMetrics.REQUEST_ID,
             ServerMetrics.SERVICE,
             ServerMetrics.OPERATION,
@@ -66,6 +68,18 @@ final class CallMeter {
             ServerMetrics.SERIALIZATION_TIME,
             ServerMetrics.TRANSMIT_TIME);
 
+    /**
+     * The layout of a pipeline's request records: a place for each thing the server writes, then one for each key
+     * the application registered, so that writing them searches nothing and the record is no larger than they
+     * need. A key that is given more than once has the first place it was given. The layout also closes the
+     * records, so that only the pipeline can.
+     */
+    static MetricsLayout layout(List<MetricKey> registered) {
+        var keys = new LinkedHashSet<>(SERVER_KEYS);
+        keys.addAll(registered);
+        return MetricsLayout.of(keys.toArray(MetricKey[]::new));
+    }
+
     /** The text of every status code, so that recording one allocates nothing. */
     private static final String[] STATUS_TEXT = new String[600];
 
@@ -75,7 +89,7 @@ final class CallMeter {
         }
     }
 
-    /** The request's record. Opened by {@link #LAYOUT}, so only the pipeline can close it. */
+    /** The request's record. Opened by the pipeline's layout, so only the pipeline can close it. */
     final MetricsRecord record;
 
     /** The phase in progress, when it began being timed, which phases were entered and the time each has taken. */
@@ -94,8 +108,8 @@ final class CallMeter {
     private long requestBodyBytes = -1;
     private long responseBodyBytes = -1;
 
-    CallMeter(MetricsSink sink) {
-        this.record = LAYOUT.open(sink);
+    CallMeter(MetricsSink sink, MetricsLayout layout) {
+        this.record = layout.open(sink);
         this.last = record.startNanos();
     }
 
@@ -278,9 +292,9 @@ final class CallMeter {
     }
 
     /** Hands the record to the sinks. Never called with the record's monitor held. */
-    void close() {
+    void close(MetricsLayout layout) {
         try {
-            LAYOUT.close(record);
+            layout.close(record);
         } catch (Throwable t) {
             LOGGER.warn("Could not deliver the request's metrics", t);
         }
@@ -290,7 +304,7 @@ final class CallMeter {
      * The last resort, for a request that left the pipeline without being finished. The record is marked and
      * closed so that there is one for every request, but it does not say how the exchange ended.
      */
-    void abandonIfOpen() {
+    void abandonIfOpen(MetricsLayout layout) {
         if (!record.isOpen()) {
             return;
         }
@@ -299,7 +313,7 @@ final class CallMeter {
         } catch (Throwable t) {
             LOGGER.warn("Could not mark an abandoned request's metrics", t);
         } finally {
-            close();
+            close(layout);
         }
     }
 

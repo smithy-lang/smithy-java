@@ -34,9 +34,13 @@ import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.PropertyKey;
+import software.amazon.smithy.java.metrics.TimeKey;
 import software.amazon.smithy.java.server.ConnectionInfo;
+import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.Service;
@@ -68,34 +72,52 @@ public class ServerRequestBenchmark {
     @Param({"none", "noop", "accessLog"})
     public String sink;
 
-    private ServerPipeline pipeline;
     private HttpRequest request;
     private ConnectionInfo peer;
+    private String peerText;
     private final AccessLog accessLog = new AccessLog();
+
+    private static final CountKey ITEMS = CountKey.of("ItemsOrdered");
+    private static final TimeKey INVENTORY = TimeKey.of("InventoryTime");
+    private static final PropertyKey TIER = PropertyKey.of("CustomerTier");
+
+    /** The handler returns its output and touches nothing else. */
+    private ServerPipeline pipeline;
+    /** The handler reads the request id, as one that logs it or returns it does. */
+    private ServerPipeline readsId;
+    /** The handler closes a child record, whose sink reads the request's id, and then reads the id itself. */
+    private ServerPipeline childReadsId;
+    /** The handler writes three metrics of its own by key. */
+    private ServerPipeline writesKeys;
+    /** The same, with the three keys registered with the server. */
+    private ServerPipeline writesRegisteredKeys;
+    /** The plain handler, with three registered keys that nothing writes. */
+    private ServerPipeline unusedRegisteredKeys;
 
     @Setup
     public void setup() throws UnknownHostException {
         var output = SimpleScalarPropertiesOutput.builder().stringValue("x").build();
-        var implementation = (RpcV2Protocol) Proxy.newProxyInstance(
-                RpcV2Protocol.class.getClassLoader(),
-                new Class<?>[] {RpcV2Protocol.class},
-                (proxy, method, args) -> {
-                    throw new UnsupportedOperationException(method.getName());
-                });
-        var generated = RpcV2Protocol.create(implementation);
-        var service = Service.builder(generated.schema(), generated.typeRegistry(), generated.schemaIndex())
-                .protocols(Rpcv2CborTrait.ID)
-                .operation(SimpleScalarProperties.instance(), (input, context) -> output)
-                .build();
-        var builder = Server.builder().addService(service);
-        switch (sink) {
-            case "none" -> {
-            }
-            case "noop" -> builder.addMetricsSink(record -> {});
-            case "accessLog" -> builder.addMetricsSink(accessLog);
-            default -> throw new IllegalArgumentException(sink);
-        }
-        pipeline = ServerPipeline.create(builder.toConfig());
+        OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> plain = (input, context) -> output;
+        OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer = (input, context) -> {
+            var metrics = context.metrics();
+            metrics.addCount(ITEMS, 3);
+            metrics.addTimeNanos(INVENTORY, 1500);
+            metrics.addProperty(TIER, "Gold");
+            return output;
+        };
+        pipeline = pipeline(plain, false);
+        readsId = pipeline((input, context) -> {
+            accessLog.checksum += context.requestId().length();
+            return output;
+        }, false);
+        childReadsId = pipeline((input, context) -> {
+            context.metrics().newChild().close();
+            accessLog.checksum += context.requestId().length();
+            return output;
+        }, false);
+        writesKeys = pipeline(writer, false);
+        writesRegisteredKeys = pipeline(writer, true);
+        unusedRegisteredKeys = pipeline(plain, true);
 
         ByteBuffer body = Rpcv2CborCodec.builder()
                 .build()
@@ -113,6 +135,7 @@ public class ServerRequestBenchmark {
 
         var remote = new InetSocketAddress(InetAddress.getByAddress(new byte[] {10, 0, 12, 34}), 51234);
         var local = new InetSocketAddress(InetAddress.getByAddress(new byte[] {10, 0, 0, 1}), 8080);
+        peerText = ServerExchange.addressText(remote);
         peer = new ConnectionInfo() {
             @Override
             public SocketAddress remoteAddress() {
@@ -126,18 +149,75 @@ public class ServerRequestBenchmark {
         };
     }
 
+    private ServerPipeline pipeline(
+            OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> handler,
+            boolean registerKeys
+    ) {
+        var implementation = (RpcV2Protocol) Proxy.newProxyInstance(
+                RpcV2Protocol.class.getClassLoader(),
+                new Class<?>[] {RpcV2Protocol.class},
+                (proxy, method, args) -> {
+                    throw new UnsupportedOperationException(method.getName());
+                });
+        var generated = RpcV2Protocol.create(implementation);
+        var service = Service.builder(generated.schema(), generated.typeRegistry(), generated.schemaIndex())
+                .protocols(Rpcv2CborTrait.ID)
+                .operation(SimpleScalarProperties.instance(), handler)
+                .build();
+        var builder = Server.builder().addService(service);
+        switch (sink) {
+            case "none" -> {
+            }
+            case "noop" -> builder.addMetricsSink(record -> {});
+            case "accessLog" -> builder.addMetricsSink(accessLog);
+            default -> throw new IllegalArgumentException(sink);
+        }
+        if (registerKeys) {
+            builder.addMetricKeys(ITEMS, INVENTORY, TIER);
+        }
+        return ServerPipeline.create(builder.toConfig());
+    }
+
     /** Over {@link InProcessExchange}, which has no peer. */
     @Benchmark
     public HttpResponse inProcess() {
         return InProcessExchange.call(pipeline, request);
     }
 
-    /** Over an exchange that has a peer address, as a network engine's has. */
+    /**
+     * Over an exchange that has a peer address, as a network engine's has. Like the HTTP engine, it makes the
+     * address's text once for the connection, not for every request.
+     */
     @Benchmark
     public HttpResponse withPeerAddress() {
-        var exchange = new PeerExchange(new InProcessExchange(request), peer);
+        var exchange = new PeerExchange(new InProcessExchange(request), peer, peerText);
         pipeline.handle(exchange);
         return exchange.delegate.response();
+    }
+
+    @Benchmark
+    public HttpResponse handlerReadsId() {
+        return InProcessExchange.call(readsId, request);
+    }
+
+    @Benchmark
+    public HttpResponse childThenHandlerReadId() {
+        return InProcessExchange.call(childReadsId, request);
+    }
+
+    @Benchmark
+    public HttpResponse handlerWritesKeys() {
+        return InProcessExchange.call(writesKeys, request);
+    }
+
+    @Benchmark
+    public HttpResponse handlerWritesRegisteredKeys() {
+        return InProcessExchange.call(writesRegisteredKeys, request);
+    }
+
+    @Benchmark
+    public HttpResponse registeredKeysNotWritten() {
+        return InProcessExchange.call(unusedRegisteredKeys, request);
     }
 
     /** Reads what an access log line needs and keeps it from being optimized away, without formatting a line. */
@@ -147,6 +227,8 @@ public class ServerRequestBenchmark {
         @Override
         public void accept(MetricsRecord record) {
             if (record.parent() != null) {
+                // A child: what a sink reads to tie it to its request.
+                checksum += length(record.root().property(ServerMetrics.REQUEST_ID));
                 return;
             }
             checksum += length(record.property(ServerMetrics.REMOTE_ADDRESS))
@@ -168,10 +250,17 @@ public class ServerRequestBenchmark {
     private static final class PeerExchange implements ServerExchange {
         private final InProcessExchange delegate;
         private final ConnectionInfo connection;
+        private final String remoteAddressText;
 
-        PeerExchange(InProcessExchange delegate, ConnectionInfo connection) {
+        PeerExchange(InProcessExchange delegate, ConnectionInfo connection, String remoteAddressText) {
             this.delegate = delegate;
             this.connection = connection;
+            this.remoteAddressText = remoteAddressText;
+        }
+
+        @Override
+        public String remoteAddressText() {
+            return remoteAddressText;
         }
 
         @Override

@@ -36,6 +36,7 @@ import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.http.api.ModifiableHttpHeaders;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.logging.InternalLogger;
+import software.amazon.smithy.java.metrics.MetricsLayout;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.Operation;
 import software.amazon.smithy.java.server.ServerConfig;
@@ -82,6 +83,8 @@ public final class ServerPipeline implements ExchangeHandler {
      * is: without a sink a request reads no clock, allocates nothing and records nothing for metrics.
      */
     private final MetricsSink metricsSink;
+    /** The shape of each request's metrics record, and the only thing that can close one. Used only with a sink. */
+    private final MetricsLayout metricsLayout;
     private final Authorizer authorizer;
     private final AtomicInteger inFlight;
     private final int maxConcurrentRequests;
@@ -98,6 +101,7 @@ public final class ServerPipeline implements ExchangeHandler {
         this.plans = List.copyOf(plans);
         this.serverInterceptors = serverInterceptors;
         this.metricsSink = MetricsSinks.of(config.metricsSinks());
+        this.metricsLayout = CallMeter.layout(config.metricKeys());
         this.authorizer = config.authorizer();
         this.maxConcurrentRequests = config.maxConcurrentRequests();
         this.inFlight = maxConcurrentRequests > 0 ? new AtomicInteger() : null;
@@ -272,11 +276,11 @@ public final class ServerPipeline implements ExchangeHandler {
         }
         // The request's metrics record is open from here. Whatever happens below, it is closed exactly once:
         // by finish() on every path the pipeline knows, and by the finally if something escapes them all.
-        var meter = new CallMeter(sink);
+        var meter = new CallMeter(sink, metricsLayout);
         try {
             handle(exchange, meter, meter.startNanos());
         } finally {
-            meter.abandonIfOpen();
+            meter.abandonIfOpen(metricsLayout);
         }
     }
 
@@ -826,7 +830,7 @@ public final class ServerPipeline implements ExchangeHandler {
             // After the completion hooks, which may still add to the record, and with the last word on what the
             // server itself records.
             meter.publish(call, plan, status, failure, transmitError, responseComplete);
-            meter.close();
+            meter.close(metricsLayout);
         }
     }
 
