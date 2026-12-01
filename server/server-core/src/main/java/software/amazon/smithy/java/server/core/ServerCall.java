@@ -11,7 +11,6 @@ import java.io.InputStream;
 import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.ThreadLocalRandom;
 import software.amazon.smithy.java.auth.api.identity.Identity;
@@ -38,7 +37,7 @@ import software.amazon.smithy.java.server.auth.AuthenticationRequest;
 public final class ServerCall implements RequestContext {
 
     private static final int BUFFERED_STREAM_MAX = 64 * 1024;
-    private static final byte[] HEX = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     private final ServerPipeline pipeline;
     private final ServerExchange exchange;
@@ -277,13 +276,12 @@ public final class ServerCall implements RequestContext {
             var random = ThreadLocalRandom.current();
             long hi = random.nextLong();
             long lo = random.nextLong();
-            // Bytes, and a charset that takes them as they are: nothing to scan or compress.
-            byte[] digits = new byte[32];
+            char[] chars = new char[32];
             for (int i = 0; i < 16; i++) {
-                digits[15 - i] = HEX[(int) (hi >>> (i * 4)) & 0xF];
-                digits[31 - i] = HEX[(int) (lo >>> (i * 4)) & 0xF];
+                chars[15 - i] = HEX[(int) (hi >>> (i * 4)) & 0xF];
+                chars[31 - i] = HEX[(int) (lo >>> (i * 4)) & 0xF];
             }
-            id = new String(digits, StandardCharsets.ISO_8859_1);
+            id = new String(chars);
             requestId = id;
         }
         return id;

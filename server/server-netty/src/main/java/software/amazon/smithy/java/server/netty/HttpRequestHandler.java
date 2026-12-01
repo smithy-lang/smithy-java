@@ -32,6 +32,7 @@ import software.amazon.smithy.java.http.api.Http1Syntax;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.core.ExchangeHandler;
+import software.amazon.smithy.java.server.core.ServerExchange;
 
 /**
  * Collects each request and its body on the event loop, then runs the pipeline for it on a virtual thread.
@@ -46,6 +47,12 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
     private static final int PREALLOCATION_CAP = 64 * 1024;
     /** Most complete requests that may wait behind the one being handled. */
     private static final int MAX_PENDING = 16;
+
+    /**
+     * The peer's address as text for the requests' metrics, made when the first request asks and kept for the
+     * connection; empty if the channel has none. Requests run one at a time, each on a thread of its own.
+     */
+    private volatile String remoteAddressText;
 
     /** A response the transport itself must send, in its turn, before closing the connection. */
     private record Rejection(HttpResponseStatus status) {}
@@ -326,6 +333,17 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
             headTimer = null;
             timer.cancel(false);
         }
+    }
+
+    /** The peer's address as text, or null if the channel has none. See {@link #remoteAddressText}. */
+    String remoteAddressText(ChannelHandlerContext ctx) {
+        String text = remoteAddressText;
+        if (text == null) {
+            var address = ctx.channel().remoteAddress();
+            text = address == null ? "" : ServerExchange.addressText(address);
+            remoteAddressText = text;
+        }
+        return text.isEmpty() ? null : text;
     }
 
     boolean draining() {

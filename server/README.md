@@ -109,22 +109,34 @@ handler and the interceptors write into the same record through `RequestContext.
 ends the record goes to the sinks registered on the builder. Access logs, metrics and tracing are sinks.
 
 ```java
+// The application's metrics, each declared once.
+static final CountKey ITEMS = CountKey.of("ItemsOrdered");
+static final TimeKey INVENTORY = TimeKey.of("InventoryTime");
+static final PropertyKey TIER = PropertyKey.of("CustomerTier");
+
 // A handler, or an interceptor through hook.context():
 var metrics = context.metrics();
-metrics.addCount("ItemsOrdered", input.items().size());      // counts add up
-metrics.addProperty("CustomerTier", tier);                    // the last value wins
-try (var timer = metrics.startTimer("InventoryTime")) {       // times add up
+metrics.addCount(ITEMS, input.items().size());                // counts add up
+metrics.addProperty(TIER, tier);                              // the last value wins
+try (var timer = metrics.startTimer(INVENTORY)) {             // times add up
     inventory.reserve(input.items());
 }
 try (var call = metrics.newChild()) {                         // a unit of work of its own, delivered on its own
-    call.addProperty("Dependency", "Payments");
+    call.addProperty("Dependency", "Payments");               // a name works wherever a key does
     payments.charge(input);
 }
 ```
 
+A key (`CountKey`, `TimeKey`, `LevelKey`, `PropertyKey`) is the name of a metric as a constant that also fixes
+its kind and its unit. Writing with a key and writing with its name reach the same entry, so the two can be
+mixed, and a sink reads either way. Prefer keys: the name is spelled once, a second unit for the same metric
+fails when the class that declares it loads instead of on some request, and the record finds the entry without
+hashing or comparing a string. Keys are never freed, so a name that is made from data (one per customer) is
+written by name.
+
 ```java
 MetricsSink accessLog = record -> {
-    if (record.parent() != null || record.time(ServerMetrics.TIME) == null) {
+    if (record.parent() != null || record.find(ServerMetrics.TIME) == null) {
         return;                                               // a child, or a request the pipeline gave up on
     }
     log.info("{} {} {} {} {} {}us {}",
@@ -133,16 +145,27 @@ MetricsSink accessLog = record -> {
             record.property(ServerMetrics.PATH),
             record.property(ServerMetrics.STATUS_CODE),
             record.property(ServerMetrics.OUTCOME),
-            record.time(ServerMetrics.TIME).toNanos() / 1000,
+            record.timeNanos(ServerMetrics.TIME) / 1000,
             record.property(ServerMetrics.REQUEST_ID));
 };
-Server.builder().addService(service).addMetricsSink(accessLog)
+Server.builder()
+        .addService(service)
+        .addMetricsSink(accessLog)
+        .addMetricKeys(ITEMS, INVENTORY, TIER)                // optional, see below
 ```
 
-A sink reads single entries by name, as above, or all of them with `record.forEach(visitor)` or
-`record.metrics()`; that is all a bridge to another metrics system has to do.
+A sink reads single entries by key or by name, as above, or all of them with `record.forEach(visitor)` or
+`record.metrics()`; that is all a bridge to another metrics system has to do. The visitor is given names:
+the server's entries first, then the registered keys, then everything else in the order it was first written.
 
-What the server writes, under the names in `ServerMetrics`, which are reserved for it:
+`addMetricKeys` is only for speed. Every request's record has a place set aside for each of the server's own
+metrics; a registered key gets one too, so writing it is a store and the record does not have to grow to hold
+it (a request that writes three metrics of its own allocates about 230 bytes less). A key that is not
+registered works the same way. Each registered key costs 4 to 9 bytes in every request's record, written or
+not, so register the ones most requests write.
+
+What the server writes. `ServerMetrics` has a key for each (`ServerMetrics.OPERATION.name()` is `"Operation"`),
+and the names are reserved for the server:
 
 | Kind | Names |
 |---|---|
@@ -164,6 +187,9 @@ Things to know:
 - **The record is on loan.** The server closes it, after the response has been sent and `readAfterExecution` has
   run; an interceptor can still add to it in `readAfterExecution`. Calling `close()` on it does nothing.
 - **Any thread may write to it** until it is closed. Later writes are dropped, without an error.
+- **Reserved names.** A property written under one of the server's names is overwritten when the request ends. A
+  count or a time adds to the server's, which is then wrong. A count in another unit than the server's is
+  refused with an `IllegalArgumentException` where it is written.
 - **Event streams.** The record stays open for as long as the response lasts: it closes when the output stream
   has ended and the exchange is over, so a thread that writes events may record as it goes. The life of the
   stream is in `TransmitTime`, not `HandlerTime`. A thread that carries on after the response has ended takes a

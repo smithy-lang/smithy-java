@@ -119,6 +119,11 @@ final class NettyExchange implements ServerExchange, ConnectionInfo {
     }
 
     @Override
+    public String remoteAddressText() {
+        return owner.remoteAddressText(ctx);
+    }
+
+    @Override
     public SocketAddress localAddress() {
         return ctx.channel().localAddress();
     }
