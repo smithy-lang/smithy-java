@@ -87,7 +87,13 @@ public class EndpointResolverTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"169.254.169.254\u010D\u010Ax-smuggled:evil", "", "a:1@evil", "a_b", "a b", "\u00E9"})
+    @ValueSource(strings = {"169.254.169.254\u010D\u010Ax-smuggled:evil",
+            "",
+            "a:1@evil",
+            "a_b",
+            "a b",
+            "\u00E9",
+            "MyTenant"})
     public void rejectsInvalidHostLabel(String label) {
         EndpointResolver resolver = EndpointResolver.staticEndpoint("https://svc.example.com");
         var params = EndpointResolverParams.builder()

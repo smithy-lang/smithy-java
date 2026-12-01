@@ -732,13 +732,18 @@ public final class SmithyUri {
     }
 
     static void validateHostCharacter(char c, String host) {
-        if (c >= 'A' && c <= 'Z') {
-            throw new IllegalArgumentException("Host must be lowercase: " + escapeForMessage(host));
-        }
         if (c >= 128 || !maskContains(VALID_HOST_LOW, VALID_HOST_HIGH, c)) {
-            throw new IllegalArgumentException("Invalid character in host: '" + escapeForMessage(String.valueOf(c))
-                    + "' in " + escapeForMessage(host));
+            throw invalidHostCharacter(c, host);
         }
+    }
+
+    // Uppercase letters are not in the host mask, so they reach this slow path and get the specific message.
+    private static IllegalArgumentException invalidHostCharacter(char c, String host) {
+        if (c >= 'A' && c <= 'Z') {
+            return new IllegalArgumentException("Host must be lowercase: " + escapeForMessage(host));
+        }
+        return new IllegalArgumentException("Invalid character in host: '" + escapeForMessage(String.valueOf(c))
+                + "' in " + escapeForMessage(host));
     }
 
     /**

@@ -98,7 +98,7 @@ final class HostLabelSerializer extends SpecificShapeSerializer implements Shape
         }
 
         // Bit `c` of LABEL_LOW (c in 0..63) or bit `c - 64` of LABEL_HIGH (c in 64..127) is set iff `c` may
-        // appear in a host label: ASCII letters, digits, '-' and '.'.
+        // appear in a host label: lowercase ASCII letters, digits, '-' and '.'.
         private static final long LABEL_LOW;
         private static final long LABEL_HIGH;
 
@@ -110,9 +110,6 @@ final class HostLabelSerializer extends SpecificShapeSerializer implements Shape
             }
             low |= 1L << '-';
             low |= 1L << '.';
-            for (char c = 'A'; c <= 'Z'; c++) {
-                high |= 1L << (c - 64);
-            }
             for (char c = 'a'; c <= 'z'; c++) {
                 high |= 1L << (c - 64);
             }
@@ -134,7 +131,7 @@ final class HostLabelSerializer extends SpecificShapeSerializer implements Shape
 
         private static SerializationException invalidHostLabel(String member) {
             return new SerializationException("Invalid value for host label `" + member
-                    + "`: must be a non-empty string of ASCII letters, digits, '-' or '.'");
+                    + "`: must be a non-empty string of lowercase ASCII letters, digits, '-' or '.'");
         }
 
         @Override
