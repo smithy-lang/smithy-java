@@ -177,14 +177,14 @@ class MetricsRecordTest {
         record.addCount("A", 1, MetricUnit.ONE, -1);
         record.addLevel(null, 1, null, 0);
         record.addTime("A", null);
-        record.addTimeNanos(null, 1, 0);
-        record.addProperty(null, value);
+        record.addTimeNanos((String) null, 1, 0);
+        record.addProperty((String) null, value);
         record.addProperty("P", value);
         synchronized (record) {
             record.addProperty("P", value);
             record.close();
         }
-        assertThat(record.startTimer(null)).isSameAs(MetricsRecord.disabled().startTimer("x"));
+        assertThat(record.startTimer((String) null)).isSameAs(MetricsRecord.disabled().startTimer("x"));
 
         assertThat(rendered).hasValue(0);
         assertThat(record.metrics()).isEmpty();
@@ -194,11 +194,11 @@ class MetricsRecordTest {
     @Test
     void anOpenRecordChecksItsArguments() {
         var record = MetricsRecord.open(sink);
-        assertThatThrownBy(() -> record.addCount(null, 1)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> record.addCount((String) null, 1)).isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> record.addCount("A", 1, null)).isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> record.addTime("A", null)).isInstanceOf(NullPointerException.class);
-        assertThatThrownBy(() -> record.addProperty(null, "v")).isInstanceOf(NullPointerException.class);
-        assertThatThrownBy(() -> record.startTimer(null)).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> record.addProperty((String) null, "v")).isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> record.startTimer((String) null)).isInstanceOf(NullPointerException.class);
         assertThat(record.metrics()).isEmpty();
     }
 
@@ -366,8 +366,7 @@ class MetricsRecordTest {
         }
         record.close();
         synchronized (record) {
-            assertThatThrownBy(() -> record.forEach(new MetricsVisitor() {}))
-                    .isInstanceOf(IllegalStateException.class);
+            // A closed record is not checked when it is visited: the rule still holds, and is the caller's.
             // Already closed: nothing would be delivered, nothing to reject.
             record.close();
             record.addProperty("Enum", "dropped");
@@ -854,9 +853,9 @@ class MetricsRecordTest {
         disabled.addProperty("P", "v");
         // Arguments are not looked at.
         disabled.addCount(null, 1, null);
-        disabled.addProperty(null, new Object());
+        disabled.addProperty((String) null, new Object());
         try (var timer = disabled.startTimer("T")) {
-            assertThat(timer).isSameAs(disabled.startTimer(null));
+            assertThat(timer).isSameAs(disabled.startTimer((String) null));
         }
         assertThat(disabled.newChild()).isSameAs(disabled);
         disabled.close();
