@@ -61,6 +61,8 @@ fun Project.addGenerateSrcsTask(
         }
         val dirs = resourceDirs
         tasks.register(mergeTaskName) {
+            // Without inputs the task stays up to date and misses newly generated resources.
+            inputs.files(project.provider { dirs.map { File(it) } }).withPropertyName("generatedResources")
             outputs.dir(mergedDir)
             doLast {
                 val outputDir = mergedDir.get().asFile
