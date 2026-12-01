@@ -1,0 +1,237 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package software.amazon.smithy.java.server.rpcv2;
+
+import java.io.InputStream;
+import java.lang.reflect.Proxy;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import smithy.protocoltests.rpcv2Cbor.model.SimpleScalarProperties;
+import smithy.protocoltests.rpcv2Cbor.model.SimpleScalarPropertiesInput;
+import smithy.protocoltests.rpcv2Cbor.model.SimpleScalarPropertiesOutput;
+import smithy.protocoltests.rpcv2Cbor.service.RpcV2Protocol;
+import software.amazon.smithy.java.cbor.Rpcv2CborCodec;
+import software.amazon.smithy.java.http.api.HttpHeaders;
+import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.http.api.HttpResponse;
+import software.amazon.smithy.java.http.api.HttpVersion;
+import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.metrics.MetricsRecord;
+import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.server.ConnectionInfo;
+import software.amazon.smithy.java.server.Server;
+import software.amazon.smithy.java.server.ServerMetrics;
+import software.amazon.smithy.java.server.Service;
+import software.amazon.smithy.java.server.core.InProcessExchange;
+import software.amazon.smithy.java.server.core.ServerExchange;
+import software.amazon.smithy.java.server.core.ServerPipeline;
+import software.amazon.smithy.protocol.traits.Rpcv2CborTrait;
+
+/**
+ * One small rpcv2Cbor request through {@link ServerPipeline} with no network: what the server's metrics cost a
+ * request. The handler returns an output built ahead of time.
+ *
+ * <pre>
+ * ./gradlew :server:server-rpcv2-cbor:jmh -Pjmh.includes=ServerRequestBenchmark -Pjmh.profilers=gc -Pjmh.fork=3
+ * </pre>
+ *
+ * <p>The numbers include the in-process exchange and the protocol, so they mean something only next to each
+ * other: no sink against a sink, and one commit against another.
+ */
+@State(Scope.Thread)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+@BenchmarkMode(Mode.AverageTime)
+public class ServerRequestBenchmark {
+
+    /**
+     * {@code none}: no metrics sink. {@code noop}: a sink that does nothing. {@code accessLog}: a sink that reads
+     * what an access log line is made of.
+     */
+    @Param({"none", "noop", "accessLog"})
+    public String sink;
+
+    private ServerPipeline pipeline;
+    private HttpRequest request;
+    private ConnectionInfo peer;
+    private final AccessLog accessLog = new AccessLog();
+
+    @Setup
+    public void setup() throws UnknownHostException {
+        var output = SimpleScalarPropertiesOutput.builder().stringValue("x").build();
+        var implementation = (RpcV2Protocol) Proxy.newProxyInstance(
+                RpcV2Protocol.class.getClassLoader(),
+                new Class<?>[] {RpcV2Protocol.class},
+                (proxy, method, args) -> {
+                    throw new UnsupportedOperationException(method.getName());
+                });
+        var generated = RpcV2Protocol.create(implementation);
+        var service = Service.builder(generated.schema(), generated.typeRegistry(), generated.schemaIndex())
+                .protocols(Rpcv2CborTrait.ID)
+                .operation(SimpleScalarProperties.instance(), (input, context) -> output)
+                .build();
+        var builder = Server.builder().addService(service);
+        switch (sink) {
+            case "none" -> {
+            }
+            case "noop" -> builder.addMetricsSink(record -> {});
+            case "accessLog" -> builder.addMetricsSink(accessLog);
+            default -> throw new IllegalArgumentException(sink);
+        }
+        pipeline = ServerPipeline.create(builder.toConfig());
+
+        ByteBuffer body = Rpcv2CborCodec.builder()
+                .build()
+                .serialize(SimpleScalarPropertiesInput.builder().stringValue("x").build());
+        request = HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("http://localhost/service/RpcV2Protocol/operation/SimpleScalarProperties"))
+                .setHeaders(HttpHeaders.of(Map.of(
+                        "smithy-protocol",
+                        List.of("rpc-v2-cbor"),
+                        "content-type",
+                        List.of("application/cbor"))))
+                .setBody(DataStream.ofByteBuffer(body, "application/cbor"))
+                .toUnmodifiable();
+
+        var remote = new InetSocketAddress(InetAddress.getByAddress(new byte[] {10, 0, 12, 34}), 51234);
+        var local = new InetSocketAddress(InetAddress.getByAddress(new byte[] {10, 0, 0, 1}), 8080);
+        peer = new ConnectionInfo() {
+            @Override
+            public SocketAddress remoteAddress() {
+                return remote;
+            }
+
+            @Override
+            public SocketAddress localAddress() {
+                return local;
+            }
+        };
+    }
+
+    /** Over {@link InProcessExchange}, which has no peer. */
+    @Benchmark
+    public HttpResponse inProcess() {
+        return InProcessExchange.call(pipeline, request);
+    }
+
+    /** Over an exchange that has a peer address, as a network engine's has. */
+    @Benchmark
+    public HttpResponse withPeerAddress() {
+        var exchange = new PeerExchange(new InProcessExchange(request), peer);
+        pipeline.handle(exchange);
+        return exchange.delegate.response();
+    }
+
+    /** Reads what an access log line needs and keeps it from being optimized away, without formatting a line. */
+    private static final class AccessLog implements MetricsSink {
+        long checksum;
+
+        @Override
+        public void accept(MetricsRecord record) {
+            if (record.parent() != null) {
+                return;
+            }
+            checksum += length(record.property(ServerMetrics.REMOTE_ADDRESS))
+                    + length(record.property(ServerMetrics.HTTP_METHOD))
+                    + length(record.property(ServerMetrics.PATH))
+                    + length(record.property(ServerMetrics.OPERATION))
+                    + length(record.property(ServerMetrics.STATUS_CODE))
+                    + length(record.property(ServerMetrics.OUTCOME))
+                    + record.time(ServerMetrics.TIME).toNanos()
+                    + length(record.property(ServerMetrics.REQUEST_ID));
+        }
+
+        private static int length(String value) {
+            return value == null ? 0 : value.length();
+        }
+    }
+
+    /** An in-process exchange on a connection that has addresses. */
+    private static final class PeerExchange implements ServerExchange {
+        private final InProcessExchange delegate;
+        private final ConnectionInfo connection;
+
+        PeerExchange(InProcessExchange delegate, ConnectionInfo connection) {
+            this.delegate = delegate;
+            this.connection = connection;
+        }
+
+        @Override
+        public String method() {
+            return delegate.method();
+        }
+
+        @Override
+        public String path() {
+            return delegate.path();
+        }
+
+        @Override
+        public String rawQuery() {
+            return delegate.rawQuery();
+        }
+
+        @Override
+        public HttpHeaders headers() {
+            return delegate.headers();
+        }
+
+        @Override
+        public HttpVersion version() {
+            return delegate.version();
+        }
+
+        @Override
+        public ConnectionInfo connection() {
+            return connection;
+        }
+
+        @Override
+        public long contentLength() {
+            return delegate.contentLength();
+        }
+
+        @Override
+        public ByteBuffer readBody(long maxBytes) {
+            return delegate.readBody(maxBytes);
+        }
+
+        @Override
+        public InputStream bodyStream() {
+            return delegate.bodyStream();
+        }
+
+        @Override
+        public void respond(int status, HttpHeaders headers, ByteBuffer body) {
+            delegate.respond(status, headers, body);
+        }
+
+        @Override
+        public void respond(int status, HttpHeaders headers, DataStream body) {
+            delegate.respond(status, headers, body);
+        }
+
+        @Override
+        public boolean isCommitted() {
+            return delegate.isCommitted();
+        }
+    }
+}

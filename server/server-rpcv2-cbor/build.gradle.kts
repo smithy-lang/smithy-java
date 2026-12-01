@@ -1,6 +1,7 @@
 plugins {
     id("smithy-java.module-conventions")
     id("smithy-java.protocol-testing-conventions")
+    id("smithy-java.jmh-conventions")
 }
 
 description = "This module provides the RpcV2 CBOR support for servers."
@@ -17,6 +18,12 @@ dependencies {
     itImplementation(project(":server:server-http"))
     itImplementation(project(":client:client-rpcv2-cbor"))
     itImplementation(testFixtures(project(":codecs:cbor-codec")))
+
+    // The benchmarks use the service generated for the protocol tests.
+    jmh(sourceSets["it"].output)
+    jmh(project(":server:server-api"))
+    jmh(project(":server:server-core"))
+    jmh(project(":codecs:cbor-codec"))
 
     // Protocol test dependencies
     testImplementation(libs.smithy.aws.protocol.tests)
