@@ -38,18 +38,6 @@ import software.amazon.smithy.model.node.Node;
                 "DuplexByteHeaderInput",
                 "ShortHeaderInput",
                 "DuplexShortHeaderInput",
-                // Blob test params use inconsistent encoding conventions —
-                // headers use base64, payloads use raw strings.
-                "BlobPayloadInput",
-                "DuplexBlobPayloadInput",
-                "BlobHeaderInput",
-                "DuplexBlobHeaderInput",
-                "BlobHeaderOutput",
-                "DuplexBlobHeaderOutput",
-                "MultipleHeaderInput",
-                "DuplexMultipleHeaderInput",
-                "MultipleHeaderOutput",
-                "DuplexMultipleHeaderOutput",
                 // Client doesn't validate missing @required initial response members
                 "MissingRequiredInitialResponseOutput",
                 "DuplexMissingRequiredInitialResponseOutput",
