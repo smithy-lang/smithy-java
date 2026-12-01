@@ -24,6 +24,8 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -640,6 +642,25 @@ class ServerMetricsTest {
             assertThat(records.get(1).property("RequestId")).isEqualTo(id);
             assertThat(records.get(1).find(ServerMetrics.REQUEST_ID)).isEqualTo(new Metric.Property("RequestId", id));
         }
+    }
+
+    /**
+     * A server without a metrics sink makes none of the server's keys, so it starts and serves in a process where
+     * the same names are used for something else. Run in a JVM of its own: in this one the keys already exist.
+     */
+    @Test
+    void aServerWithoutASinkDoesNotClaimTheServersMetricNames() throws Exception {
+        var process = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp",
+                System.getProperty("java.class.path"),
+                NoSinkProcess.class.getName())
+                .redirectErrorStream(true)
+                .start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
+        assertThat(output).contains("NO-SINK-OK 200");
+        assertThat(process.exitValue()).as(output).isZero();
     }
 
     // ---- the application's keys

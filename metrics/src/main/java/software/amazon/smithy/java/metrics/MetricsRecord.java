@@ -607,8 +607,14 @@ public final class MetricsRecord implements AutoCloseable {
         if (sink == null) {
             return null;
         }
-        long at = locate(TIME, name);
-        return at == ABSENT ? null : Duration.ofNanos(at);
+        int hash = name.hashCode();
+        int position = layout.find(TIME, hash, name);
+        if (closed) {
+            return timeAt(position, hash, name);
+        }
+        synchronized (this) {
+            return timeAt(position, hash, name);
+        }
     }
 
     /** The total of a time, or null if it was not recorded. */
@@ -616,54 +622,57 @@ public final class MetricsRecord implements AutoCloseable {
         if (sink == null) {
             return null;
         }
-        long at = locate(key);
-        return at == ABSENT ? null : Duration.ofNanos(at);
+        int slot = layout.slot(key);
+        if (closed) {
+            return timeAt(slot, key);
+        }
+        synchronized (this) {
+            return timeAt(slot, key);
+        }
+    }
+
+    private Duration timeAt(int position, int hash, String name) {
+        if (position >= 0) {
+            int slot = layout.slots[position];
+            return fixedSamples[slot] == 0 ? null : Duration.ofNanos(fixedSums[slot]);
+        }
+        int index = indexOf(key(hash, TIME), name);
+        return index < 0 ? null : Duration.ofNanos(sums[index]);
+    }
+
+    private Duration timeAt(int slot, TimeKey key) {
+        if (slot >= 0) {
+            return fixedSamples[slot] == 0 ? null : Duration.ofNanos(fixedSums[slot]);
+        }
+        int index = lookup(key);
+        return index < 0 ? null : Duration.ofNanos(sums[index]);
     }
 
     /** The total of a time in nanoseconds, or 0 if it was not recorded. Unlike {@link #time}, allocates nothing. */
     public long timeNanos(String name) {
-        if (sink == null) {
-            return 0;
-        }
-        long at = locate(TIME, name);
-        return at == ABSENT ? 0 : at;
+        return sink == null ? 0 : total(TIME, name);
     }
 
     /** The total of a time in nanoseconds, or 0 if it was not recorded. Unlike {@link #time}, allocates nothing. */
     public long timeNanos(TimeKey key) {
-        if (sink == null) {
-            return 0;
-        }
-        long at = locate(key);
-        return at == ABSENT ? 0 : at;
+        return sink == null ? 0 : total(key);
     }
 
     /** The sum of a count, or 0 if it was not recorded. */
     public double count(String name) {
-        if (sink == null) {
-            return 0;
-        }
-        long at = locate(COUNT, name);
-        return at == ABSENT ? 0 : Double.longBitsToDouble(at);
+        return sink == null ? 0 : Double.longBitsToDouble(total(COUNT, name));
     }
 
     /** The sum of a count, or 0 if it was not recorded. */
     public double count(CountKey key) {
-        if (sink == null) {
-            return 0;
-        }
-        long at = locate(key);
-        return at == ABSENT ? 0 : Double.longBitsToDouble(at);
+        return sink == null ? 0 : Double.longBitsToDouble(total(key));
     }
 
     /**
-     * Stands for "no such entry" where a total is returned. As the bits of a double it is a NaN that arithmetic
-     * does not produce, and as a time it is a total no record reaches, so it is not mistaken for a real one.
+     * The total of a count, a time or a level by name, or 0 if there is none: no nanoseconds, and the bits of 0.0.
+     * An entry that is absent is told from one that holds this very value by its samples, never by the total.
      */
-    private static final long ABSENT = 0xFFF8_DEAD_0000_0001L;
-
-    /** The total of a count, a time or a level by name, or {@link #ABSENT}. */
-    private long locate(int kind, String name) {
+    private long total(int kind, String name) {
         int hash = name.hashCode();
         int position = layout.find(kind, hash, name);
         if (closed) {
@@ -676,15 +685,15 @@ public final class MetricsRecord implements AutoCloseable {
 
     private long totalAt(int position, int kind, int hash, String name) {
         if (position >= 0) {
-            int slot = layout.slots[position];
-            return fixedSamples[slot] == 0 ? ABSENT : fixedSums[slot];
+            // A slot that was never written holds 0.
+            return fixedSums[layout.slots[position]];
         }
         int index = indexOf(key(hash, kind), name);
-        return index < 0 ? ABSENT : sums[index];
+        return index < 0 ? 0 : sums[index];
     }
 
-    /** The total of a count, a time or a level by key, or {@link #ABSENT}. */
-    private long locate(MetricKey key) {
+    /** The total of a count, a time or a level by key, or 0 if there is none. */
+    private long total(MetricKey key) {
         int slot = layout.slot(key);
         if (closed) {
             return totalAt(slot, key);
@@ -696,10 +705,10 @@ public final class MetricsRecord implements AutoCloseable {
 
     private long totalAt(int slot, MetricKey key) {
         if (slot >= 0) {
-            return fixedSamples[slot] == 0 ? ABSENT : fixedSums[slot];
+            return fixedSums[slot];
         }
         int index = lookup(key);
-        return index < 0 ? ABSENT : sums[index];
+        return index < 0 ? 0 : sums[index];
     }
 
     /**

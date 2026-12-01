@@ -13,10 +13,12 @@ import java.lang.management.ManagementFactory;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -629,49 +631,145 @@ class MetricKeysTest {
     }
 
     @Test
-    void aClosedRecordIsWholeForAThreadThatFindsItClosed() throws Exception {
-        int rounds = 2_000;
-        var pool = Executors.newFixedThreadPool(2);
+    void anyTotalIsReadBackAsItWasWritten() {
+        // Values an implementation might be tempted to use for "absent".
+        long[] times = {0xFFF8_DEAD_0000_0001L, Long.MIN_VALUE, -1, 0, Long.MAX_VALUE};
+        double[] counts = {Double.NaN,
+                Double.longBitsToDouble(0xFFF8_DEAD_0000_0001L),
+                -0.0,
+                0.0,
+                Double.NEGATIVE_INFINITY};
+        for (int i = 0; i < times.length; i++) {
+            for (var record : both()) {
+                var extraTime = TimeKey.of("KeysTest.ExtraTime");
+                record.addTimeNanos(WAIT, times[i]);
+                record.addTimeNanos(extraTime, times[i]);
+                record.addCount(ITEMS, counts[i]);
+                record.addCount(EXTRA, counts[i]);
+                for (int round = 0; round < 2; round++) {
+                    for (var key : List.of(WAIT, extraTime)) {
+                        assertThat(record.timeNanos(key)).isEqualTo(times[i]);
+                        assertThat(record.timeNanos(key.name())).isEqualTo(times[i]);
+                        assertThat(record.time(key)).isEqualTo(Duration.ofNanos(times[i]));
+                        assertThat(record.time(key.name())).isEqualTo(Duration.ofNanos(times[i]));
+                        assertThat(record.find(key))
+                                .isEqualTo(new Metric.Time(key.name(), Duration.ofNanos(times[i]), 1));
+                    }
+                    for (var key : List.of(ITEMS, EXTRA)) {
+                        // What adding the value to an empty entry makes of it.
+                        long bits = Double.doubleToRawLongBits(0.0 + counts[i]);
+                        assertThat(Double.doubleToRawLongBits(record.count(key))).isEqualTo(bits);
+                        assertThat(Double.doubleToRawLongBits(record.count(key.name()))).isEqualTo(bits);
+                        assertThat(Double.doubleToRawLongBits(record.find(key).sum())).isEqualTo(bits);
+                    }
+                    closeEither(record);
+                }
+            }
+        }
+    }
+
+    /**
+     * A stress test of what a thread sees of a record it holds while another thread writes and closes it, with
+     * nothing between the two threads but the record itself: each round the reader uses one way of reading, over
+     * and over, with no other synchronization, until it sees the final value. Everything it sees on the way must
+     * be a state the record was in. It cannot prove the absence of a race; it fails when a read path returns
+     * something that was never true, or never comes to see the closed record.
+     */
+    @Test
+    void aReaderSeesOnlyStatesTheRecordWasInAndInTheEndAllOfIt() throws Exception {
+        List<Function<MetricsRecord, Object>> paths = List.of(
+                r -> r.count(ITEMS),
+                r -> r.count("KeysTest.Items"),
+                r -> r.count(EXTRA),
+                r -> r.timeNanos(WAIT),
+                r -> r.time("KeysTest.Wait"),
+                r -> r.property(TIER),
+                r -> r.property("KeysTest.Note"),
+                r -> r.find(ITEMS),
+                r -> r.find(Metric.Count.class, "KeysTest.Extra"),
+                r -> r.metrics(),
+                r -> {
+                    var seen = new ArrayList<String>();
+                    r.forEach(new MetricsVisitor() {
+                        @Override
+                        public void count(String name, double sum, int samples, MetricUnit unit) {
+                            seen.add(name + "=" + sum + "/" + samples);
+                        }
+
+                        @Override
+                        public void time(String name, long totalNanos, int samples) {
+                            seen.add(name + "=" + totalNanos + "/" + samples);
+                        }
+
+                        @Override
+                        public void property(String name, String value) {
+                            seen.add(name + "=" + value);
+                        }
+                    });
+                    return seen;
+                },
+                r -> r.isOpen() ? "open" : r.toString());
+        var pool = Executors.newFixedThreadPool(1);
         try {
-            for (int round = 0; round < rounds; round++) {
-                var record = round % 2 == 0 ? LAYOUT.open(sink) : MetricsRecord.open(sink);
-                var failures = new CopyOnWriteArrayList<Throwable>();
-                var done = new CountDownLatch(1);
-                // Handed over through a race on purpose: the reader may rely only on the record itself.
-                var holder = new MetricsRecord[1];
-                pool.execute(() -> {
-                    try {
-                        MetricsRecord seen;
-                        while ((seen = holder[0]) == null || seen.isOpen()) {
-                            Thread.onSpinWait();
+            for (int round = 0; round < 1200; round++) {
+                boolean layout = round % 2 == 0;
+                var path = paths.get((round / 2) % paths.size());
+                // What the path returns for a record written like the one below, in every state it goes through
+                // and at the end.
+                var reference = layout ? LAYOUT.open(sink) : MetricsRecord.open(sink);
+                var states = new ArrayList<Object>();
+                states.add(path.apply(reference));
+                for (int step = 0; step < 6; step++) {
+                    write(reference, step);
+                    states.add(path.apply(reference));
+                }
+                closeEither(reference);
+                Object last = path.apply(reference);
+                states.add(last);
+
+                var record = layout ? LAYOUT.open(sink) : MetricsRecord.open(sink);
+                var failures = new CopyOnWriteArrayList<Object>();
+                var started = new CountDownLatch(1);
+                var done = pool.submit(() -> {
+                    started.countDown();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                    while (true) {
+                        Object seen = path.apply(record);
+                        if (Objects.equals(seen, last)) {
+                            return;
                         }
-                        if (seen.count(ITEMS) != 3 || seen.timeNanos(WAIT) != 7
-                                || !"gold".equals(seen.property(TIER))
-                                || seen.count(EXTRA) != 1
-                                || !"5".equals(seen.property(NOTE))
-                                || seen.metrics().size() != 5
-                                || seen.duration().isNegative()
-                                || !seen.duration().equals(seen.duration())) {
-                            failures.add(new AssertionError(seen.toString()));
+                        if (!states.contains(seen)) {
+                            failures.add(seen);
+                            return;
                         }
-                    } catch (Throwable e) {
-                        failures.add(e);
-                    } finally {
-                        done.countDown();
+                        if (System.nanoTime() > deadline) {
+                            failures.add("never saw " + last + ", last " + seen);
+                            return;
+                        }
                     }
                 });
-                holder[0] = record;
-                record.addCount(ITEMS, 3);
-                record.addTimeNanos(WAIT, 7);
-                record.addProperty(TIER, "gold");
-                record.addCount(EXTRA, 1);
-                record.addProperty(NOTE, 5);
+                // The reader has the record, safely, before anything is written to it.
+                started.await();
+                for (int step = 0; step < 6; step++) {
+                    write(record, step);
+                }
                 closeEither(record);
-                assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+                done.get(60, TimeUnit.SECONDS);
                 assertThat(failures).isEmpty();
             }
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    private static void write(MetricsRecord record, int step) {
+        switch (step) {
+            case 0 -> record.addCount(ITEMS, 3);
+            case 1 -> record.addTimeNanos(WAIT, 7, 300);
+            case 2 -> record.addProperty(TIER, "gold");
+            case 3 -> record.addCount(EXTRA, 1);
+            case 4 -> record.addProperty(NOTE, 5);
+            default -> record.addCount("KeysTest.Items", 1);
         }
     }
 

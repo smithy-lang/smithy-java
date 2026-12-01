@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.function.UnaryOperator;
@@ -38,24 +39,37 @@ import software.amazon.smithy.java.server.core.InProcessExchange;
  *
  * <p>Measured with Corretto 25 on arm64, default options (compressed references, 12-byte headers): 912 bytes per
  * request without a sink before the metrics API existed and 880 with it, because the phase timestamps left
- * {@code ServerCall}.
+ * {@code ServerCall}; 2064 with a sink at first, and 1440 since the server's metrics have fixed places in the
+ * record.
  */
 @EnabledIfEnvironmentVariable(named = "SMITHY_JAVA_ALLOCATION_PROBE", matches = "true")
 class RequestAllocationProbe {
 
     @Test
     void bytesAllocatedPerRequest() {
-        long without = measure(b -> b);
-        long with = measure(b -> b.addMetricsSink(record -> {}));
+        long without = measure(b -> b, false);
+        long withTimeout = measure(b -> b.requestTimeout(Duration.ofSeconds(30)), false);
+        long withoutReadingId = measure(b -> b, true);
+        long with = measure(b -> b.addMetricsSink(record -> {}), false);
+        long withReadingId = measure(b -> b.addMetricsSink(record -> {}), true);
         System.out.println("PROBE without a metrics sink: " + without + " bytes/request");
+        System.out.println("PROBE without a sink, with a request timeout: " + withTimeout + " bytes/request");
+        System.out
+                .println("PROBE without a sink, handler reads the request id: " + withoutReadingId + " bytes/request");
         System.out.println("PROBE with a metrics sink:    " + with + " bytes/request");
+        System.out.println("PROBE with a sink, handler reads the request id: " + withReadingId + " bytes/request");
         assertThat(without).isLessThan(with);
+        assertThat(withTimeout).isEqualTo(without);
     }
 
-    private static long measure(UnaryOperator<ServerBuilder> configure) {
+    private static long measure(UnaryOperator<ServerBuilder> configure, boolean readId) {
         var output = SimpleScalarPropertiesOutput.builder().stringValue("x").build();
+        long[] ids = new long[1];
         var service = ServerPipelineTest.service(
-                (input, context) -> output,
+                readId ? (input, context) -> {
+                    ids[0] += context.requestId().length();
+                    return output;
+                } : (input, context) -> output,
                 (input, context) -> GreetingWithErrorsOutput.builder().build());
         var pipeline = ServerPipelineTest.pipeline(service, configure::apply);
         ByteBuffer body = Rpcv2CborCodec.builder()

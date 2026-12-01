@@ -83,7 +83,7 @@ public final class ServerPipeline implements ExchangeHandler {
      * is: without a sink a request reads no clock, allocates nothing and records nothing for metrics.
      */
     private final MetricsSink metricsSink;
-    /** The shape of each request's metrics record, and the only thing that can close one. Used only with a sink. */
+    /** The shape of each request's metrics record, and the only thing that can close one. Null without a sink. */
     private final MetricsLayout metricsLayout;
     private final Authorizer authorizer;
     private final AtomicInteger inFlight;
@@ -101,7 +101,9 @@ public final class ServerPipeline implements ExchangeHandler {
         this.plans = List.copyOf(plans);
         this.serverInterceptors = serverInterceptors;
         this.metricsSink = MetricsSinks.of(config.metricsSinks());
-        this.metricsLayout = CallMeter.layout(config.metricKeys());
+        // Only with a sink: a server that records nothing does not make the server's metric keys either, so it
+        // cannot disagree about a name with whatever else in the process uses the metrics API.
+        this.metricsLayout = metricsSink == null ? null : CallMeter.layout(config.metricKeys());
         this.authorizer = config.authorizer();
         this.maxConcurrentRequests = config.maxConcurrentRequests();
         this.inFlight = maxConcurrentRequests > 0 ? new AtomicInteger() : null;
