@@ -229,4 +229,11 @@
         <Bug pattern="MS_EXPOSE_REP"/>
         <Class name="software.amazon.smithy.java.metrics.MetricsRecord"/>
     </Match>
+
+    <!-- A closed record is read without its monitor: the volatile "closed" is written last, under the monitor,
+         and every such read tests it first. While the record is open, reads and writes hold the monitor. -->
+    <Match>
+        <Bug pattern="IS2_INCONSISTENT_SYNC"/>
+        <Class name="software.amazon.smithy.java.metrics.MetricsRecord"/>
+    </Match>
 </FindBugsFilter>

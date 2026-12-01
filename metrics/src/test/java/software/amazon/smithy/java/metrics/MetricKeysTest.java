@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
@@ -672,8 +673,10 @@ class MetricKeysTest {
      * A stress test of what a thread sees of a record it holds while another thread writes and closes it, with
      * nothing between the two threads but the record itself: each round the reader uses one way of reading, over
      * and over, with no other synchronization, until it sees the final value. Everything it sees on the way must
-     * be a state the record was in. It cannot prove the absence of a race; it fails when a read path returns
-     * something that was never true, or never comes to see the closed record.
+     * be a state the record was in. It cannot prove the absence of a race, and a path whose last value is there
+     * before the close may never read the closed record here; it fails when a read path returns something that
+     * was never true, or never comes to see the end. Reads of a closed record are checked, with coordination, in
+     * {@link #aClosedRecordIsReadInFullWithoutItsMonitor}.
      */
     @Test
     void aReaderSeesOnlyStatesTheRecordWasInAndInTheEndAllOfIt() throws Exception {
@@ -708,7 +711,7 @@ class MetricKeysTest {
                     });
                     return seen;
                 },
-                r -> r.isOpen() ? "open" : r.toString());
+                MetricsRecord::toString);
         var pool = Executors.newFixedThreadPool(1);
         try {
             for (int round = 0; round < 1200; round++) {
@@ -730,16 +733,19 @@ class MetricKeysTest {
                 var record = layout ? LAYOUT.open(sink) : MetricsRecord.open(sink);
                 var failures = new CopyOnWriteArrayList<Object>();
                 var started = new CountDownLatch(1);
+                int[] atTheEnd = new int[1];
                 var done = pool.submit(() -> {
                     started.countDown();
                     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
                     while (true) {
                         Object seen = path.apply(record);
-                        if (Objects.equals(seen, last)) {
+                        if (!states.contains(seen)) {
+                            failures.add(String.valueOf(seen));
                             return;
                         }
-                        if (!states.contains(seen)) {
-                            failures.add(seen);
+                        // Some paths show their last value before the record is closed, so go on for a while
+                        // after the first sight of it.
+                        if (Objects.equals(seen, last) && ++atTheEnd[0] == 200) {
                             return;
                         }
                         if (System.nanoTime() > deadline) {
@@ -756,6 +762,79 @@ class MetricKeysTest {
                 closeEither(record);
                 done.get(60, TimeUnit.SECONDS);
                 assertThat(failures).isEmpty();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void aClosedRecordIsReadInFullWithoutItsMonitor() throws Exception {
+        var pool = Executors.newFixedThreadPool(1);
+        try {
+            for (var record : both()) {
+                for (int step = 0; step < 6; step++) {
+                    write(record, step);
+                }
+                closeEither(record);
+                var duration = record.duration();
+                var expected = List.of(
+                        new Metric.Count("KeysTest.Items", 4, 2, MetricUnit.ONE),
+                        new Metric.Time("KeysTest.Wait", Duration.ofNanos(7), 300),
+                        new Metric.Property("KeysTest.Tier", "gold"),
+                        new Metric.Count("KeysTest.Extra", 1, 1, MetricUnit.ONE),
+                        new Metric.Property("KeysTest.Note", "5"));
+                // Another thread reads everything while this one holds the record's monitor: a read that
+                // locked would not come back.
+                Future<?> read;
+                synchronized (record) {
+                    read = pool.submit(() -> {
+                        assertThat(record.isOpen()).isFalse();
+                        assertThat(record.metrics()).containsExactlyInAnyOrderElementsOf(expected);
+                        var visited = new ArrayList<Metric>();
+                        record.forEach(new MetricsVisitor() {
+                            @Override
+                            public void count(String name, double sum, int samples, MetricUnit unit) {
+                                visited.add(new Metric.Count(name, sum, samples, unit));
+                            }
+
+                            @Override
+                            public void time(String name, long totalNanos, int samples) {
+                                visited.add(new Metric.Time(name, Duration.ofNanos(totalNanos), samples));
+                            }
+
+                            @Override
+                            public void property(String name, String value) {
+                                visited.add(new Metric.Property(name, value));
+                            }
+                        });
+                        assertThat(visited).isEqualTo(record.metrics());
+                        assertThat(record.count(ITEMS)).isEqualTo(4);
+                        assertThat(record.count("KeysTest.Items")).isEqualTo(4);
+                        assertThat(record.count(EXTRA)).isEqualTo(1);
+                        assertThat(record.count("KeysTest.Extra")).isEqualTo(1);
+                        assertThat(record.timeNanos(WAIT)).isEqualTo(7);
+                        assertThat(record.timeNanos("KeysTest.Wait")).isEqualTo(7);
+                        assertThat(record.time(WAIT)).isEqualTo(Duration.ofNanos(7));
+                        assertThat(record.time("KeysTest.Wait")).isEqualTo(Duration.ofNanos(7));
+                        assertThat(record.property(TIER)).isEqualTo("gold");
+                        assertThat(record.property("KeysTest.Tier")).isEqualTo("gold");
+                        assertThat(record.property(NOTE)).isEqualTo("5");
+                        assertThat(record.property("KeysTest.Note")).isEqualTo("5");
+                        assertThat(record.find(WAIT)).isEqualTo(expected.get(1));
+                        assertThat(record.find(EXTRA)).isEqualTo(expected.get(3));
+                        assertThat(record.find(Metric.Property.class, "KeysTest.Tier")).isEqualTo(expected.get(2));
+                        assertThat(record.find(Metric.Count.class, "KeysTest.Extra")).isEqualTo(expected.get(3));
+                        assertThat(record.duration()).isEqualTo(duration);
+                        assertThat(record.toString()).startsWith("MetricsRecord[closed").contains("KeysTest.Wait=7ns");
+                        // Writes and further closes are dropped without the monitor too.
+                        record.addCount(ITEMS, 1);
+                        record.addProperty("KeysTest.Tier", "late");
+                        closeEither(record);
+                        assertThat(record.count(ITEMS)).isEqualTo(4);
+                    });
+                    read.get(30, TimeUnit.SECONDS);
+                }
             }
         } finally {
             pool.shutdownNow();

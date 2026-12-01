@@ -24,7 +24,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.UnixDomainSocketAddress;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -650,17 +650,26 @@ class ServerMetricsTest {
      */
     @Test
     void aServerWithoutASinkDoesNotClaimTheServersMetricNames() throws Exception {
+        Path output = Files.createTempFile("no-sink-process", ".txt");
         var process = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-cp",
                 System.getProperty("java.class.path"),
                 NoSinkProcess.class.getName())
                 .redirectErrorStream(true)
+                .redirectOutput(output.toFile())
                 .start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
-        assertThat(output).contains("NO-SINK-OK 200");
-        assertThat(process.exitValue()).as(output).isZero();
+        try {
+            // Shorter than this test's own timeout, so that a process that hangs is ended below.
+            boolean exited = process.waitFor(20, TimeUnit.SECONDS);
+            String text = Files.readString(output);
+            assertThat(exited).as(text).isTrue();
+            assertThat(text).contains("NO-SINK-OK 200");
+            assertThat(process.exitValue()).as(text).isZero();
+        } finally {
+            process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+            Files.deleteIfExists(output);
+        }
     }
 
     // ---- the application's keys
