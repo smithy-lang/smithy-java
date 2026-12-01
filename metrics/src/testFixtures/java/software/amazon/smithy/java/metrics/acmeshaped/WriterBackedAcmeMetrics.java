@@ -128,24 +128,33 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
 
     /** Passes one call on to the writer, alone and only while this contributor is open. */
     private void write(Call call) {
-        boolean close;
-        synchronized (shared) {
-            requireOpen();
-            if (shared.busy) {
-                throw new IllegalStateException("The writer of this Metrics is being called and cannot be called "
-                        + "again from inside that call");
+        boolean close = false;
+        try {
+            synchronized (shared) {
+                requireOpen();
+                requireNotBusy();
+                shared.busy = true;
+                try {
+                    call.on(shared.writer);
+                } finally {
+                    shared.busy = false;
+                    close = shared.closePending;
+                    shared.closePending = false;
+                }
             }
-            shared.busy = true;
-            try {
-                call.on(shared.writer);
-            } finally {
-                shared.busy = false;
-                close = shared.closePending;
-                shared.closePending = false;
+        } finally {
+            // Out of the monitor, and whether or not the call threw: a close that came during the call is owed.
+            if (close) {
+                shared.writer.close();
             }
         }
-        if (close) {
-            shared.writer.close();
+    }
+
+    /** With the shared monitor held. */
+    private void requireNotBusy() {
+        if (shared.busy) {
+            throw new IllegalStateException("The writer of this Metrics is being called and cannot be called "
+                    + "again from inside that call");
         }
     }
 
@@ -191,7 +200,15 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
 
     @Override
     public void addProperty(String name, CharSequence value) {
-        // The value's own code runs here, before the monitor is taken; the contributor is checked after.
+        // The value's own code must not run with the monitor held, and this thread holds it if it is inside
+        // the writer: such a call would be refused in any case, so it is refused before the value is asked.
+        if (Thread.holdsLock(shared)) {
+            synchronized (shared) {
+                requireOpen();
+                requireNotBusy();
+            }
+        }
+        // Otherwise the value's code runs here, before the monitor is taken; the contributor is checked after.
         String text = value == null ? null : value.toString();
         write(writer -> writer.addProperty(name, text));
     }

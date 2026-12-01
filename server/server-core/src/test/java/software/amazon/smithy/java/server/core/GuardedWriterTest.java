@@ -584,25 +584,54 @@ class GuardedWriterTest {
         var writer = loaned(unit);
         unit.entered = new CountDownLatch(1);
         unit.release = new CountDownLatch(1);
-
+        var release = unit.release;
         var writing = Thread.ofPlatform().start(() -> writer.addCount("Slow", 1));
-        assertThat(unit.entered.await(10, TimeUnit.SECONDS)).isTrue();
-        // The write is inside the unit. The request ends on another thread: the end waits for it.
-        var ending = Thread.ofPlatform().start(writer::end);
-        awaitBlocked(ending);
-        assertThat(unit.closes).hasValue(0);
-        // And a third thread that writes now waits too, and finds the unit of work ended.
-        var late = Thread.ofPlatform().start(() -> writer.addCount("Late", 1));
-        awaitBlocked(late);
-
-        unit.entered = null;
-        unit.release.countDown();
+        var ending = Thread.ofPlatform().unstarted(writer::end);
+        try {
+            assertThat(unit.entered.await(10, TimeUnit.SECONDS)).isTrue();
+            // The write is inside the unit. The request ends on another thread: the end waits for it.
+            ending.start();
+            awaitBlocked(ending);
+            assertThat(unit.closes).hasValue(0);
+            assertThat(writer.isEnded()).isFalse();
+        } finally {
+            unit.entered = null;
+            release.countDown();
+        }
         writing.join(10_000);
         ending.join(10_000);
-        late.join(10_000);
+        assertThat(writing.isAlive()).isFalse();
+        assertThat(ending.isAlive()).isFalse();
+        // A write that begins once the end has been made finds the unit of work ended.
+        writer.addCount("Late", 1);
 
         assertThat(unit.calls).containsExactly("count Slow 1.0 ONE x1", "close");
         unit.assertUsedProperly();
+    }
+
+    @Test
+    void aWriteThatWaitsWhileAnotherIsUnderWayIsMadeAfterIt() throws Exception {
+        var unit = new Unit();
+        var writer = loaned(unit);
+        unit.entered = new CountDownLatch(1);
+        unit.release = new CountDownLatch(1);
+        var release = unit.release;
+        var first = Thread.ofPlatform().start(() -> writer.addCount("First", 1));
+        var second = Thread.ofPlatform().unstarted(() -> writer.addCount("Second", 1));
+        try {
+            assertThat(unit.entered.await(10, TimeUnit.SECONDS)).isTrue();
+            second.start();
+            awaitBlocked(second);
+            assertThat(unit.calls).containsExactly("count First 1.0 ONE x1");
+        } finally {
+            unit.entered = null;
+            release.countDown();
+        }
+        first.join(10_000);
+        second.join(10_000);
+
+        assertThat(unit.calls).containsExactly("count First 1.0 ONE x1", "count Second 1.0 ONE x1");
+        assertThat(unit.overlaps).hasValue(0);
     }
 
     @Test
@@ -859,6 +888,35 @@ class GuardedWriterTest {
         writer.end();
         assertThat(unit.calls).containsExactly("count Outer 1.0 ONE x1", "count After 1.0 ONE x1", "close");
         assertThat(reports).hasSize(1);
+    }
+
+    @Test
+    void whatGoesWrongWhileAUnitCallsBackIsSaidOnlyOnceTheGuardHasLetGo() {
+        var unit = new Unit();
+        var writer = owned(unit);
+        var heldWhileReporting = new ArrayList<Boolean>();
+        GuardedWriter.reporter = (message, name, failure) -> {
+            heldWhileReporting.add(Thread.holdsLock(writer));
+            reports.add(message);
+        };
+        var timers = new ArrayList<MetricsTimer>();
+        unit.during = () -> {
+            unit.during = () -> {};
+            // Neither is a call on the unit, so neither is refused as nested; both fail on their own.
+            timers.add(writer.startTimer((String) null));
+            timers.add(writer.startTimer((TimeKey) null));
+            writer.close();
+        };
+
+        writer.addCount("Outer", 1);
+
+        assertThat(timers).containsExactly(MetricsTimer.none(), MetricsTimer.none());
+        // One diagnostic for the unit, made after the call under way had let go of the monitor.
+        assertThat(reports).hasSize(1);
+        assertThat(heldWhileReporting).containsExactly(false);
+        // And the close that came during the call is made once, after it.
+        assertThat(unit.calls).containsExactly("count Outer 1.0 ONE x1", "close");
+        unit.assertUsedProperly();
     }
 
     @Test

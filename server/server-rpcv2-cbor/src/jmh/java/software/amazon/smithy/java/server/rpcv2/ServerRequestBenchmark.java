@@ -75,7 +75,7 @@ public class ServerRequestBenchmark {
     @Param({"none", "noop", "accessLog", "factory"})
     public String sink;
 
-    private HttpRequest request;
+    HttpRequest request;
     private ConnectionInfo peer;
     private String peerText;
     private final AccessLog accessLog = new AccessLog();
@@ -102,7 +102,7 @@ public class ServerRequestBenchmark {
     private ServerPipeline writesAChild;
 
     private final SummingAcmeMetrics.Factory acme = new SummingAcmeMetrics.Factory();
-    private OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer;
+    OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer;
 
     @Setup
     public void setup() throws UnknownHostException {
@@ -177,7 +177,7 @@ public class ServerRequestBenchmark {
         return pipeline(handler, registerKeys, sink);
     }
 
-    private ServerPipeline pipeline(
+    ServerPipeline pipeline(
             OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> handler,
             boolean registerKeys,
             String sink
@@ -282,7 +282,11 @@ public class ServerRequestBenchmark {
         }
     }
 
-    /** {@link #handlerWritesKeys}, in a JVM where the same handler also serves a server of the other kind. */
+    /**
+     * {@link #handlerWritesKeys}, in a JVM where the same handler has also served a server of the other kind,
+     * which is then idle. For the two kinds serving turn about while they are measured, see
+     * {@link ServerRequestMixBenchmark}.
+     */
     @Benchmark
     public HttpResponse handlerWritesKeysBesideAnotherKindOfServer(Mixed mixed) {
         return InProcessExchange.call(mixed.measured, request);

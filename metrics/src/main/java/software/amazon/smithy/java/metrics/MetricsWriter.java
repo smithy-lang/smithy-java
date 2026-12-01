@@ -25,9 +25,11 @@ import java.time.Duration;
  * metrics library of its own. {@link #unwrap} reaches what is underneath.
  *
  * <h2>Entries</h2>
- * A kind and a name identify an entry. Adding a count, a time or a level to an entry that exists adds to its sum
- * and to its number of samples. Adding a property replaces its value. Every write takes a name or a
- * {@link MetricKey}, a constant that carries the name, the kind and the unit; the two reach the same entry.
+ * A kind and a name identify an entry. Every write takes a name or a {@link MetricKey}, a constant that carries
+ * the name, the kind and the unit; the two reach the same entry. What becomes of two writes to one entry is the
+ * rule of where they go. In a {@link MetricsRecord}, adding a count, a time or a level to an entry that exists
+ * adds to its sum and to its number of samples, and adding a property replaces its value; a writer that goes
+ * somewhere else passes each write on, and the other metrics library does with it what it does.
  *
  * <h2>Using a writer</h2>
  * <ul>
@@ -37,11 +39,10 @@ import java.time.Duration;
  * <li>A writer that was handed to you is on loan: its {@link #close()} does nothing, and whoever opened it ends
  *     it. A writer you made with {@link #newChild()} is yours to close.
  * <li>{@link #disabled()} is the writer to use when nobody listens. Every method of it returns at once.
- * <li>Every addition is delivered with its number of samples. What becomes of two additions under one name is
- *     the rule of where they go: in a {@link MetricsRecord} a count, a time or a level adds up and a property
- *     replaces.
+ * <li>Every addition is passed on with its number of samples. A writer that goes to another metrics library can
+ *     fail to: what that library refuses or cannot take is lost, and the caller is not told.
  * </ul>
- * A server makes all of this true for the writer it gives a request, whatever is underneath.
+ * A server makes the first four true for the writer it gives a request, whatever is underneath.
  *
  * <h2>Implementing a writer</h2>
  * An implementation writes the three additions that take a number of samples, {@link #addProperty(String, Object)},

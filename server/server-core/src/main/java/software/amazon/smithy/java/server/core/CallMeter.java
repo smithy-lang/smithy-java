@@ -491,8 +491,12 @@ final class CallMeter {
             return;
         }
         try {
-            // Through the guard for a factory's writer: what it throws stays there.
-            writer.addProperty(ServerMetrics.ABANDONED, "true");
+            if (record != null) {
+                record.addProperty(ServerMetrics.ABANDONED, "true");
+            } else {
+                // Through the guard: what a factory's writer throws stays there.
+                writer.addProperty(ServerMetrics.ABANDONED, "true");
+            }
         } catch (Throwable t) {
             LOGGER.warn("Could not mark an abandoned request's metrics", t);
         } finally {

@@ -727,6 +727,65 @@ class AcmeShapedBridgeTest {
     }
 
     @Test
+    void aWriterThatClosesTheLastContributorAndThenFailsIsStillClosedOnceAfterItsCall() {
+        var writer = new CallsBack();
+        AcmeMetrics root = WriterBackedAcmeMetrics.factory(() -> writer).newMetrics();
+        writer.inside = () -> {
+            root.close();
+            throw new IllegalArgumentException("and then it fails");
+        };
+
+        assertThatThrownBy(() -> root.addCount("Items", 1, AcmeUnit.ONE)).hasMessage("and then it fails");
+
+        // The call did not return normally, and the close it owed was made all the same, after it.
+        assertThat(writer.calls).containsExactly("count Items enter", "close");
+        root.close();
+        root.close();
+        assertThat(writer.calls).hasSize(2);
+    }
+
+    @Test
+    void aWriterThatAddsAPropertyFromInsideACallIsRefusedBeforeTheValueIsAsked() {
+        var writer = new CallsBack();
+        AcmeMetrics root = WriterBackedAcmeMetrics.factory(() -> writer).newMetrics();
+        AcmeMetrics contributor = root.newMetrics();
+        CharSequence untouchable = new CharSequence() {
+            @Override
+            public int length() {
+                throw new AssertionError("looked at");
+            }
+
+            @Override
+            public char charAt(int index) {
+                throw new AssertionError("looked at");
+            }
+
+            @Override
+            public CharSequence subSequence(int start, int end) {
+                throw new AssertionError("looked at");
+            }
+
+            @Override
+            public String toString() {
+                throw new AssertionError("turned into text with the monitor held");
+            }
+        };
+        var refused = new AtomicReference<Throwable>();
+        writer.inside = () -> {
+            try {
+                contributor.addProperty("Tenant", untouchable);
+            } catch (Throwable t) {
+                refused.set(t);
+            }
+        };
+
+        root.addCount("Items", 1, AcmeUnit.ONE);
+
+        assertThat(refused.get()).isInstanceOf(IllegalStateException.class);
+        assertThat(writer.calls).containsExactly("count Items enter", "count Items exit");
+    }
+
+    @Test
     void aWriterThatWritesThroughAnotherContributorFromInsideACallIsNotEnteredTwice() {
         var writer = new CallsBack();
         AcmeMetrics root = WriterBackedAcmeMetrics.factory(() -> writer).newMetrics();

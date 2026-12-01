@@ -167,10 +167,21 @@ final class GuardedWriter implements MetricsWriter {
         }
     }
 
-    /** Reports something that went wrong outside a call on the unit. */
+    /**
+     * Reports something that went wrong outside a call on the unit. If this thread is inside a call on the unit
+     * all the same, the unit having called back, it holds the monitor through that call and nothing may be
+     * said here: the call under way says, once it has let go, that the unit called back.
+     */
     private void report(Throwable failure) {
         Throwable first;
         synchronized (this) {
+            if (busy) {
+                if (!complained) {
+                    complained = true;
+                    nestedPending = true;
+                }
+                return;
+            }
             first = fail(failure);
         }
         after(first, 0);
