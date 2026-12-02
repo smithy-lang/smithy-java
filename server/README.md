@@ -460,6 +460,25 @@ timeout, a 30 second read timeout for a request that has started to arrive, and 
 are settings on `Server.builder()`. Shutdown stops accepting, lets requests in flight finish within
 `shutdownGracePeriod`, then closes what is left.
 
+A buffered request body can be at most what one array holds, 2 GB less a few bytes, whatever
+`maxRequestBodyBytes` is set to: a longer one is answered with 413. A streaming input has no such limit. The
+array is not allocated from the length the request declares. It starts at 64 KB at the most and grows by four
+times as the bytes arrive, going to the declared length as soon as that is less than a quarter more (a body
+without a declared length doubles), so a request makes the server hold less than five times what it has
+actually sent.
+
+### Response buffers
+
+A response body of 1 KB or more stays in the serializer's pooled buffer until the transport has read it,
+instead of being copied into an array of its own first. An application cannot see this. An interceptor that is
+shown the serialized response (`readAfterSerialization`, `modifyBeforeTransmit`, `readBeforeTransmit`,
+`readAfterTransmit`) is always given an array that it may keep, and an operation with such an interceptor is
+not pooled at all. Streaming and event-stream responses, `@httpPayload` members and responses serialized by the
+Jackson JSON provider are not pooled either.
+
+A `ServerExchange` implementation must read the buffer it is given before `respond` returns and keep nothing
+of it, as the built-in engines and `InProcessExchange` do: the memory belongs to another request afterwards.
+
 ## The built-in engine
 
 `tls(SSLContext)` turns on TLS. Over TLS, HTTP/2 or HTTP/1.1 is chosen by ALPN; without TLS, a connection that
@@ -488,4 +507,7 @@ ServerPipeline pipeline = ServerPipeline.create(Server.builder().addService(serv
 HttpResponse response = InProcessExchange.call(pipeline, httpRequest);
 ```
 
-This runs the whole pipeline, including protocol serde and interceptors, on the calling thread.
+This runs the whole pipeline, including protocol serde and interceptors, on the calling thread. A request body
+that is already in memory is handed to the handler as it is, so the caller must not change it afterwards; one
+that is a stream is read up to `maxRequestBodyBytes` and no further. The response body is a copy of the
+caller's own.
