@@ -17,6 +17,7 @@ import software.amazon.smithy.java.core.serde.event.EventEncoderFactory;
 import software.amazon.smithy.java.core.serde.event.Frame;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
 import software.amazon.smithy.java.http.api.HttpResponse;
+import software.amazon.smithy.java.io.datastream.DataStream;
 
 /**
  * Serializes HTTP responses.
@@ -32,6 +33,7 @@ public final class ResponseSerializer {
     private boolean omitEmptyPayload = false;
     private HeaderErrorSerializer headerErrorSerializer = HeaderErrorSerializer.AMZN_ERROR_HEADER;
     private Context context = Context.empty();
+    private boolean leaseBody;
     private final RuntimeCodegenMode runtimeCodegen;
 
     ResponseSerializer(RuntimeCodegenMode runtimeCodegen) {
@@ -131,6 +133,24 @@ public final class ResponseSerializer {
     }
 
     /**
+     * Set to true to let the body of the response be a
+     * {@link software.amazon.smithy.java.io.datastream.PooledDataStream}, whose storage is the payload codec's
+     * pooled buffer instead of a copy of it.
+     *
+     * <p>The caller then owns the body of the response that {@link #serializeResponse()} returns: it must call
+     * {@code release()} on a pooled body once nothing reads it any more, and must not let it reach code that can
+     * keep it. A response whose serialization fails releases its own body. Defaults to false: the body is an
+     * unpooled copy.
+     *
+     * @param leaseBody true to allow a pooled body.
+     * @return the serializer.
+     */
+    public ResponseSerializer leaseBody(boolean leaseBody) {
+        this.leaseBody = leaseBody;
+        return this;
+    }
+
+    /**
      * Used to serialize an error instead of the response.
      *
      * @param errorSchema Schema of the error to serialize.
@@ -166,25 +186,39 @@ public final class ResponseSerializer {
                 headerErrorSerializer,
                 context,
                 runtimeCodegen);
-        shapeValue.serialize(serializer);
-        serializer.flush();
-
-        var builder = HttpResponse.create().setStatusCode(serializer.getResponseStatus());
-
-        var eventStream = serializer.getEventStream();
-        if (eventStream != null && operation.outputEventBuilderSupplier() != null) {
-            ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
-                    ProtocolEventStreamWriter.of(eventStream);
-            writer.setEventEncoderFactory(eventEncoderFactory);
-            // A response is written by a service, which reports a failure to the peer as an event.
-            writer.sendFailuresAsEvents();
-            writer.activate();
-            builder.setBody(writer.toDataStream());
-            serializer.setContentType(eventEncoderFactory.contentType());
-        } else if (serializer.hasBody()) {
-            builder.setBody(serializer.getBody());
+        if (leaseBody) {
+            serializer.leaseResponseBody();
         }
+        DataStream body = null;
+        try {
+            shapeValue.serialize(serializer);
+            serializer.flush();
 
-        return builder.setHeaders(serializer.getHeaders());
+            var builder = HttpResponse.create().setStatusCode(serializer.getResponseStatus());
+
+            var eventStream = serializer.getEventStream();
+            if (eventStream != null && operation.outputEventBuilderSupplier() != null) {
+                ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
+                        ProtocolEventStreamWriter.of(eventStream);
+                writer.setEventEncoderFactory(eventEncoderFactory);
+                // A response is written by a service, which reports a failure to the peer as an event.
+                writer.sendFailuresAsEvents();
+                writer.activate();
+                builder.setBody(writer.toDataStream());
+                serializer.setContentType(eventEncoderFactory.contentType());
+            } else if (serializer.hasBody()) {
+                body = serializer.getBody();
+                builder.setBody(body);
+            }
+
+            var response = builder.setHeaders(serializer.getHeaders());
+            // A pooled body that the response does not carry has no owner but this method.
+            serializer.releaseBodyUnless(body);
+            return response;
+        } catch (Throwable t) {
+            // The body is serialized before the headers are bound: nobody else can release it now.
+            serializer.releaseBodyUnless(null);
+            throw t;
+        }
     }
 }

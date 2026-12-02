@@ -5,6 +5,8 @@
 
 package software.amazon.smithy.java.io.datastream;
 
+import java.nio.ByteBuffer;
+
 /**
  * A replayable in-memory stream with pooled storage.
  *
@@ -49,6 +51,22 @@ public interface PooledDataStream extends DataStream {
      * @return true if a read created a private copy or {@link #abandon()} was called before release
      */
     boolean escaped();
+
+    /**
+     * Gives the owner of the lease a view of the pooled storage itself, without a copy.
+     *
+     * <p>The view is valid until {@link #release()}: unlike a buffer visited by {@link #forEachBuffer}, it may be
+     * kept across calls. Only the owner may ask for it, and the owner answers for everything that reads it: the
+     * view must not reach code that can keep it, and must not be read after release, when the storage belongs to
+     * someone else. Taking it does not make the stream {@link #escaped()}.
+     *
+     * @return a view of the content, or null if this stream cannot expose its storage, as a wrapper that
+     *         transforms the content cannot. Use {@link #copy()} then.
+     * @throws IllegalStateException if this stream was released
+     */
+    default ByteBuffer leasedBuffer() {
+        return null;
+    }
 
     /**
      * Copies the content into an unpooled stream.

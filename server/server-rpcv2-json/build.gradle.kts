@@ -16,6 +16,9 @@ dependencies {
     itImplementation(project(":server:server-api"))
     itImplementation(project(":server:server-http"))
     itImplementation(project(":client:client-rpcv2-json"))
+    // The response lease test drives the pipeline itself and looks for the response's buffer in the codecs' pool.
+    itImplementation(project(":server:server-core"))
+    itImplementation(project(":codecs:codec-commons"))
 
     // Protocol test dependencies
     testImplementation(libs.smithy.aws.protocol.tests)

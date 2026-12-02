@@ -365,4 +365,44 @@ class TlsAndHttp2Test {
             assertThat(response.statusCode()).isEqualTo(200);
         }
     }
+
+    /**
+     * Responds from an array larger than the body, as a pooled buffer is, and overwrites the array as soon as
+     * {@code respond} has returned: what the pipeline's pool does with a leased response body.
+     */
+    private static ExchangeHandler respondsFromAnArrayItThenOverwrites() {
+        return exchange -> {
+            int length = Integer.parseInt(exchange.rawQuery());
+            byte[] pooled = new byte[Math.max(4096, Integer.highestOneBit(length) * 2)];
+            Arrays.fill(pooled, 0, length, (byte) 'r');
+            exchange.respond(200, TEXT, ByteBuffer.wrap(pooled, 0, length));
+            Arrays.fill(pooled, (byte) 'Z');
+        };
+    }
+
+    private void assertResponsesAreNotReadAfterRespond(HttpClient.Version version) throws Exception {
+        start(respondsFromAnArrayItThenOverwrites(), true);
+        try (var client = client(version)) {
+            // The largest is more than HTTP/2's flow-control windows, so respond waits for the peer part-way.
+            for (int length : new int[] {100, 40_000, 5 * 1024 * 1024, 7}) {
+                var response = client.send(
+                        HttpRequest.newBuilder(uri("/r?" + length)).GET().build(),
+                        HttpResponse.BodyHandlers.ofByteArray());
+                assertThat(response.version()).isEqualTo(version);
+                byte[] expected = new byte[length];
+                Arrays.fill(expected, (byte) 'r');
+                assertThat(response.body()).hasSize(length).isEqualTo(expected);
+            }
+        }
+    }
+
+    @Test
+    void http2DoesNotReadAResponseBufferAfterRespondReturns() throws Exception {
+        assertResponsesAreNotReadAfterRespond(HttpClient.Version.HTTP_2);
+    }
+
+    @Test
+    void http1OverTlsDoesNotReadAResponseBufferAfterRespondReturns() throws Exception {
+        assertResponsesAreNotReadAfterRespond(HttpClient.Version.HTTP_1_1);
+    }
 }

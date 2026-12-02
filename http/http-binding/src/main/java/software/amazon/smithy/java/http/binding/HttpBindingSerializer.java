@@ -37,6 +37,7 @@ import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.ModifiableHttpHeaders;
 import software.amazon.smithy.java.io.ByteBufferUtils;
 import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.QueryStringBuilder;
 import software.amazon.smithy.model.shapes.ShapeType;
 
@@ -88,6 +89,8 @@ final class HttpBindingSerializer extends SpecificShapeSerializer implements Sha
     private boolean contentTypeHeaderInInput;
 
     private final boolean isResponse;
+    /** Whether a response's structure body may be a pooled stream, which the caller of the serializer releases. */
+    private boolean leaseResponseBody;
     private final RuntimeCodegenMode runtimeCodegen;
     private final HttpBindingSchemaExtensions.OperationBinding operationBinding;
 
@@ -115,6 +118,21 @@ final class HttpBindingSerializer extends SpecificShapeSerializer implements Sha
         this.allowEmptyStructPayload = allowEmptyStructPayload;
         this.headerErrorSerializer = headerErrorSerializer;
         this.context = context;
+    }
+
+    /** Lets a response's structure body be a pooled stream. The response's owner must release it. */
+    void leaseResponseBody() {
+        leaseResponseBody = true;
+    }
+
+    /**
+     * Releases a pooled structure body unless it is {@code used}: when serialization failed after the body was
+     * written, and when the response carries a different body.
+     */
+    void releaseBodyUnless(DataStream used) {
+        if (shapeBody != used && shapeBody instanceof PooledDataStream pooled) {
+            pooled.release();
+        }
     }
 
     @Override
@@ -296,13 +314,13 @@ final class HttpBindingSerializer extends SpecificShapeSerializer implements Sha
     }
 
     private DataStream serializeBody(Schema schema, SerializableStruct struct) {
-        if (isResponse) {
-            // Server response bodies have no lease owner. Return an unpooled copy.
+        if (isResponse && !leaseResponseBody) {
+            // A response body has no lease owner unless the caller said it is one. Return an unpooled copy.
             return DataStream.ofByteBuffer(serializeBodyBuffer(schema, struct), payloadMediaType);
         }
         if (subsetCodec != null && struct.schema() == schema) {
             DataStream body =
-                    subsetCodec.serializeToDataStream(struct, BodyMemberSubset.of(false), payloadMediaType);
+                    subsetCodec.serializeToDataStream(struct, BodyMemberSubset.of(isResponse), payloadMediaType);
             if (body != null) {
                 return body;
             }

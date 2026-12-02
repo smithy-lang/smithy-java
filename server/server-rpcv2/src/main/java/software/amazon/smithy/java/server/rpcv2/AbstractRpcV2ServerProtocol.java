@@ -180,11 +180,11 @@ public abstract class AbstractRpcV2ServerProtocol implements ServerProtocol {
             call.response(200, eventStreamHeaders, writer.toDataStream());
             return;
         }
-        call.response(200, responseHeaders, codec().serialize(output));
+        call.response(200, responseHeaders, codec(), output);
     }
 
     @Override
     public final void serializeError(OperationPlan<?, ?> plan, ServerCall call, ModeledException error) {
-        call.response(ModeledException.getHttpStatusCode(error.schema()), responseHeaders, codec().serialize(error));
+        call.response(ModeledException.getHttpStatusCode(error.schema()), responseHeaders, codec(), error);
     }
 }

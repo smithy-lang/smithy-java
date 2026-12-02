@@ -301,6 +301,18 @@ public final class ServerPipeline implements ExchangeHandler {
 
     private void handle(ServerExchange exchange, CallMeter meter, long startNanos) {
         var call = new ServerCall(this, exchange, startNanos, meter);
+        try {
+            serve(call, meter);
+        } finally {
+            // A response in a pooled buffer is given back when it has been handed to the transport. If the
+            // request got out some other way, the buffer is dropped, not recycled.
+            if (call.responseLeased()) {
+                call.abandonResponse();
+            }
+        }
+    }
+
+    private void serve(ServerCall call, CallMeter meter) {
         if (meter != null) {
             meter.started(call);
         }
@@ -737,6 +749,9 @@ public final class ServerPipeline implements ExchangeHandler {
                 CorsHeaders.apply(call);
             }
             if ((mask & InterceptorSet.RESPONSE_HOOKS) != 0) {
+                // The hooks may keep the response they are shown, so it must not be in a pooled buffer. The
+                // protocols do not lease when there are response hooks; this holds whatever a protocol did.
+                call.detachResponse();
                 Outcome<O> outcome = failure == null ? Outcome.success(output) : Outcome.failure(failure);
                 hook = beforeTransmit(interceptors, plan, call, input, outcome);
             }
@@ -764,6 +779,15 @@ public final class ServerPipeline implements ExchangeHandler {
                 }
             } else {
                 LOGGER.debug("The response could not be completed", t);
+            }
+        }
+        // The transport has read the response, or has failed and will not: respond does not keep the buffer it
+        // is given. A body in a pooled buffer goes back to the pool here, before anything else can wait.
+        if (call.responseLeased()) {
+            try {
+                call.releaseResponse();
+            } catch (Throwable t) {
+                LOGGER.debug("Could not release the response's buffer", t);
             }
         }
 

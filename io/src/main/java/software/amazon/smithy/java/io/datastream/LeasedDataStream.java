@@ -128,6 +128,12 @@ final class LeasedDataStream implements PooledDataStream {
     }
 
     @Override
+    public ByteBuffer leasedBuffer() {
+        checkNotReleased();
+        return ByteBuffer.wrap(array, offset, length);
+    }
+
+    @Override
     public DataStream copy() {
         checkNotReleased();
         return DataStream.ofBytes(Arrays.copyOfRange(array, offset, offset + length), contentType);

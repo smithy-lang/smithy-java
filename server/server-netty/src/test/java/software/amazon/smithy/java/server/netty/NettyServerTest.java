@@ -470,4 +470,23 @@ class NettyServerTest {
             assertThat(head.toString(StandardCharsets.ISO_8859_1)).startsWith("HTTP/1.1 200");
         }
     }
+
+    @Test
+    void doesNotReadAResponseBufferAfterRespondReturns() throws Exception {
+        // Responds from an array larger than the body, as a pooled buffer is, and overwrites the array as soon as
+        // respond has returned, which is before the event loop has written anything.
+        start(exchange -> {
+            int length = Integer.parseInt(exchange.rawQuery());
+            byte[] pooled = new byte[Math.max(4096, Integer.highestOneBit(length) * 2)];
+            Arrays.fill(pooled, 0, length, (byte) 'r');
+            exchange.respond(200, TEXT, ByteBuffer.wrap(pooled, 0, length));
+            Arrays.fill(pooled, (byte) 'Z');
+        });
+        for (int length : new int[] {100, 700_000, 5}) {
+            send("GET /?" + length + " HTTP/1.1\r\nHost: h\r\n\r\n");
+            var response = read();
+            assertThat(response.status()).isEqualTo(200);
+            assertThat(response.body()).hasSize(length).isEqualTo("r".repeat(length));
+        }
+    }
 }

@@ -30,7 +30,10 @@ import software.amazon.smithy.java.server.ConnectionInfo;
  *     <li>A buffer returned by {@link #readBody} belongs to the caller. The transport never reuses or modifies it,
  *     so values deserialized as views of it stay valid after the exchange ends.</li>
  *     <li>A stream returned by {@link #bodyStream} is valid until the handler returns.</li>
- *     <li>Buffers passed to {@code respond} are read before {@code respond} returns and not retained.</li>
+ *     <li>Buffers passed to {@code respond} are read before {@code respond} returns and not retained: not the
+ *     buffer, not its array and not a view of either. The pipeline may pass a buffer over pooled memory, which
+ *     belongs to another request as soon as {@code respond} has returned or thrown. A transport that writes
+ *     later must copy what it has not written yet.</li>
  * </ul>
  *
  * <h2>Body</h2>

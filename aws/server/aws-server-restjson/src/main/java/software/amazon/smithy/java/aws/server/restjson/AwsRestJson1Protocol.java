@@ -29,6 +29,7 @@ import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.binding.HttpBinding;
 import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.URLEncoding;
 import software.amazon.smithy.java.json.JsonCodec;
 import software.amazon.smithy.java.server.core.OperationPlan;
@@ -198,11 +199,30 @@ final class AwsRestJson1Protocol implements ServerProtocol {
         } else if (plan.apiOperation().outputEventBuilderSupplier() != null) {
             serializer.eventEncoderFactory(eventEncoderFactory(plan));
         }
+        // A structure body may stay in the codec's pooled buffer when the call can own it.
+        if (call.leasesResponse()) {
+            serializer.leaseBody(true);
+        }
         var response = serializer.serializeResponse();
         var headers = response.headers();
         var body = response.body();
         if (body == null) {
             call.response(response.statusCode(), headers, EMPTY);
+            return;
+        }
+        if (body instanceof PooledDataStream lease) {
+            try {
+                if (body.contentType() != null && !headers.hasHeader(HeaderName.CONTENT_TYPE)) {
+                    var withType = headers.toModifiable();
+                    withType.setHeader(HeaderName.CONTENT_TYPE, body.contentType());
+                    headers = withType;
+                }
+            } catch (Throwable t) {
+                // Not the call's yet: nobody else would give it back.
+                lease.release();
+                throw t;
+            }
+            call.leasedResponse(response.statusCode(), headers, lease);
             return;
         }
         if (body.contentType() != null && !headers.hasHeader(HeaderName.CONTENT_TYPE)) {

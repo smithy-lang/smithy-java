@@ -39,6 +39,17 @@ public final class OperationPlan<I extends SerializableStruct, O extends Seriali
     final String protocolName;
     ServerProtocol protocol;
     private Object protocolData;
+    /**
+     * Whether a response of this operation may be serialized into a pooled buffer at all: false when an
+     * interceptor is given the serialized response, since it may keep it.
+     */
+    final boolean responseLeasable;
+    /**
+     * Whether the operation's last buffered response was large enough to be worth a pooled buffer. Only a hint
+     * for the next one, so it is read and written without synchronization, and written only when it changes:
+     * requests on other threads do not write to the plan in the steady state.
+     */
+    boolean largeResponses;
 
     OperationPlan(
             Operation<I, O> operation,
@@ -62,6 +73,7 @@ public final class OperationPlan<I extends SerializableStruct, O extends Seriali
         this.serviceName = serviceSchema == null ? null : serviceSchema.id().toString();
         this.operationName = apiOperation.schema().id().getName();
         this.protocolName = protocolId.toString();
+        this.responseLeasable = (interceptors.mask & InterceptorSet.RESPONSE_HOOKS) == 0;
     }
 
     public Operation<I, O> operation() {

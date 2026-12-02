@@ -313,6 +313,28 @@ class LeasedDataStreamTest {
         assertThat(recycled).isEmpty();
     }
 
+    @Test
+    void theLeasedBufferIsAViewOfThePooledArrayAndDoesNotEscape() {
+        var s = stream();
+        ByteBuffer view = s.leasedBuffer();
+        assertThat(view.hasArray()).isTrue();
+        assertThat(view.array()).isSameAs(array);
+        assertThat(view.arrayOffset() + view.position()).isEqualTo(2);
+        assertThat(ascii(view.duplicate())).isEqualTo(CONTENT);
+        // Still the pool's: no private copy was made, so the array is recycled on release.
+        assertThat(s.escaped()).isFalse();
+        s.release();
+        assertThat(recycled).containsExactly(array);
+        assertThatThrownBy(s::leasedBuffer).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void aWrapperHasNoLeasedBuffer() {
+        var wrapped = DataStream.withMetadata(stream(), "application/json", CONTENT.length(), true);
+        assertThat(wrapped).isInstanceOf(PooledDataStream.class);
+        assertThat(((PooledDataStream) wrapped).leasedBuffer()).isNull();
+    }
+
     private static final class NoopSubscriber implements Flow.Subscriber<ByteBuffer> {
         @Override
         public void onSubscribe(Flow.Subscription subscription) {

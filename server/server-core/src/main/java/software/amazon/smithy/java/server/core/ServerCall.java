@@ -16,11 +16,14 @@ import java.util.concurrent.ThreadLocalRandom;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.schema.ApiOperation;
+import software.amazon.smithy.java.core.schema.SerializableShape;
+import software.amazon.smithy.java.core.serde.Codec;
 import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.io.ByteBufferUtils;
 import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsWriter;
@@ -38,6 +41,12 @@ import software.amazon.smithy.java.server.auth.AuthenticationRequest;
 public final class ServerCall implements RequestContext {
 
     private static final int BUFFERED_STREAM_MAX = 64 * 1024;
+    /**
+     * The smallest response that is kept in the serializer's pooled buffer instead of being copied out of it.
+     * Copying less than this costs a few nanoseconds, while a lease keeps a pooled buffer of 4 KB or more out of
+     * the pool for as long as the response takes to write.
+     */
+    static final int LEASE_MIN = 1024;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     private final ServerPipeline pipeline;
@@ -76,6 +85,12 @@ public final class ServerCall implements RequestContext {
     DataStream responseStream;
     /** Whether responseHeaders is a private copy that may be modified. */
     boolean responseHeadersOwned;
+    /**
+     * The pooled buffer {@link #responseBody} is a view of, or null if the body is an array of its own. Nothing
+     * outside the pipeline and the transport's {@code respond} may be given {@code responseBody} while this is
+     * set: the buffer goes back to the pool when the response has been handed to the transport.
+     */
+    private PooledDataStream responseLease;
 
     ServerCall(ServerPipeline pipeline, ServerExchange exchange, long startNanos, CallMeter meter) {
         this.pipeline = pipeline;
@@ -252,15 +267,152 @@ public final class ServerCall implements RequestContext {
      *        it.
      */
     public void response(int status, HttpHeaders headers, ByteBuffer body) {
+        if (responseLease != null) {
+            releaseResponse();
+        }
         this.status = status;
         this.responseHeaders = headers;
         this.responseHeadersOwned = false;
         this.responseBody = body;
         this.responseStream = null;
+        if (body != null) {
+            noteResponseSize(body.remaining());
+        }
+    }
+
+    /**
+     * Whether the protocol should serialize this call's response into a pooled buffer, with
+     * {@link Codec#serializeToDataStream}, and hand it over with {@link #leasedResponse}. False when it should
+     * serialize as before, into an array of the response's own: when an interceptor will be given the serialized
+     * response, and when the operation's responses are too small for a pooled buffer to pay.
+     */
+    public boolean leasesResponse() {
+        var p = plan;
+        return p != null && p.largeResponses && p.responseLeasable;
+    }
+
+    /**
+     * Serializes a shape with a codec and sets it as the response, into a pooled buffer when
+     * {@link #leasesResponse()} and the codec has one.
+     */
+    public void response(int status, HttpHeaders headers, Codec codec, SerializableShape shape) {
+        if (leasesResponse()) {
+            var body = codec.serializeToDataStream(shape, null);
+            if (body instanceof PooledDataStream lease) {
+                leasedResponse(status, headers, lease);
+                return;
+            }
+            response(status, headers, body.asByteBuffer());
+            return;
+        }
+        response(status, headers, codec.serialize(shape));
+    }
+
+    /**
+     * Sets a response whose body is in a pooled buffer. The call owns the lease from here, whether this returns
+     * or throws: the caller must not read, keep or release it. The buffer goes back to its pool when the response
+     * has been handed to the transport, or when another response replaces this one.
+     */
+    public void leasedResponse(int status, HttpHeaders headers, PooledDataStream lease) {
+        if (responseLease != null) {
+            releaseResponse();
+        }
+        ByteBuffer body;
+        boolean kept = false;
+        try {
+            var view = lease.leasedBuffer();
+            if (view == null) {
+                // A stream that does not expose its storage.
+                body = lease.copy().asByteBuffer();
+            } else if (view.remaining() >= LEASE_MIN) {
+                body = view;
+                kept = true;
+            } else {
+                // Too small to be worth keeping out of the pool: an array of its own, as without a lease.
+                byte[] copy = new byte[view.remaining()];
+                view.get(view.position(), copy);
+                body = ByteBuffer.wrap(copy);
+            }
+        } finally {
+            if (!kept) {
+                lease.release();
+            }
+        }
+        this.status = status;
+        this.responseHeaders = headers;
+        this.responseHeadersOwned = false;
+        this.responseBody = body;
+        this.responseStream = null;
+        if (kept) {
+            this.responseLease = lease;
+        }
+        noteResponseSize(body.remaining());
+    }
+
+    /** Remembers on the plan whether this operation's responses are large enough for a pooled buffer. */
+    private void noteResponseSize(int length) {
+        var p = plan;
+        if (p != null && p.responseLeasable) {
+            boolean large = length >= LEASE_MIN;
+            if (p.largeResponses != large) {
+                p.largeResponses = large;
+            }
+        }
+    }
+
+    /** Whether the response body is a view of a pooled buffer. */
+    boolean responseLeased() {
+        return responseLease != null;
+    }
+
+    /**
+     * Gives the response's pooled buffer back, if it has one. After this the response body is gone: whoever
+     * needed it has read it. Called on the request's thread only.
+     */
+    void releaseResponse() {
+        var lease = responseLease;
+        if (lease != null) {
+            responseLease = null;
+            responseBody = null;
+            lease.release();
+        }
+    }
+
+    /**
+     * Replaces a pooled response body with a copy in an array of the response's own and gives the buffer back,
+     * so that the body can be shown to code that may keep it.
+     */
+    void detachResponse() {
+        var lease = responseLease;
+        if (lease != null) {
+            var view = responseBody;
+            byte[] copy = new byte[view.remaining()];
+            view.get(view.position(), copy);
+            responseLease = null;
+            responseBody = ByteBuffer.wrap(copy);
+            lease.release();
+        }
+    }
+
+    /**
+     * Drops a pooled response body without giving its buffer back to the pool, for a request that ended in a way
+     * the pipeline did not foresee: the buffer becomes garbage, which is always safe.
+     */
+    void abandonResponse() {
+        var lease = responseLease;
+        if (lease != null) {
+            responseLease = null;
+            responseBody = null;
+            lease.abandon();
+            lease.release();
+        }
     }
 
     /** Sets a response whose body is streamed. */
     public void response(int status, HttpHeaders headers, DataStream body) {
+        if (responseLease != null) {
+            releaseResponse();
+        }
         this.status = status;
         this.responseHeaders = headers;
         this.responseHeadersOwned = false;

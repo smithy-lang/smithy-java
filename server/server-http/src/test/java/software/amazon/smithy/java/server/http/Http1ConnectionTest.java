@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -748,5 +749,32 @@ class Http1ConnectionTest {
         assertThat(response.headers()).containsEntry("connection", "close");
         shutdown.get(5, TimeUnit.SECONDS);
         assertThat(closed()).isTrue();
+    }
+
+    /**
+     * Responds from an array larger than the body, as a pooled buffer is, and overwrites the array as soon as
+     * {@code respond} has returned: what the pipeline's pool does with a leased response body.
+     */
+    private static ExchangeHandler respondsFromAnArrayItThenOverwrites() {
+        return exchange -> {
+            int length = Integer.parseInt(exchange.rawQuery());
+            byte[] pooled = new byte[Math.max(4096, Integer.highestOneBit(length) * 2)];
+            Arrays.fill(pooled, 0, length, (byte) 'r');
+            exchange.respond(200, TEXT, ByteBuffer.wrap(pooled, 0, length));
+            Arrays.fill(pooled, (byte) 'Z');
+        };
+    }
+
+    @Test
+    void doesNotReadAResponseBufferAfterRespondReturns() throws Exception {
+        start(respondsFromAnArrayItThenOverwrites());
+        // Bodies that are copied behind the head, on both sides of that limit, and one written from its array in
+        // several writes.
+        for (int length : new int[] {100, 32 * 1024, 32 * 1024 + 1, 700_000, 5}) {
+            send("GET /?" + length + " HTTP/1.1\r\nHost: h\r\n\r\n");
+            var response = read();
+            assertThat(response.status()).isEqualTo(200);
+            assertThat(response.body()).hasSize(length).isEqualTo("r".repeat(length));
+        }
     }
 }
