@@ -8,6 +8,7 @@ package software.amazon.smithy.java.server;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import javax.net.ssl.SSLContext;
 import software.amazon.smithy.java.metrics.MetricKey;
@@ -17,13 +18,14 @@ import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
+import software.amazon.smithy.java.server.plugins.InterceptorOrder;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
  * Immutable server configuration, produced by {@link ServerBuilder}.
  *
  * @param services the services to host
- * @param interceptors interceptors with their scopes, in registration order
+ * @param interceptorOrder for each point of the pipeline, the interceptors bound there in the order they run
  * @param metricsSinks where each request's metrics record goes when the request ends; empty for no metrics
  * @param metricKeys keys of the application's own metrics that get a fixed place in each request's record
  * @param metricsFactory what opens and ends each request's unit of work in place of a record and sinks, or null
@@ -44,7 +46,7 @@ import software.amazon.smithy.model.shapes.ShapeId;
  */
 public record ServerConfig(
         List<Service> services,
-        List<ScopedInterceptor> interceptors,
+        InterceptorOrder interceptorOrder,
         List<MetricsSink> metricsSinks,
         List<MetricKey> metricKeys,
         MetricsWriterFactory metricsFactory,
@@ -65,6 +67,52 @@ public record ServerConfig(
 
     /** An interceptor and the operations it applies to. */
     public record ScopedInterceptor(ServerInterceptor interceptor, InterceptorScope scope) {}
+
+    /**
+     * A configuration whose interceptors are a plain list: at every point they run in the order of the list.
+     */
+    public ServerConfig(
+            List<Service> services,
+            List<ScopedInterceptor> interceptors,
+            List<MetricsSink> metricsSinks,
+            List<MetricKey> metricKeys,
+            MetricsWriterFactory metricsFactory,
+            List<Authenticator> authenticators,
+            boolean authenticationDisabled,
+            Authorizer authorizer,
+            Set<ShapeId> additionalProtocols,
+            List<InetSocketAddress> listeners,
+            long maxRequestBodyBytes,
+            int maxHeaderBytes,
+            Duration idleTimeout,
+            Duration headerReadTimeout,
+            Duration requestTimeout,
+            int maxConnections,
+            int maxConcurrentRequests,
+            Duration shutdownGracePeriod,
+            SSLContext tls
+    ) {
+        this(
+                services,
+                Assembler.inListOrder(List.copyOf(services), interceptors),
+                metricsSinks,
+                metricKeys,
+                metricsFactory,
+                authenticators,
+                authenticationDisabled,
+                authorizer,
+                additionalProtocols,
+                listeners,
+                maxRequestBodyBytes,
+                maxHeaderBytes,
+                idleTimeout,
+                headerReadTimeout,
+                requestTimeout,
+                maxConnections,
+                maxConcurrentRequests,
+                shutdownGracePeriod,
+                tls);
+    }
 
     /** A configuration with no metric keys registered and no metrics factory. */
     public ServerConfig(
@@ -91,7 +139,7 @@ public record ServerConfig(
                 interceptors,
                 metricsSinks,
                 List.of(),
-                null,
+                (MetricsWriterFactory) null,
                 authenticators,
                 authenticationDisabled,
                 authorizer,
@@ -134,7 +182,7 @@ public record ServerConfig(
                 interceptors,
                 metricsSinks,
                 metricKeys,
-                null,
+                (MetricsWriterFactory) null,
                 authenticators,
                 authenticationDisabled,
                 authorizer,
@@ -157,7 +205,7 @@ public record ServerConfig(
      */
     public ServerConfig {
         services = List.copyOf(services);
-        interceptors = List.copyOf(interceptors);
+        Objects.requireNonNull(interceptorOrder, "interceptorOrder");
         metricsSinks = List.copyOf(metricsSinks);
         metricKeys = List.copyOf(metricKeys);
         if (metricsFactory != null && !metricsSinks.isEmpty()) {

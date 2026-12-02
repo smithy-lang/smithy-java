@@ -78,7 +78,7 @@ public final class ServerPipeline implements ExchangeHandler {
     private final ServerProtocol[] protocols;
     private final List<OperationPlan<?, ?>> plans;
     /** Every interceptor regardless of scope, for hooks that run without an operation. */
-    private final InterceptorSet serverInterceptors;
+    final InterceptorSet serverInterceptors;
     /**
      * Whether requests have metrics: the server has a metrics sink or a metrics factory. Everything a request
      * does for metrics is behind a test of this, or of the request's {@link CallMeter}, which is null when this
@@ -148,11 +148,8 @@ public final class ServerPipeline implements ExchangeHandler {
         sorted.sort(Comparator.comparingInt(ServerProtocolProvider::precedence)
                 .thenComparing(p -> p.protocolId().toString()));
 
-        var allInterceptors = new ArrayList<ServerInterceptor>();
-        for (var scoped : config.interceptors()) {
-            allInterceptors.add(scoped.interceptor());
-        }
-        var serverInterceptors = allInterceptors.isEmpty() ? InterceptorSet.EMPTY : new InterceptorSet(allInterceptors);
+        var interceptorSets = new InterceptorSets(config);
+        var serverInterceptors = interceptorSets.withoutOperation();
 
         Map<ShapeId, Authenticator> authenticators = new LinkedHashMap<>();
         for (var authenticator : config.authenticators()) {
@@ -163,7 +160,6 @@ public final class ServerPipeline implements ExchangeHandler {
         var allPlans = new ArrayList<OperationPlan<?, ?>>();
         var served = new HashMap<Service, Boolean>();
         var missingAuth = new ArrayList<String>();
-        Map<List<ServerInterceptor>, InterceptorSet> interceptorSets = new HashMap<>();
         for (var provider : sorted) {
             var plans = new ArrayList<OperationPlan<?, ?>>();
             for (var service : config.services()) {
@@ -177,7 +173,7 @@ public final class ServerPipeline implements ExchangeHandler {
                             provider.protocolId(),
                             operation,
                             authenticators,
-                            interceptorSets,
+                            interceptorSets.of(service, operation),
                             missingAuth));
                 }
             }
@@ -215,20 +211,10 @@ public final class ServerPipeline implements ExchangeHandler {
             ShapeId protocolId,
             Operation<I, O> operation,
             Map<ShapeId, Authenticator> authenticators,
-            Map<List<ServerInterceptor>, InterceptorSet> interceptorSets,
+            InterceptorSet interceptors,
             List<String> missingAuth
     ) {
         var api = operation.getApiOperation();
-
-        var applicable = new ArrayList<ServerInterceptor>();
-        for (var scoped : config.interceptors()) {
-            if (scoped.scope().test(api)) {
-                applicable.add(scoped.interceptor());
-            }
-        }
-        var interceptors = applicable.isEmpty()
-                ? InterceptorSet.EMPTY
-                : interceptorSets.computeIfAbsent(applicable, InterceptorSet::new);
 
         var schemes = api.effectiveAuthSchemes();
         // The model itself says the operation needs no credentials.
