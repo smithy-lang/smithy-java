@@ -675,6 +675,7 @@ class AcmeShapedBridgeTest {
     private static final class CallsBack implements MetricsWriter {
         final List<String> calls = new ArrayList<>();
         Runnable inside = () -> {};
+        RuntimeException failClose;
         int depth;
         int deepest;
 
@@ -709,6 +710,9 @@ class AcmeShapedBridgeTest {
         @Override
         public void close() {
             calls.add(depth == 0 ? "close" : "close inside a call");
+            if (failClose != null) {
+                throw failClose;
+            }
         }
     }
 
@@ -742,6 +746,46 @@ class AcmeShapedBridgeTest {
         root.close();
         root.close();
         assertThat(writer.calls).hasSize(2);
+    }
+
+    @Test
+    void whenTheCloseThatIsOwedFailsTooTheCallerIsToldWhatTheCallThrew() {
+        var writer = new CallsBack();
+        writer.failClose = new IllegalStateException("cannot close");
+        AcmeMetrics root = WriterBackedAcmeMetrics.factory(() -> writer).newMetrics();
+        writer.inside = () -> {
+            root.close();
+            throw new IllegalArgumentException("and then it fails");
+        };
+
+        assertThatThrownBy(() -> root.addCount("Items", 1, AcmeUnit.ONE))
+                .hasMessage("and then it fails")
+                .satisfies(thrown -> assertThat(thrown.getSuppressed()).singleElement()
+                        .isSameAs(writer.failClose));
+        assertThat(writer.calls).containsExactly("count Items enter", "close");
+
+        // If the call itself went well, a close that fails is what the caller is told.
+        var second = new CallsBack();
+        second.failClose = new IllegalStateException("cannot close");
+        AcmeMetrics other = WriterBackedAcmeMetrics.factory(() -> second).newMetrics();
+        second.inside = other::close;
+        assertThatThrownBy(() -> other.addCount("Items", 1, AcmeUnit.ONE)).isSameAs(second.failClose);
+        assertThat(second.calls).containsExactly("count Items enter", "count Items exit", "close");
+
+        // A writer that throws one and the same exception from the call and from the close: that exception,
+        // as it is, and the close is not tried again.
+        var third = new CallsBack();
+        third.failClose = new IllegalStateException("always this one");
+        AcmeMetrics same = WriterBackedAcmeMetrics.factory(() -> third).newMetrics();
+        third.inside = () -> {
+            same.close();
+            throw third.failClose;
+        };
+        assertThatThrownBy(() -> same.addCount("Items", 1, AcmeUnit.ONE))
+                .isSameAs(third.failClose)
+                .satisfies(thrown -> assertThat(thrown.getSuppressed()).isEmpty());
+        same.close();
+        assertThat(third.calls).containsExactly("count Items enter", "close");
     }
 
     @Test

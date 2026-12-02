@@ -30,8 +30,10 @@ import software.amazon.smithy.java.metrics.acmeshaped.SummingAcmeMetrics;
  * <p>The {@code sustained} benchmarks keep the mix going while they are measured: every call goes to the next of
  * three writers, which are three records ({@code seen=1}), two records and a writer of another class
  * ({@code seen=2}), or a record and writers of two other classes ({@code seen=3}). The other classes pass each
- * call on to a record of their own, so that all three do the same work and the difference between the three
- * settings is what the call site costs.
+ * call on to a record of their own, so the same entries are written in all three settings. The number is the
+ * cost of that mix as a whole. A difference between two settings includes what the call site costs, what the
+ * passing on costs (a call, a field and a counter in the other classes) and whatever the compiler does
+ * differently with each; it neither isolates nor bounds the call site's own cost.
  *
  * <pre>
  * ./gradlew :metrics:jmh -Pjmh.includes=MetricsWriterBenchmark -Pjmh.profilers=gc -Pjmh.fork=3

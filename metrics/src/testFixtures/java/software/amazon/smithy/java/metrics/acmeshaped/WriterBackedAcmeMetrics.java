@@ -129,6 +129,7 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
     /** Passes one call on to the writer, alone and only while this contributor is open. */
     private void write(Call call) {
         boolean close = false;
+        Throwable failure = null;
         try {
             synchronized (shared) {
                 requireOpen();
@@ -142,10 +143,24 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
                     shared.closePending = false;
                 }
             }
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
         } finally {
             // Out of the monitor, and whether or not the call threw: a close that came during the call is owed.
             if (close) {
-                shared.writer.close();
+                try {
+                    shared.writer.close();
+                } catch (Throwable t) {
+                    if (failure == null) {
+                        throw t;
+                    }
+                    // What the call threw is what the caller is told; the close's failure goes with it, unless
+                    // it is the very same exception, which cannot be added to itself.
+                    if (failure != t) {
+                        failure.addSuppressed(t);
+                    }
+                }
             }
         }
     }
