@@ -14,6 +14,8 @@ import java.util.Base64;
 
 public final class ByteBufferUtils {
     private static final Base64.Encoder BASE64_ENCODER = Base64.getEncoder();
+    /** The most that a transfer out of a buffer without an accessible array copies at a time. */
+    private static final int TRANSFER_CHUNK = 8192;
 
     private ByteBufferUtils() {}
 
@@ -115,9 +117,20 @@ public final class ByteBufferUtils {
         public long transferTo(OutputStream out) throws IOException {
             // Skip buffering used in the default implementation.
             int remaining = b.remaining();
-            if (remaining > 0 && b.hasArray()) {
+            if (remaining == 0) {
+                return 0;
+            }
+            if (b.hasArray()) {
                 out.write(b.array(), b.arrayOffset() + b.position(), remaining);
                 b.position(b.limit());
+            } else {
+                // A read-only or direct buffer has no array to hand over: copy it through one.
+                byte[] chunk = new byte[Math.min(remaining, TRANSFER_CHUNK)];
+                while (b.hasRemaining()) {
+                    int n = Math.min(chunk.length, b.remaining());
+                    b.get(chunk, 0, n);
+                    out.write(chunk, 0, n);
+                }
             }
             return remaining;
         }

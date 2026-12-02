@@ -1401,4 +1401,70 @@ class ServerPipelineTest {
         // The permit was released.
         assertThat(InProcessExchange.call(pipeline, greeting()).statusCode()).isEqualTo(200);
     }
+
+    /** A stream that counts what is read from it and never ends within the test. */
+    private static final class CountingStream extends InputStream {
+        private final byte[] prefix;
+        long read;
+
+        CountingStream(byte[] prefix) {
+            this.prefix = prefix;
+        }
+
+        @Override
+        public int read() {
+            long at = read++;
+            return at < prefix.length ? prefix[(int) at] & 0xFF : 0;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) {
+            for (int i = 0; i < len; i++) {
+                b[off + i] = (byte) read();
+            }
+            return len;
+        }
+    }
+
+    @Test
+    void theInProcessExchangeReadsNoMoreOfAStreamedBodyThanTheLimit() {
+        var pipeline = pipeline(service(), b -> b.maxRequestBodyBytes(1024));
+        var endless = new CountingStream(new byte[0]);
+        var request = scalars("x").toModifiableCopy()
+                .setBody(DataStream.ofInputStream(endless, "application/cbor", -1));
+
+        var response = InProcessExchange.call(pipeline, request);
+
+        assertThat(response.statusCode()).isEqualTo(413);
+        // The limit and the byte that shows it was passed: not the stream to its end, which it does not have.
+        assertThat(endless.read).isEqualTo(1025);
+    }
+
+    @Test
+    void theInProcessExchangeReadsAStreamedBodyWithinTheLimit() {
+        var pipeline = pipeline(service(), b -> b.maxRequestBodyBytes(Long.MAX_VALUE));
+        var body = CODEC.serialize(SimpleScalarPropertiesInput.builder().stringValue("streamed").build());
+        byte[] bytes = new byte[body.remaining()];
+        body.get(bytes);
+        var request = scalars("x").toModifiableCopy()
+                .setBody(DataStream.ofInputStream(new ByteArrayInputStream(bytes), "application/cbor", -1));
+
+        var response = InProcessExchange.call(pipeline, request);
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(stringValue(response)).isEqualTo("streamed");
+    }
+
+    @Test
+    void theInProcessExchangeRefusesADeclaredLengthNoArrayCanHold() {
+        var pipeline = pipeline(service(), b -> b.maxRequestBodyBytes(Long.MAX_VALUE));
+        var endless = new CountingStream(new byte[0]);
+        var request = scalars("x").toModifiableCopy()
+                .setBody(DataStream.ofInputStream(endless, "application/cbor", 1L << 32));
+
+        var response = InProcessExchange.call(pipeline, request);
+
+        assertThat(response.statusCode()).isEqualTo(413);
+        assertThat(endless.read).isZero();
+    }
 }

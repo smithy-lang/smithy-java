@@ -5,7 +5,9 @@
 
 package software.amazon.smithy.java.server.core;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
@@ -98,14 +100,30 @@ public final class InProcessExchange implements ServerExchange {
         if (body == null) {
             return ByteBuffer.allocate(0);
         }
-        if (body.contentLength() > maxBytes) {
+        // Compared as a long, with what an array can hold.
+        int limit = BodyGrowth.limit(maxBytes);
+        if (body.contentLength() > limit) {
             throw new ServerHttpException(413, "Request body too large");
         }
-        var buffer = body.asByteBuffer();
-        if (buffer.remaining() > maxBytes) {
-            throw new ServerHttpException(413, "Request body too large");
+        if (body.hasByteBuffer()) {
+            // Already in memory: the handler's input is a view of the caller's buffer, which the caller must
+            // therefore leave alone.
+            var buffer = body.asByteBuffer();
+            if (buffer.remaining() > limit) {
+                throw new ServerHttpException(413, "Request body too large");
+            }
+            return buffer;
         }
-        return buffer;
+        // A stream, whose length may be unknown or wrong: never read more of it than the limit and one byte.
+        try (InputStream stream = body.asInputStream()) {
+            byte[] bytes = stream.readNBytes(limit + 1);
+            if (bytes.length > limit) {
+                throw new ServerHttpException(413, "Request body too large");
+            }
+            return ByteBuffer.wrap(bytes);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @Override

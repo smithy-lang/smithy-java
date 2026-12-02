@@ -156,7 +156,7 @@ public final class ServerCall implements RequestContext {
         if (replacement.contentLength() > maxBytes) {
             throw new ServerHttpException(413, "Request body too large");
         }
-        int limit = (int) Math.min(maxBytes, Integer.MAX_VALUE - 1);
+        int limit = BodyGrowth.limit(maxBytes);
         try (InputStream stream = replacement.asInputStream()) {
             byte[] bytes = stream.readNBytes(limit + 1);
             if (bytes.length > limit) {
