@@ -18,6 +18,9 @@ dependencies {
     itImplementation(project(":server:server-http"))
     itImplementation(project(":client:client-rpcv2-cbor"))
     itImplementation(testFixtures(project(":codecs:cbor-codec")))
+    // The response lease tests look for the response's buffer in the codecs' pool.
+    itImplementation(project(":codecs:codec-commons"))
+    itImplementation(project(":codecs:cbor-codec"))
     // A copy of the shape of Acme's metrics types, for a server whose metrics are written through to one.
     itImplementation(testFixtures(project(":metrics")))
 
@@ -26,6 +29,8 @@ dependencies {
     jmh(project(":server:server-api"))
     jmh(project(":server:server-core"))
     jmh(project(":codecs:cbor-codec"))
+    // BodyBufferBenchmark uses the codecs' array pool.
+    jmh(project(":codecs:codec-commons"))
     jmh(testFixtures(project(":metrics")))
 
     // Protocol test dependencies

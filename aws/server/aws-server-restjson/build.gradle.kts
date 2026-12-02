@@ -27,6 +27,10 @@ dependencies {
     itImplementation(project(":client:client-rpcv2-cbor"))
     itImplementation(project(":client:client-core"))
     itImplementation(project(":http:http-client"))
+    // The buffer tests and the allocation probe (package buffers) look at both codecs and both engines.
+    itImplementation(project(":codecs:cbor-codec"))
+    itImplementation(project(":server:server-netty"))
+    itImplementation(project(":server:server-core"))
     // Protocol test dependencies
     testImplementation(libs.smithy.aws.protocol.tests)
 }
