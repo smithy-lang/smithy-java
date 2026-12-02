@@ -374,13 +374,32 @@ class InterceptorArraysTest {
     void anOrderResolvedForOtherOperationsIsRefused() {
         var service = new MockService("Shop", "GetMenu");
         var other = new MockService("Shop", "GetMenu");
-        var order = InterceptorOrder.of(List.of(service), Map.of());
+        // A scope was evaluated over the first service's operations: for another's it would select nothing.
+        var scoped = Participation.of(false,
+                false,
+                List.of(new Participation.RoutedOperation(service, service.getAllOperations().get(0))));
+        var entry = new InterceptorOrder.Entry("app/input", new InputOnly(), scoped);
+        var order = InterceptorOrder.of(List.of(service), Map.of(Point.READ_AFTER_DESERIALIZATION, List.of(entry)));
         assertThatThrownBy(() -> order.routed(other, other.getAllOperations().get(0)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("was not resolved for");
         var config = config(List.of(other), order);
         assertThatThrownBy(() -> ServerPipeline.create(config, PipelineFixtures.twoProtocols()))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void theEmptyOrderServesAnyServices() {
+        var service = new MockService("Shop", "GetMenu");
+        assertThat(InterceptorOrder.empty().isEmpty()).isTrue();
+        assertThat(InterceptorOrder.of(List.of(service), Map.of())).isSameAs(InterceptorOrder.empty());
+        assertThat(InterceptorOrder.empty().routed(service, service.getAllOperations().get(0)))
+                .hasSize(Point.values().length)
+                .allMatch(List::isEmpty);
+        var pipeline = ServerPipeline.create(config(List.of(service), InterceptorOrder.empty()),
+                PipelineFixtures.twoProtocols());
+        assertThat(pipeline.plans()).hasSize(2).allMatch(plan -> plan.interceptors == InterceptorSet.EMPTY);
+        assertThat(pipeline.serverInterceptors).isSameAs(InterceptorSet.EMPTY);
     }
 
     @Test

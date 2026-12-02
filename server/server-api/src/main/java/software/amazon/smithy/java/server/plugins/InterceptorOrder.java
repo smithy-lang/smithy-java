@@ -44,21 +44,28 @@ public final class InterceptorOrder {
     private static final Point[] POINTS = Point.values();
     private static final List<List<ServerInterceptor>> NO_INTERCEPTORS =
             Collections.nCopies(POINTS.length, List.of());
-    private static final InterceptorOrder EMPTY = new InterceptorOrder(List.of(), Map.of());
+    private static final InterceptorOrder EMPTY = new InterceptorOrder(null, Map.of());
 
     /** Indexed by the ordinal of the point. */
     private final List<List<Entry>> byPoint;
-    /** The operations this order was resolved for, by identity, for each service by identity. */
-    private final Map<Service, Set<Operation<?, ?>>> resolvedFor;
+    /**
+     * The operations this order was resolved for, kept if some interceptor has a scope: its scope was evaluated
+     * over these, and for any other operation it would be left out in silence. Null otherwise: an order without
+     * scopes is the same for every operation.
+     */
+    private final HostedOperations resolvedFor;
     private final boolean empty;
 
-    private InterceptorOrder(List<Service> services, Map<Point, List<Entry>> entries) {
+    private InterceptorOrder(HostedOperations hosted, Map<Point, List<Entry>> entries) {
         var lists = new ArrayList<List<Entry>>(POINTS.length);
+        Map<ServerInterceptor, Set<Point>> points = new IdentityHashMap<>();
         boolean none = true;
+        boolean scoped = false;
         for (var point : POINTS) {
             var atPoint = List.copyOf(entries.getOrDefault(point, List.of()));
             for (var entry : atPoint) {
-                if (!Point.of(entry.interceptor()).contains(point)) {
+                // Asked once for each interceptor, not once for each point it is listed at.
+                if (!points.computeIfAbsent(entry.interceptor(), Point::of).contains(point)) {
                     throw new IllegalArgumentException(entry.id() + " is listed at " + point + " but "
                             + entry.interceptor().getClass().getName() + " does not take part there: it "
                             + (point == Point.INTERCEPT_CALL
@@ -66,21 +73,18 @@ public final class InterceptorOrder {
                                     : "does not override " + point.hookName()));
                 }
             }
+            for (var entry : atPoint) {
+                scoped |= !entry.participation().everyOperation();
+            }
             none &= atPoint.isEmpty();
             lists.add(atPoint);
         }
         this.byPoint = List.copyOf(lists);
         this.empty = none;
-        Map<Service, Set<Operation<?, ?>>> operations = new IdentityHashMap<>();
-        for (var service : services) {
-            Set<Operation<?, ?>> ofService = operations.computeIfAbsent(service,
-                    s -> Collections.newSetFromMap(new IdentityHashMap<>()));
-            ofService.addAll(service.getAllOperations());
-        }
-        this.resolvedFor = operations;
+        this.resolvedFor = scoped ? Objects.requireNonNull(hosted, "hosted") : null;
     }
 
-    /** The order of a server without interceptors. */
+    /** The order of a server without interceptors, whatever it hosts. */
     public static InterceptorOrder empty() {
         return EMPTY;
     }
@@ -93,7 +97,19 @@ public final class InterceptorOrder {
      * @throws IllegalArgumentException if an interceptor is listed at a point it does not take part in
      */
     public static InterceptorOrder of(List<Service> services, Map<Point, List<Entry>> entries) {
-        return new InterceptorOrder(services, entries);
+        return of(HostedOperations.of(services), entries);
+    }
+
+    /**
+     * An order from lists that are already in order.
+     *
+     * @param hosted the operations the order was resolved for
+     * @param entries for each point that has interceptors, its entries in the order they run
+     * @throws IllegalArgumentException if an interceptor is listed at a point it does not take part in
+     */
+    public static InterceptorOrder of(HostedOperations hosted, Map<Point, List<Entry>> entries) {
+        var order = new InterceptorOrder(hosted, entries);
+        return order.empty ? EMPTY : order;
     }
 
     /** The interceptors bound at a point, in the order they run. */
@@ -112,17 +128,17 @@ public final class InterceptorOrder {
      * are empty: no routed request reads them from here. The lists are immutable and compare by content, so two
      * operations with equal results run the same interceptors in the same order everywhere.
      *
-     * @throws IllegalArgumentException if the order was not resolved for this operation of this service
+     * @throws IllegalArgumentException if an interceptor has a scope and the order was not resolved for this
+     *         operation of this service
      */
     public List<List<ServerInterceptor>> routed(Service service, Operation<?, ?> operation) {
-        var ofService = resolvedFor.get(service);
-        if (ofService == null || !ofService.contains(operation)) {
+        if (empty) {
+            return NO_INTERCEPTORS;
+        }
+        if (resolvedFor != null && resolvedFor.indexOf(service, operation) < 0) {
             throw new IllegalArgumentException("The interceptor order was not resolved for " + operation
                     + " of service " + service.schema().id() + ": a configuration's order and its services "
                     + "must come from the same resolution");
-        }
-        if (empty) {
-            return NO_INTERCEPTORS;
         }
         var result = new ArrayList<List<ServerInterceptor>>(POINTS.length);
         for (var point : POINTS) {

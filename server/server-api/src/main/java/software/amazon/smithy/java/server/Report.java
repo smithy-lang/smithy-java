@@ -21,6 +21,7 @@ import software.amazon.smithy.java.server.Assembler.Edge;
 import software.amazon.smithy.java.server.Assembler.Instance;
 import software.amazon.smithy.java.server.Assembler.RuleState;
 import software.amazon.smithy.java.server.plugins.AssemblyReport;
+import software.amazon.smithy.java.server.plugins.HostedOperations;
 import software.amazon.smithy.java.server.plugins.Participation;
 import software.amazon.smithy.java.server.plugins.Point;
 
@@ -35,6 +36,7 @@ final class Report implements AssemblyReport {
     private final Map<Point, List<Placed>> placed = new EnumMap<>(Point.class);
     private final List<RuleReport> rules;
     private final List<String> ineffective;
+    private final Names names;
     private final String text;
     private final String digest;
 
@@ -43,8 +45,10 @@ final class Report implements AssemblyReport {
             List<Contribution> contributions,
             Map<Point, List<Contribution>> ordered,
             Map<Point, Map<Contribution, List<Edge>>> held,
-            Map<String, RuleState> rules
+            Map<String, RuleState> rules,
+            Names names
     ) {
+        this.names = names;
         this.contributions = Assembler.inKeyOrder(contributions);
         this.ordered = ordered;
         this.held = held;
@@ -85,13 +89,13 @@ final class Report implements AssemblyReport {
                 takesPartNowhere.add(contribution.id + ": " + (contribution.points.isEmpty()
                         ? "its interceptor overrides no hook and wraps no call"
                         : "no request reaches " + contribution.points + " for it ("
-                                + requests(contribution.participation)
+                                + names.requests(contribution.participation)
                                 + ")"));
             }
         }
         this.ineffective = List.copyOf(takesPartNowhere);
         String body = body();
-        this.digest = digest(body, contributions);
+        this.digest = digest(body, contributions, names);
         this.text = body + "Digest " + digest + "\n";
     }
 
@@ -238,25 +242,61 @@ final class Report implements AssemblyReport {
         return null;
     }
 
-    /** The requests a contribution takes part in, in a few words. */
-    static String requests(Participation participation) {
-        if (participation.everyOperation()) {
-            return "every request";
-        }
-        int operations = participation.operations().size();
-        var text =
-                new StringBuilder("routed: ").append(operations).append(operations == 1 ? " operation" : " operations");
-        if (operations > 0 && operations <= 3) {
-            text.append(" (");
-            for (int i = 0; i < operations; i++) {
-                var routed = participation.operations().get(i);
-                text.append(i == 0 ? "" : ", ").append(routed.operation().getApiOperation().schema().id());
+    /**
+     * How the operations a server hosts are written. A service is told from another by identity, so two hosted
+     * services with one shape id are told apart by their position among the services.
+     */
+    static final class Names {
+        private final HostedOperations hosted;
+        private final Map<Service, String> services = new IdentityHashMap<>();
+
+        Names(HostedOperations hosted) {
+            this.hosted = hosted;
+            Map<String, Integer> count = new HashMap<>();
+            for (var service : hosted.services()) {
+                count.merge(id(service), 1, Integer::sum);
             }
-            text.append(')');
+            int position = 0;
+            for (var service : hosted.services()) {
+                position++;
+                String id = id(service);
+                services.put(service, count.get(id) > 1 ? id + " (service " + position + ")" : id);
+            }
         }
-        text.append(participation.beforeRouting() ? "; before routing" : "; not before routing");
-        text.append(participation.unrouted() ? "; unrouted" : "; not unrouted");
-        return text.toString();
+
+        private static String id(Service service) {
+            return service.schema() == null ? "a service without a schema" : service.schema().id().toString();
+        }
+
+        HostedOperations hosted() {
+            return hosted;
+        }
+
+        /** An operation, with its service when the server hosts more than one. */
+        String operation(Participation.RoutedOperation routed) {
+            String operation = routed.operation().getApiOperation().schema().id().toString();
+            return hosted.services().size() > 1 ? operation + " of " + services.get(routed.service()) : operation;
+        }
+
+        /** The requests a contribution takes part in, in a few words. */
+        String requests(Participation participation) {
+            if (participation.everyOperation()) {
+                return "every request";
+            }
+            var operations = participation.operations();
+            var text = new StringBuilder("routed: ").append(operations.size())
+                    .append(operations.size() == 1 ? " operation" : " operations");
+            if (!operations.isEmpty() && operations.size() <= 3) {
+                text.append(" (");
+                for (int i = 0; i < operations.size(); i++) {
+                    text.append(i == 0 ? "" : ", ").append(operation(operations.get(i)));
+                }
+                text.append(')');
+            }
+            text.append(participation.beforeRouting() ? "; before routing" : "; not before routing");
+            text.append(participation.unrouted() ? "; unrouted" : "; not unrouted");
+            return text.toString();
+        }
     }
 
     private String body() {
@@ -274,9 +314,9 @@ final class Report implements AssemblyReport {
                 text.append("      ")
                         .append(id)
                         .append("   ")
-                        .append(contribution.interceptor.getClass().getName())
+                        .append(Assembler.typeName(contribution.interceptor))
                         .append("   (")
-                        .append(requests(contribution.participation))
+                        .append(names.requests(contribution.participation))
                         .append(")\n");
             }
         }
@@ -336,22 +376,24 @@ final class Report implements AssemblyReport {
         return text.toString();
     }
 
-    /** Of the text, and of what the text abbreviates: every operation each scope selected. */
-    private static String digest(String body, List<Contribution> contributions) {
+    /** Of the text, and of what the text abbreviates: every operation each scope selected, service by service. */
+    private static String digest(String body, List<Contribution> contributions, Names names) {
         try {
             var sha = MessageDigest.getInstance("SHA-256");
             sha.update(body.getBytes(StandardCharsets.UTF_8));
-            Map<Service, String> serviceIds = new HashMap<>();
+            var services = names.hosted().services();
             for (var contribution : contributions) {
                 sha.update((byte) 0);
                 sha.update(contribution.id.getBytes(StandardCharsets.UTF_8));
                 for (var routed : contribution.participation.operations()) {
-                    var schema = routed.service().schema();
-                    String service = serviceIds.computeIfAbsent(routed.service(),
-                            s -> schema == null ? "" : schema.id().toString());
+                    // The position of the service tells two hosted services with one shape id apart.
+                    int position = 0;
+                    while (services.get(position) != routed.service()) {
+                        position++;
+                    }
                     sha.update((byte) 1);
-                    sha.update((service + " " + routed.operation().getApiOperation().schema().id())
-                            .getBytes(StandardCharsets.UTF_8));
+                    sha.update((position + " " + names.services.get(routed.service()) + " "
+                            + routed.operation().getApiOperation().schema().id()).getBytes(StandardCharsets.UTF_8));
                 }
             }
             return HexFormat.of().formatHex(sha.digest());

@@ -7,6 +7,7 @@ package software.amazon.smithy.java.server;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -26,6 +27,7 @@ import software.amazon.smithy.java.server.plugins.AssemblyReport;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.RuleOutcome;
 import software.amazon.smithy.java.server.plugins.Band;
 import software.amazon.smithy.java.server.plugins.Contributions;
+import software.amazon.smithy.java.server.plugins.HostedOperations;
 import software.amazon.smithy.java.server.plugins.InterceptorBinding;
 import software.amazon.smithy.java.server.plugins.InterceptorOrder;
 import software.amazon.smithy.java.server.plugins.Participation;
@@ -92,8 +94,24 @@ final class Assembler {
             return value == null
                     ? "ServerBuilder." + method + "(null) (declaration " + position + ")"
                     : "app/" + kind + "-" + position + "   ServerBuilder." + method + " (declaration " + position
-                            + "), " + value.getClass().getName();
+                            + "), " + typeName(value);
         }
+    }
+
+    /**
+     * The name of an object's class for a message. A lambda's class has a name the virtual machine makes up, with
+     * a number and an address that differ from one run to the next: of that, only the part that names where the
+     * lambda was written is kept, so that the same declarations give the same message on any machine.
+     */
+    static String typeName(Object object) {
+        var type = object.getClass();
+        String name = type.getName();
+        if (type.isHidden()) {
+            int made = name.indexOf("$$Lambda");
+            return made < 0 ? name.substring(0, name.lastIndexOf('/') < 0 ? name.length() : name.lastIndexOf('/'))
+                    : name.substring(0, made + "$$Lambda".length());
+        }
+        return name;
     }
 
     /** What resolving gives: the order a configuration carries, and the account of how it came about. */
@@ -156,6 +174,8 @@ final class Assembler {
         /** The points whose hook the interceptor overrides, and the call wrapper if it wraps. */
         Set<Point> points;
         Participation participation;
+        /** What the order holds for it: one object, listed at each point it is a node of. */
+        InterceptorOrder.Entry entry;
         /** The points where it takes part in some request: where it is a node of the order. */
         final Set<Point> nodes = EnumSet.noneOf(Point.class);
 
@@ -173,7 +193,7 @@ final class Assembler {
         }
 
         String describe() {
-            return id + "   " + instance.origin + ", " + interceptor.getClass().getName();
+            return id + "   " + instance.origin + ", " + typeName(interceptor);
         }
     }
 
@@ -232,6 +252,8 @@ final class Assembler {
      * @throws ServerAssemblyException if the declarations cannot be assembled
      */
     static Assembly resolve(List<Service> services, List<Hand> hands, List<PluginDecl> plugins, List<Waiver> waivers) {
+        var hosted = HostedOperations.of(services);
+        var names = new Report.Names(hosted);
         var instances = instances(services, hands, plugins);
         var contributions = new ArrayList<Contribution>();
         for (var instance : instances) {
@@ -242,7 +264,10 @@ final class Assembler {
         for (var contribution : contributions) {
             contribution.points = Point.of(contribution.interceptor);
             checkNamedPoints(contribution);
-            contribution.participation = participation(services, contribution);
+            contribution.participation = participation(hosted, contribution);
+            contribution.entry = new InterceptorOrder.Entry(contribution.id,
+                    contribution.interceptor,
+                    contribution.participation);
             for (var point : contribution.points) {
                 if (contribution.participation.reaches(point)) {
                     contribution.nodes.add(point);
@@ -268,19 +293,17 @@ final class Assembler {
                 continue;
             }
             Map<Contribution, List<Edge>> out = new IdentityHashMap<>();
-            var order = sort(point, nodes, edges.getOrDefault(point, List.of()), rules, out, services);
+            var order = sort(point, nodes, edges.getOrDefault(point, List.of()), rules, out, names);
             ordered.put(point, order);
             held.put(point, out);
             var atPoint = new ArrayList<InterceptorOrder.Entry>(order.size());
             for (var contribution : order) {
-                atPoint.add(new InterceptorOrder.Entry(contribution.id,
-                        contribution.interceptor,
-                        contribution.participation));
+                atPoint.add(contribution.entry);
             }
             entries.put(point, atPoint);
         }
-        return new Assembly(InterceptorOrder.of(services, entries),
-                new Report(instances, contributions, ordered, held, rules));
+        return new Assembly(InterceptorOrder.of(hosted, entries),
+                new Report(instances, contributions, ordered, held, rules, names));
     }
 
     // ---- instances and contributions
@@ -291,7 +314,7 @@ final class Assembler {
             var instance = new Instance(new TieKey(0, hand.position(), "app", "", 0),
                     "app",
                     hand.origin(),
-                    hand.interceptor().getClass().getName());
+                    typeName(hand.interceptor()));
             instance.contributions.add(new Contribution(hand.id(), instance, hand.interceptor(), hand.binding()));
             instances.add(instance);
         }
@@ -303,13 +326,13 @@ final class Assembler {
             var descriptor = plugin.plugin().descriptor();
             if (descriptor == null) {
                 throw new ServerAssemblyException("Cannot build server: a plugin has no descriptor\n  "
-                        + origin(plugin) + ", " + plugin.plugin().getClass().getName()
+                        + origin(plugin) + ", " + typeName(plugin.plugin())
                         + "\n  ServerPlugin.descriptor() returned null.");
             }
             var instance = new Instance(new TieKey(0, plugin.position(), descriptor.id(), "", 0),
                     descriptor.id(),
                     origin(plugin),
-                    plugin.plugin().getClass().getName());
+                    typeName(plugin.plugin()));
             var first = byPluginId.putIfAbsent(descriptor.id(), instance);
             if (first != null) {
                 throw new ServerAssemblyException("Cannot build server: 2 plugins were added with the id "
@@ -393,8 +416,8 @@ final class Assembler {
             if (first != null) {
                 throw new ServerAssemblyException("Cannot build server: 2 contributions have the id "
                         + contribution.id + "\n  " + first.instance.origin + ", "
-                        + first.interceptor.getClass().getName() + "\n  " + contribution.instance.origin + ", "
-                        + contribution.interceptor.getClass().getName()
+                        + typeName(first.interceptor) + "\n  " + contribution.instance.origin + ", "
+                        + typeName(contribution.interceptor)
                         + "\n  A contribution id names exactly one contribution. Give one of them another name.");
             }
         }
@@ -429,7 +452,7 @@ final class Assembler {
     }
 
     /** The scope rule: which requests a binding takes part in. Each scope is asked once per hosted operation. */
-    private static Participation participation(List<Service> services, Contribution contribution) {
+    private static Participation participation(HostedOperations hosted, Contribution contribution) {
         var binding = contribution.binding;
         if (!binding.scoped()) {
             return Participation.everywhere();
@@ -446,15 +469,14 @@ final class Assembler {
                 }
             }
         }
-        var selected = new ArrayList<Participation.RoutedOperation>();
-        for (var service : services) {
-            for (var operation : service.getAllOperations()) {
-                if (binding.scope.test(service, operation.getApiOperation())) {
-                    selected.add(new Participation.RoutedOperation(service, operation));
-                }
+        var selected = new BitSet(hosted.size());
+        for (int index = 0; index < hosted.size(); index++) {
+            var routed = hosted.get(index);
+            if (binding.scope.test(routed.service(), routed.operation().getApiOperation())) {
+                selected.set(index);
             }
         }
-        return Participation.of(binding.alsoBeforeRouting, binding.alsoUnrouted, selected);
+        return Participation.of(binding.alsoBeforeRouting, binding.alsoUnrouted, hosted, selected);
     }
 
     // ---- rules
@@ -631,7 +653,7 @@ final class Assembler {
             List<Edge> declaredEdges,
             Map<String, RuleState> rules,
             Map<Contribution, List<Edge>> out,
-            List<Service> services
+            Report.Names names
     ) {
         var edges = new ArrayList<>(declaredEdges);
         edges.sort(EDGE_ORDER);
@@ -684,7 +706,7 @@ final class Assembler {
                 }
             }
             if (count != size) {
-                throw new ServerAssemblyException(cycle(point, band, nodes, out, placed, services));
+                throw new ServerAssemblyException(cycle(point, band, nodes, out, placed, names));
             }
         }
         return result;
@@ -702,7 +724,7 @@ final class Assembler {
             List<Contribution> nodes,
             Map<Contribution, List<Edge>> out,
             Set<Contribution> placed,
-            List<Service> services
+            Report.Names names
     ) {
         var left = new ArrayList<Contribution>();
         for (var node : nodes) {
@@ -759,13 +781,13 @@ final class Assembler {
             message.append("  These rules cannot all hold in one order. The order the plugins were declared in is "
                     + "only a\n  tie-break and cannot settle it. Remove one of the plugins, or waive one rule by its "
                     + "id\n  with ServerBuilder.waiveRule(id, reason).");
-            if (!meet(point, members, services)) {
+            if (!meet(point, members, names.hosted())) {
                 message.append("\n  No operation runs all of these (scopes:");
                 for (var member : members) {
                     message.append(' ')
                             .append(member.id)
                             .append(": ")
-                            .append(Report.requests(member.participation))
+                            .append(names.requests(member.participation))
                             .append(';');
                 }
                 message.setLength(message.length() - 1);
@@ -777,7 +799,7 @@ final class Assembler {
     }
 
     /** Whether some request that reaches the point runs every one of the contributions. */
-    private static boolean meet(Point point, List<Contribution> members, List<Service> services) {
+    private static boolean meet(Point point, List<Contribution> members, HostedOperations hosted) {
         boolean beforeRouting = point.beforeRouting();
         boolean unrouted = point.unrouted();
         for (var member : members) {
@@ -790,15 +812,14 @@ final class Assembler {
         if (!point.routed()) {
             return false;
         }
-        for (var service : services) {
-            for (var operation : service.getAllOperations()) {
-                boolean all = true;
-                for (var member : members) {
-                    all &= member.participation.routed(service, operation);
-                }
-                if (all) {
-                    return true;
-                }
+        for (int index = 0; index < hosted.size(); index++) {
+            var routed = hosted.get(index);
+            boolean all = true;
+            for (var member : members) {
+                all &= member.participation.routed(routed.service(), routed.operation());
+            }
+            if (all) {
+                return true;
             }
         }
         return false;

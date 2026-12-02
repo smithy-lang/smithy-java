@@ -22,6 +22,7 @@ import software.amazon.smithy.java.core.schema.SchemaIndex;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.server.TestStructs.MockApiOperation;
+import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.CompletionHook;
 import software.amazon.smithy.java.server.interceptors.OperationRequestHook;
 import software.amazon.smithy.java.server.interceptors.RequestHook;
@@ -914,6 +915,64 @@ class AssemblerTest {
                 .report();
         assertThat(other.digest()).isEqualTo(one.digest());
         assertThat(other.toString()).isEqualTo(one.toString());
+    }
+
+    @Test
+    void twoHostedServicesWithOneShapeIdAreToldApartInTheReportAndTheDigest() {
+        var first = new MockService("Same", "GetMenu");
+        var second = new MockService("Same", "GetMenu");
+        var onFirst = Server.builder()
+                .addService(first)
+                .addService(second)
+                .addInterceptor("scoped",
+                        new AfterRouting(),
+                        binding -> binding.scope((service, operation) -> service == first))
+                .resolve();
+        var onSecond = Server.builder()
+                .addService(first)
+                .addService(second)
+                .addInterceptor("scoped",
+                        new AfterRouting(),
+                        binding -> binding.scope((service, operation) -> service == second))
+                .resolve();
+        var operation = first.getAllOperations().get(0);
+        assertThat(onFirst.config().interceptorOrder().routed(first, operation).get(Point.READ_AFTER_ROUTING.ordinal()))
+                .hasSize(1);
+        assertThat(
+                onSecond.config().interceptorOrder().routed(first, operation).get(Point.READ_AFTER_ROUTING.ordinal()))
+                .isEmpty();
+        assertThat(onFirst.report().digest()).isNotEqualTo(onSecond.report().digest());
+        assertThat(onFirst.report().toString())
+                .contains(
+                        "(routed: 1 operation (mock#GetMenu of mock#Same (service 1)); not before routing; not unrouted)");
+        assertThat(onSecond.report().toString())
+                .contains(
+                        "(routed: 1 operation (mock#GetMenu of mock#Same (service 2)); not before routing; not unrouted)");
+        // The same declarations again give the same digest: no identity of an object is in it.
+        var again = Server.builder()
+                .addService(new MockService("Same", "GetMenu"))
+                .addService(second)
+                .addInterceptor("scoped",
+                        new AfterRouting(),
+                        binding -> binding.scope((service, op) -> service != second))
+                .resolve();
+        assertThat(again.report().digest()).isEqualTo(onFirst.report().digest());
+    }
+
+    @Test
+    void aMessageNamesALambdasClassWithoutWhatTheVirtualMachineAddsToIt() {
+        Authorizer first = hook -> {};
+        Authorizer second = hook -> {};
+        assertThat(first.getClass().getName()).contains("$$Lambda").contains("/0x");
+        assertThatThrownBy(() -> Server.builder().addService(shop()).authorizer(first).authorizer(second).resolve())
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessage(
+                        """
+                                Cannot build server: 2 different authorizers were given
+                                  app/authorizer-2   ServerBuilder.authorizer (declaration 2), software.amazon.smithy.java.server.AssemblerTest$$Lambda
+                                  app/authorizer-3   ServerBuilder.authorizer (declaration 3), software.amazon.smithy.java.server.AssemblerTest$$Lambda
+                                  A server has one authorizer, and a second call does not replace the first. Remove one of the calls.""");
+        assertThat(Assembler.typeName(new Transmit())).isEqualTo(Transmit.class.getName());
     }
 
     @Test

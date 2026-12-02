@@ -612,6 +612,12 @@ class ServerPipelineTest {
 
     // ---- one authorizer, one metrics factory, one authenticator per scheme
 
+    /**
+     * How a message names the class of a lambda written in this class: without the number and the address the
+     * virtual machine gives it, which differ from one run to the next.
+     */
+    private static final String LAMBDA = ServerPipelineTest.class.getName() + "$$Lambda";
+
     @Test
     void aSecondDifferentAuthorizerIsRefused() {
         Authorizer first = hook -> {};
@@ -624,7 +630,7 @@ class ServerPipelineTest {
                                   app/authorizer-2   ServerBuilder.authorizer (declaration 2), %s
                                   app/authorizer-3   ServerBuilder.authorizer (declaration 3), %s
                                   A server has one authorizer, and a second call does not replace the first. Remove one of the calls."""
-                                .formatted(first.getClass().getName(), second.getClass().getName()));
+                                .formatted(LAMBDA, LAMBDA));
     }
 
     @Test
@@ -652,7 +658,7 @@ class ServerPipelineTest {
                                   app/authorizer-2   ServerBuilder.authorizer (declaration 2), %s
                                   ServerBuilder.authorizer(null) (declaration 3)
                                   A second call does not replace the first, and null does not take a value back. Remove one of the calls."""
-                                .formatted(authorizer.getClass().getName()));
+                                .formatted(LAMBDA));
     }
 
     @Test
@@ -673,7 +679,7 @@ class ServerPipelineTest {
                                   app/metrics-factory-2   ServerBuilder.metricsFactory (declaration 2), %s
                                   app/metrics-factory-3   ServerBuilder.metricsFactory (declaration 3), %s
                                   A server has one metrics factory, and a second call does not replace the first. Remove one of the calls."""
-                                .formatted(first.getClass().getName(), second.getClass().getName()));
+                                .formatted(LAMBDA, LAMBDA));
     }
 
     @Test
