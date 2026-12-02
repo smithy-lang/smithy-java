@@ -464,10 +464,10 @@ A buffered request body can be at most what one array holds, 2 GB less a few byt
 `maxRequestBodyBytes` is set to: a longer one is answered with 413. A streaming input on the built-in engine
 has no such limit; the Netty engine buffers every body, so there the limit applies to all of them.
 
-A declared length is not trusted for more than the body's first array, which is the declared length or 64 KB,
-whichever is less, and may be allocated before any of the body has arrived. Every later array is sized from
-what has been received: four times that, or the declared length as soon as that is less than a quarter more,
-so less than five times what the peer has sent. A body without a declared length doubles. This bounds the
+Before any of the body has arrived, a declared length justifies an array of at most 64 KB. Every array
+beyond that is sized from what has been received: four times that, or the declared length as soon as that is
+less than a quarter more, so less than five times what the peer has sent. That includes the first array when
+more than 64 KB of the body arrived with the head. A body without a declared length doubles. This bounds the
 array being filled; while it is regrown the one before it is alive too.
 
 ### Response buffers
