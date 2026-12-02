@@ -153,10 +153,11 @@ public final class ServerCall implements RequestContext {
      * authentication verifies must be what is deserialized, even if the interceptor keeps and changes its copy.
      */
     private static ByteBuffer bufferReplacement(DataStream replacement, long maxBytes) {
-        if (replacement.contentLength() > maxBytes) {
+        // Compared as a long, with what an array can hold, before anything is read.
+        int limit = BodyGrowth.limit(maxBytes);
+        if (replacement.contentLength() > limit) {
             throw new ServerHttpException(413, "Request body too large");
         }
-        int limit = BodyGrowth.limit(maxBytes);
         try (InputStream stream = replacement.asInputStream()) {
             byte[] bytes = stream.readNBytes(limit + 1);
             if (bytes.length > limit) {
@@ -314,12 +315,13 @@ public final class ServerCall implements RequestContext {
      * has been handed to the transport, or when another response replaces this one.
      */
     public void leasedResponse(int status, HttpHeaders headers, PooledDataStream lease) {
-        if (responseLease != null) {
-            releaseResponse();
-        }
         ByteBuffer body;
         boolean kept = false;
         try {
+            // Inside the guard: if giving back the response this one replaces fails, this one is still ended.
+            if (responseLease != null) {
+                releaseResponse();
+            }
             var view = lease.leasedBuffer();
             if (view == null) {
                 // A stream that does not expose its storage.

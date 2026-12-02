@@ -929,9 +929,19 @@ class Http1ConnectionTest {
                 0,
                 Duration.ofSeconds(5),
                 null);
+        var written = new CountDownLatch(1);
         server = new HttpServer(config, exchange -> {
             if (exchange.contentLength() > 0) {
                 entered.countDown();
+            } else {
+                // The first request is answered only when the second is already in the socket, so that the
+                // connection reads the second head and its 100 KB of body in one read.
+                try {
+                    written.await(10, TimeUnit.SECONDS);
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
             }
             measuresTheBody(64 * 1024 * 1024).handle(exchange);
         });
@@ -941,7 +951,6 @@ class Http1ConnectionTest {
         socket.setSoTimeout(10_000);
         // A head of 300 KB grows the input buffer.
         send("GET / HTTP/1.1\r\nHost: h\r\nX-Pad: " + "p".repeat(300_000) + "\r\n\r\n");
-        assertThat(read().status()).isEqualTo(200);
 
         var threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
         int declared = 48 * 1024 * 1024;
@@ -955,8 +964,11 @@ class Http1ConnectionTest {
         // The head and 100 KB of the body in one write, and then nothing.
         socket.getOutputStream().write(first);
         socket.getOutputStream().flush();
+        written.countDown();
+        assertThat(read().status()).isEqualTo(200);
         assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
-        Thread.sleep(300);
+        // The handler copies what arrived with the head and then waits for the rest, which never comes.
+        Thread.sleep(500);
         long allocated = threads.getTotalThreadAllocatedBytes() - before;
         // Five times what was sent at the most, and the test's own allocation: nowhere near 48 MB.
         assertThat(allocated).isLessThan(8L * 1024 * 1024);

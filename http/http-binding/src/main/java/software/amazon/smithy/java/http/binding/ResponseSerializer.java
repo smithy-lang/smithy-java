@@ -18,6 +18,7 @@ import software.amazon.smithy.java.core.serde.event.Frame;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
 import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.io.datastream.PooledDataStream;
 
 /**
  * Serializes HTTP responses.
@@ -34,6 +35,7 @@ public final class ResponseSerializer {
     private HeaderErrorSerializer headerErrorSerializer = HeaderErrorSerializer.AMZN_ERROR_HEADER;
     private Context context = Context.empty();
     private boolean leaseBody;
+    private PooledDataStream leasedBody;
     private final RuntimeCodegenMode runtimeCodegen;
 
     ResponseSerializer(RuntimeCodegenMode runtimeCodegen) {
@@ -137,10 +139,11 @@ public final class ResponseSerializer {
      * {@link software.amazon.smithy.java.io.datastream.PooledDataStream}, whose storage is the payload codec's
      * pooled buffer instead of a copy of it.
      *
-     * <p>The caller then owns the body of the response that {@link #serializeResponse()} returns: it must call
-     * {@code release()} on a pooled body once nothing reads it any more, and must not let it reach code that can
-     * keep it. A response whose serialization fails releases its own body. Defaults to false: the body is an
-     * unpooled copy.
+     * <p>The caller then owns the stream that {@link #leasedBody()} returns after {@link #serializeResponse()}:
+     * it must call {@code release()} on it once nothing reads it any more, and must not let it reach code that
+     * can keep it. A response whose serialization fails releases its own body. A pooled stream that the
+     * application supplied as a payload is not a leased body: it stays the application's. Defaults to false:
+     * the body is an unpooled copy.
      *
      * @param leaseBody true to allow a pooled body.
      * @return the serializer.
@@ -148,6 +151,16 @@ public final class ResponseSerializer {
     public ResponseSerializer leaseBody(boolean leaseBody) {
         this.leaseBody = leaseBody;
         return this;
+    }
+
+    /**
+     * The body of the response that {@link #serializeResponse()} last returned, if this serializer made it as a
+     * pooled stream because {@link #leaseBody} allowed it. The caller owns it and must release it.
+     *
+     * @return the pooled body the caller must release, or null if the response has none.
+     */
+    public PooledDataStream leasedBody() {
+        return leasedBody;
     }
 
     /**
@@ -190,6 +203,7 @@ public final class ResponseSerializer {
             serializer.leaseResponseBody();
         }
         DataStream body = null;
+        leasedBody = null;
         try {
             shapeValue.serialize(serializer);
             serializer.flush();
@@ -214,6 +228,8 @@ public final class ResponseSerializer {
             var response = builder.setHeaders(serializer.getHeaders());
             // A pooled body that the response does not carry has no owner but this method.
             serializer.releaseBodyUnless(body);
+            var lease = serializer.leasedBody();
+            leasedBody = lease == body ? lease : null;
             return response;
         } catch (Throwable t) {
             // The body is serialized before the headers are bound: nobody else can release it now.

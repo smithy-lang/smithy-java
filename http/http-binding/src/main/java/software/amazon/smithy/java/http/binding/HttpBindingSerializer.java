@@ -135,6 +135,14 @@ final class HttpBindingSerializer extends SpecificShapeSerializer implements Sha
         }
     }
 
+    /**
+     * The structure body if this serializer made it as a pooled stream, or null. A pooled payload stream is the
+     * application's and is never this.
+     */
+    PooledDataStream leasedBody() {
+        return leaseResponseBody && shapeBody instanceof PooledDataStream pooled ? pooled : null;
+    }
+
     @Override
     public void writeStruct(Schema schema, SerializableStruct struct) {
         var bindings = HttpBindingSchemaExtensions.structBindingsOf(schema);

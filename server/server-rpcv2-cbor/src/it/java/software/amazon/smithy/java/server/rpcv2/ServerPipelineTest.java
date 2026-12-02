@@ -1467,4 +1467,23 @@ class ServerPipelineTest {
         assertThat(response.statusCode()).isEqualTo(413);
         assertThat(endless.read).isZero();
     }
+
+    @Test
+    void aReplacedBodyThatDeclaresMoreThanAnArrayHoldsIsRefusedUnread() {
+        for (long limit : new long[] {Long.MAX_VALUE, 1L << 33}) {
+            var endless = new CountingStream(new byte[0]);
+            var replace = new ServerInterceptor() {
+                @Override
+                public <RequestT> RequestT modifyBeforeRouting(RequestHook<RequestT> hook) {
+                    return hook.asRequestType(hook.mapRequest(HttpRequest.class)
+                            .toModifiableCopy()
+                            .setBody(DataStream.ofInputStream(endless, "application/cbor", 1L << 32)));
+                }
+            };
+            var pipeline = pipeline(service(), b -> b.interceptors(replace).maxRequestBodyBytes(limit));
+
+            assertThat(InProcessExchange.call(pipeline, scalars("x")).statusCode()).isEqualTo(413);
+            assertThat(endless.read).isZero();
+        }
+    }
 }

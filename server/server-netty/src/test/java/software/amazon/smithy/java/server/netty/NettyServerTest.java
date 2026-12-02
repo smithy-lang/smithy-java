@@ -7,6 +7,7 @@ package software.amazon.smithy.java.server.netty;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.netty.channel.ChannelHandlerContext;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -474,13 +475,36 @@ class NettyServerTest {
     @Test
     void doesNotReadAResponseBufferAfterRespondReturns() throws Exception {
         // Responds from an array larger than the body, as a pooled buffer is, and overwrites the array as soon as
-        // respond has returned, which is before the event loop has written anything.
+        // respond has returned. The channel's event loop is held busy until then, so it cannot have written, or
+        // read, anything of the response before the array changed.
         start(exchange -> {
             int length = Integer.parseInt(exchange.rawQuery());
             byte[] pooled = new byte[Math.max(4096, Integer.highestOneBit(length) * 2)];
             Arrays.fill(pooled, 0, length, (byte) 'r');
-            exchange.respond(200, TEXT, ByteBuffer.wrap(pooled, 0, length));
-            Arrays.fill(pooled, (byte) 'Z');
+            var held = new CountDownLatch(1);
+            var overwritten = new CountDownLatch(1);
+            try {
+                var field = exchange.getClass().getDeclaredField("ctx");
+                field.setAccessible(true);
+                var loop = ((ChannelHandlerContext) field.get(exchange)).channel().eventLoop();
+                loop.execute(() -> {
+                    held.countDown();
+                    try {
+                        overwritten.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                held.await(10, TimeUnit.SECONDS);
+            } catch (ReflectiveOperationException | InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+            try {
+                exchange.respond(200, TEXT, ByteBuffer.wrap(pooled, 0, length));
+            } finally {
+                Arrays.fill(pooled, (byte) 'Z');
+                overwritten.countDown();
+            }
         });
         for (int length : new int[] {100, 700_000, 5}) {
             send("GET /?" + length + " HTTP/1.1\r\nHost: h\r\n\r\n");

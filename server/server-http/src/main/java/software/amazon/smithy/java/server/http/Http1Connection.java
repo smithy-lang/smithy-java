@@ -272,11 +272,14 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
                     limit = buffered;
                 } else {
                     // In long: a header limit near the largest int must not wrap.
-                    in = Arrays.copyOf(
-                            in,
-                            (int) Math.min(
-                                    in.length * 2L,
-                                    Math.min(server.maxHeaderBytes + 4L, BodyGrowth.MAX_BUFFERED)));
+                    int larger = (int) Math.min(
+                            in.length * 2L,
+                            Math.min(server.maxHeaderBytes + 4L, BodyGrowth.MAX_BUFFERED));
+                    if (larger <= in.length) {
+                        // The buffer is as large as an array can be and the head still has not ended.
+                        return reject(tooLarge(pos));
+                    }
+                    in = Arrays.copyOf(in, larger);
                 }
             }
             int n;

@@ -210,7 +210,10 @@ final class AwsRestJson1Protocol implements ServerProtocol {
             call.response(response.statusCode(), headers, EMPTY);
             return;
         }
-        if (body instanceof PooledDataStream lease) {
+        // Only a body the serializer made as a lease is the call's to release. A pooled stream that the
+        // application returned as a payload stays the application's and is read like any other stream.
+        PooledDataStream lease = serializer.leasedBody();
+        if (lease != null) {
             try {
                 if (body.contentType() != null && !headers.hasHeader(HeaderName.CONTENT_TYPE)) {
                     var withType = headers.toModifiable();

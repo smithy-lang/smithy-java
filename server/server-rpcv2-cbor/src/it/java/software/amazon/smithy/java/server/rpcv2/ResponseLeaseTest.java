@@ -105,6 +105,8 @@ class ResponseLeaseTest {
     private static final class Pool implements ByteArrayRecycler {
         final List<byte[]> handedOut = new ArrayList<>();
         final List<byte[]> recycled = new ArrayList<>();
+        /** How many arrays fail to be recycled, after being recorded, before recycling works. */
+        int failures;
 
         byte[] acquire(int length) {
             byte[] array = new byte[Math.max(4096, Integer.highestOneBit(Math.max(1, length - 1)) << 1)];
@@ -116,6 +118,10 @@ class ResponseLeaseTest {
         public void recycle(byte[] array) {
             recycled.add(array);
             Arrays.fill(array, OVERWRITTEN);
+            if (failures > 0) {
+                failures--;
+                throw new IllegalStateException("The pool is broken");
+            }
         }
 
         /** Every array came back exactly once. */
@@ -685,6 +691,24 @@ class ResponseLeaseTest {
         assertThat(pool.handedOut).hasSize(2);
         // The first was back before the transport saw anything.
         assertThat(exchange.recycledAtRespond).isGreaterThanOrEqualTo(1);
+        pool.assertAllRecycledOnce();
+    }
+
+    @Test
+    void aResponseWhoseReplacedBufferCannotBeGivenBackIsStillEnded() {
+        var pipeline = pipeline(LARGE);
+        prime(pipeline, scalars());
+        protocol.always = true;
+        protocol.failAfterResponse = new IllegalStateException("after the response was set");
+        // Giving back the first response's buffer fails while the second is being set.
+        pool.failures = 1;
+        var exchange = new Exchange(scalars(), pool);
+
+        pipeline.handle(exchange);
+
+        // The second lease was not adopted, and was ended all the same; the request got a plain failure.
+        assertThat(exchange.status).isEqualTo(500);
+        assertThat(pool.handedOut).hasSize(2);
         pool.assertAllRecycledOnce();
     }
 
