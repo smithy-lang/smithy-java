@@ -49,6 +49,7 @@ import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.MetricsRecord;
+import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.RequestContext;
@@ -58,6 +59,7 @@ import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.java.server.auth.AuthenticationRequest;
 import software.amazon.smithy.java.server.auth.Authenticator;
+import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.core.InProcessExchange;
 import software.amazon.smithy.java.server.core.ServerExchange;
 import software.amazon.smithy.java.server.core.ServerPipeline;
@@ -71,6 +73,10 @@ import software.amazon.smithy.java.server.interceptors.OutputHook;
 import software.amazon.smithy.java.server.interceptors.RequestHook;
 import software.amazon.smithy.java.server.interceptors.ResponseHook;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
+import software.amazon.smithy.java.server.plugins.Band;
+import software.amazon.smithy.java.server.plugins.OperationScope;
+import software.amazon.smithy.java.server.plugins.Point;
+import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.traits.OptionalAuthTrait;
 import software.amazon.smithy.protocol.traits.Rpcv2CborTrait;
@@ -151,10 +157,8 @@ class ServerPipelineTest {
     }
 
     /** Records the name of every hook it is given. */
-    static class Recorder implements ServerInterceptor {
-        final List<String> calls = new ArrayList<>();
-        CompletionHook completion;
-
+    /** Records every hook. */
+    static class Recorder extends RoutedRecorder {
         @Override
         public void readBeforeExecution(RequestHook<?> hook) {
             calls.add("readBeforeExecution");
@@ -165,6 +169,12 @@ class ServerPipelineTest {
             calls.add("modifyBeforeRouting");
             return hook.request();
         }
+    }
+
+    /** Records every hook from routing on, and overrides neither hook before routing, as a scope requires. */
+    static class RoutedRecorder implements ServerInterceptor {
+        final List<String> calls = new ArrayList<>();
+        CompletionHook completion;
 
         @Override
         public void readAfterRouting(OperationRequestHook<?, ?, ?> hook) {
@@ -423,17 +433,282 @@ class ServerPipelineTest {
         assertThat(response.headers().firstValue("content-type")).isEqualTo("text/plain");
     }
 
+    private static final List<String> EARLY_HOOKS = List.of("readBeforeExecution", "modifyBeforeRouting");
+    private static final List<String> UNROUTED_HOOKS = List.of(
+            "readAfterSerialization",
+            "modifyBeforeTransmit",
+            "readBeforeTransmit",
+            "readAfterTransmit",
+            "readAfterExecution");
+
+    private static HttpRequest unroutable() {
+        return HttpRequest.create().setMethod("GET").setUri(SmithyUri.of("http://localhost/whatever"));
+    }
+
     @Test
-    void scopedInterceptorsRunOnlyForTheirOperations() {
-        var scoped = new Recorder();
+    void aScopedInterceptorRunsOnlyForRequestsRoutedToItsOperations() {
+        var scoped = new RoutedRecorder();
         var pipeline = pipeline(service(),
                 b -> b.addInterceptor(scoped, InterceptorScope.forOperations("GreetingWithErrors")));
         InProcessExchange.call(pipeline, scalars("x"));
-        // Hooks that run before an operation is known are not scoped.
-        assertThat(scoped.calls).containsExactly("readBeforeExecution", "modifyBeforeRouting");
+        assertThat(scoped.calls).isEmpty();
+        // A request that is never routed is not one of its operation's either.
+        assertThat(InProcessExchange.call(pipeline, unroutable()).statusCode()).isEqualTo(404);
+        assertThat(scoped.calls).isEmpty();
+        InProcessExchange.call(pipeline, greeting());
+        assertThat(scoped.calls).containsExactlyElementsOf(ALL_HOOKS.subList(2, ALL_HOOKS.size()));
+    }
+
+    @Test
+    void aScopedInterceptorThatOverridesAHookBeforeRoutingIsRefused() {
+        assertThatThrownBy(() -> pipeline(service(),
+                b -> b.addInterceptor(new Recorder(), InterceptorScope.forOperations("GreetingWithErrors"))))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessage(
+                        """
+                                Cannot build server: app/interceptor-2 is scoped and overrides readBeforeExecution
+                                  app/interceptor-2   ServerBuilder.addInterceptor (declaration 2), %s
+                                  readBeforeExecution and modifyBeforeRouting run for every request, before its operation is known, so a scope
+                                  cannot choose the requests they run for. Say alsoBeforeRouting() in the interceptor's placement to run them for
+                                  every request, or register the interceptor without a scope."""
+                                .formatted(Recorder.class.getName()));
+    }
+
+    @Test
+    void aScopedInterceptorTakesPartBeforeRoutingOnlyIfItSaysSo() {
+        var scoped = new Recorder();
+        var pipeline = pipeline(service(),
+                b -> b.addInterceptor("scoped",
+                        scoped,
+                        binding -> binding
+                                .scope(InterceptorScope.forOperations("GreetingWithErrors").toOperationScope())
+                                .alsoBeforeRouting()));
+        InProcessExchange.call(pipeline, scalars("x"));
+        // Before routing there is no operation: it sees the start of every request.
+        assertThat(scoped.calls).containsExactlyElementsOf(EARLY_HOOKS);
+        scoped.calls.clear();
+        // It did not ask for requests that are never routed, so it sees their start and not their end.
+        InProcessExchange.call(pipeline, unroutable());
+        assertThat(scoped.calls).containsExactlyElementsOf(EARLY_HOOKS);
         scoped.calls.clear();
         InProcessExchange.call(pipeline, greeting());
         assertThat(scoped.calls).containsExactlyElementsOf(ALL_HOOKS);
+    }
+
+    @Test
+    void aScopedInterceptorTakesPartInUnroutedRequestsOnlyIfItSaysSo() {
+        var scoped = new RoutedRecorder();
+        var pipeline = pipeline(service(),
+                b -> b.addInterceptor("scoped",
+                        scoped,
+                        binding -> binding.scope(OperationScope.operations(GreetingWithErrors.instance().schema().id()))
+                                .alsoUnrouted()));
+        InProcessExchange.call(pipeline, unroutable());
+        assertThat(scoped.calls).containsExactlyElementsOf(UNROUTED_HOOKS);
+        scoped.calls.clear();
+        InProcessExchange.call(pipeline, scalars("x"));
+        assertThat(scoped.calls).isEmpty();
+    }
+
+    @Test
+    void anUnscopedInterceptorTakesPartEverywhereWhateverScopeAllIsCalled() {
+        for (Function<ServerBuilder, ServerBuilder> register : List.<Function<ServerBuilder, ServerBuilder>>of(
+                b -> b.addInterceptor(new Recorder()),
+                b -> b.addInterceptor(new Recorder(), InterceptorScope.ALL),
+                b -> b.addInterceptor(new Recorder(), OperationScope.ALL),
+                b -> b.addInterceptor("named", new Recorder(), binding -> binding.scope(OperationScope.ALL)))) {
+            var config = register.apply(Server.builder().addService(service())).toConfig();
+            var recorder = (Recorder) config.interceptorOrder().at(Point.READ_BEFORE_EXECUTION).get(0).interceptor();
+            var pipeline = ServerPipeline.create(config);
+            InProcessExchange.call(pipeline, unroutable());
+            var expected = new ArrayList<>(EARLY_HOOKS);
+            expected.addAll(UNROUTED_HOOKS);
+            assertThat(recorder.calls).containsExactlyElementsOf(expected);
+        }
+        // A predicate that happens to select every operation is still a scope.
+        assertThatThrownBy(() -> pipeline(service(), b -> b.addInterceptor(new Recorder(), operation -> true)))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessageContaining("is scoped and overrides readBeforeExecution");
+    }
+
+    @Test
+    void bandsOrderInterceptorsAtAPointAndTheRegistrationOrderDecidesInsideABand() {
+        var order = new ArrayList<String>();
+        class Named implements ServerInterceptor {
+            private final String name;
+
+            Named(String name) {
+                this.name = name;
+            }
+
+            @Override
+            public void readAfterRouting(OperationRequestHook<?, ?, ?> hook) {
+                order.add("routing:" + name);
+            }
+
+            @Override
+            public void readAfterExecution(CompletionHook hook) {
+                order.add("end:" + name);
+            }
+        }
+        var pipeline = pipeline(service(),
+                b -> b.addInterceptor("a", new Named("a"), binding -> binding.at(Point.READ_AFTER_EXECUTION, Band.LATE))
+                        .addInterceptor(new Named("b"))
+                        .addInterceptor("c", new Named("c"), binding -> binding.band(Band.EARLY))
+                        .addInterceptor("d",
+                                new Named("d"),
+                                binding -> binding.band(Band.LATE).at(Point.READ_AFTER_EXECUTION, Band.EARLY))
+                        .addInterceptor("e", new Named("e"), binding -> binding.band(Band.EARLY)));
+        InProcessExchange.call(pipeline, scalars("x"));
+        assertThat(order).containsExactly(
+                "routing:c",
+                "routing:e",
+                "routing:a",
+                "routing:b",
+                "routing:d",
+                "end:c",
+                "end:d",
+                "end:e",
+                "end:b",
+                "end:a");
+    }
+
+    @Test
+    void aPlacementThatNamesAPointTheInterceptorDoesNotTakePartInIsRefused() {
+        var interceptor = new ServerInterceptor() {
+            @Override
+            public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {}
+        };
+        assertThatThrownBy(() -> pipeline(service(),
+                b -> b.addInterceptor("report",
+                        interceptor,
+                        binding -> binding.at(Point.READ_AFTER_EXECUTION, Band.LATE))))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessage("""
+                        Cannot build server: app/report names a point it does not take part in
+                          app/report   ServerBuilder.addInterceptor (declaration 2), %s
+                          at(READ_AFTER_EXECUTION, LATE): the interceptor does not override readAfterExecution
+                          It takes part in: [READ_AFTER_TRANSMIT].""".formatted(interceptor.getClass().getName()));
+    }
+
+    @Test
+    void twoInterceptorsCannotHaveOneName() {
+        assertThatThrownBy(() -> pipeline(service(),
+                b -> b.addInterceptor("audit", new Recorder(), binding -> {})
+                        .addInterceptor("audit", new RoutedRecorder(), binding -> {})))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessage("""
+                        Cannot build server: 2 contributions have the id app/audit
+                          ServerBuilder.addInterceptor (declaration 2), %s
+                          ServerBuilder.addInterceptor (declaration 3), %s
+                          A contribution id names exactly one contribution. Give one of them another name."""
+                        .formatted(Recorder.class.getName(), RoutedRecorder.class.getName()));
+        // A name can also collide with one the server gives: the third declaration is app/interceptor-3.
+        assertThatThrownBy(() -> pipeline(service(),
+                b -> b.addInterceptor("interceptor-3", new Recorder(), binding -> {}).addInterceptor(new Recorder())))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessageContaining("2 contributions have the id app/interceptor-3");
+    }
+
+    // ---- one authorizer, one metrics factory, one authenticator per scheme
+
+    @Test
+    void aSecondDifferentAuthorizerIsRefused() {
+        Authorizer first = hook -> {};
+        Authorizer second = hook -> {};
+        assertThatThrownBy(() -> pipeline(service(), b -> b.authorizer(first).authorizer(second)))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessage(
+                        """
+                                Cannot build server: 2 different authorizers were given
+                                  app/authorizer-2   ServerBuilder.authorizer (declaration 2), %s
+                                  app/authorizer-3   ServerBuilder.authorizer (declaration 3), %s
+                                  A server has one authorizer, and a second call does not replace the first. Remove one of the calls."""
+                                .formatted(first.getClass().getName(), second.getClass().getName()));
+    }
+
+    @Test
+    void theSameAuthorizerTwiceIsOneAndNullMeansNoneButTakesNothingBack() {
+        Authorizer authorizer = hook -> {};
+        assertThat(Server.builder()
+                .addService(service())
+                .authorizer(authorizer)
+                .authorizer(authorizer)
+                .toConfig()
+                .authorizer()).isSameAs(authorizer);
+        assertThat(Server.builder().addService(service()).authorizer(null).toConfig().authorizer()).isNull();
+        assertThat(Server.builder()
+                .addService(service())
+                .authorizer(null)
+                .authorizer(authorizer)
+                .toConfig()
+                .authorizer()).isSameAs(authorizer);
+        assertThatThrownBy(
+                () -> Server.builder().addService(service()).authorizer(authorizer).authorizer(null).toConfig())
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessage(
+                        """
+                                Cannot build server: the authorizer was given and then cleared
+                                  app/authorizer-2   ServerBuilder.authorizer (declaration 2), %s
+                                  ServerBuilder.authorizer(null) (declaration 3)
+                                  A second call does not replace the first, and null does not take a value back. Remove one of the calls."""
+                                .formatted(authorizer.getClass().getName()));
+    }
+
+    @Test
+    void aSecondDifferentMetricsFactoryIsRefused() {
+        MetricsWriterFactory first = () -> null;
+        MetricsWriterFactory second = () -> null;
+        assertThat(Server.builder()
+                .addService(service())
+                .metricsFactory(first)
+                .metricsFactory(first)
+                .toConfig()
+                .metricsFactory()).isSameAs(first);
+        assertThatThrownBy(() -> pipeline(service(), b -> b.metricsFactory(first).metricsFactory(second)))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessage(
+                        """
+                                Cannot build server: 2 different metrics factories were given
+                                  app/metrics-factory-2   ServerBuilder.metricsFactory (declaration 2), %s
+                                  app/metrics-factory-3   ServerBuilder.metricsFactory (declaration 3), %s
+                                  A server has one metrics factory, and a second call does not replace the first. Remove one of the calls."""
+                                .formatted(first.getClass().getName(), second.getClass().getName()));
+    }
+
+    @Test
+    void aSecondDifferentAuthenticatorForASchemeIsRefused() {
+        var first = bearer();
+        var second = bearer();
+        var apiKey = new Authenticator() {
+            @Override
+            public ShapeId schemeId() {
+                return ShapeId.from("smithy.api#httpApiKeyAuth");
+            }
+
+            @Override
+            public Identity authenticate(AuthenticationRequest request) {
+                return null;
+            }
+        };
+        // The same one twice is one, and another scheme's adds up.
+        assertThat(Server.builder()
+                .addService(service())
+                .addAuthenticator(first)
+                .addAuthenticator(apiKey)
+                .addAuthenticator(first)
+                .toConfig()
+                .authenticators()).containsExactly(first, apiKey);
+        assertThatThrownBy(() -> pipeline(service(),
+                b -> b.addAuthenticator(first).addAuthenticator(apiKey).addAuthenticator(second)))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessage(
+                        """
+                                Cannot build server: 2 different authenticators for scheme smithy.api#httpBearerAuth were given
+                                  app/authenticator-2   ServerBuilder.addAuthenticator (declaration 2), %s
+                                  app/authenticator-4   ServerBuilder.addAuthenticator (declaration 4), %s
+                                  A scheme has one authenticator, and a second call does not replace the first. Remove one of the calls."""
+                                .formatted(first.getClass().getName(), second.getClass().getName()));
     }
 
     @Test
@@ -591,8 +866,16 @@ class ServerPipelineTest {
             return SimpleScalarPropertiesOutput.builder().build();
         }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
                 b -> b.maxConcurrentRequests(1)
-                        .addInterceptor(scoped, InterceptorScope.forOperations("GreetingWithErrors"))
-                        .addInterceptor(other, InterceptorScope.forOperations("RecursiveShapes")));
+                        .addInterceptor("scoped",
+                                scoped,
+                                binding -> binding
+                                        .scope(InterceptorScope.forOperations("GreetingWithErrors").toOperationScope())
+                                        .alsoBeforeRouting())
+                        .addInterceptor("other",
+                                other,
+                                binding -> binding
+                                        .scope(InterceptorScope.forOperations("RecursiveShapes").toOperationScope())
+                                        .alsoBeforeRouting()));
         var thread = Thread.ofVirtual().start(() -> InProcessExchange.call(pipeline, scalars("x")));
         assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
         scoped.calls.clear();
@@ -610,7 +893,7 @@ class ServerPipelineTest {
                 "readBeforeTransmit",
                 "readAfterTransmit",
                 "readAfterExecution");
-        // An interceptor scoped to another operation sees only the unscoped hooks.
+        // An interceptor scoped to another operation that asked for the hooks before routing sees only those.
         assertThat(other.calls).containsExactly("readBeforeExecution", "modifyBeforeRouting");
     }
 

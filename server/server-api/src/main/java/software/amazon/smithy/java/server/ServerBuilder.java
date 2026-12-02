@@ -10,11 +10,15 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
@@ -23,6 +27,9 @@ import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
+import software.amazon.smithy.java.server.plugins.InterceptorBinding;
+import software.amazon.smithy.java.server.plugins.OperationScope;
+import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -33,14 +40,18 @@ import software.amazon.smithy.model.shapes.ShapeId;
  */
 public final class ServerBuilder {
 
+    private static final Pattern CONTRIBUTION_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
+
     private final List<Service> services = new ArrayList<>();
-    private final List<ServerConfig.ScopedInterceptor> interceptors = new ArrayList<>();
+    /** How many declarations the builder has taken: the position of the last one, from 1. */
+    private int declarations;
+    private final List<Assembler.Hand> interceptors = new ArrayList<>();
     private final List<MetricsSink> metricsSinks = new ArrayList<>();
-    private MetricsWriterFactory metricsFactory;
+    private final List<Assembler.Offer<MetricsWriterFactory>> metricsFactories = new ArrayList<>();
     private final List<MetricKey> metricKeys = new ArrayList<>();
-    private final List<Authenticator> authenticators = new ArrayList<>();
+    private final List<Assembler.Offer<Authenticator>> authenticators = new ArrayList<>();
     private boolean authenticationDisabled;
-    private Authorizer authorizer;
+    private final List<Assembler.Offer<Authorizer>> authorizers = new ArrayList<>();
     private final Set<ShapeId> additionalProtocols = new LinkedHashSet<>();
     private final List<InetSocketAddress> listeners = new ArrayList<>();
     private long maxRequestBodyBytes = 8L * 1024 * 1024;
@@ -60,10 +71,14 @@ public final class ServerBuilder {
 
     public ServerBuilder addService(Service service) {
         services.add(Objects.requireNonNull(service, "service"));
+        declarations++;
         return this;
     }
 
-    /** Adds interceptors that apply to every operation. */
+    /**
+     * Adds interceptors that apply to every operation. At every hook they run in the order they were added,
+     * unless a placement says otherwise.
+     */
     public ServerBuilder interceptors(ServerInterceptor... interceptors) {
         for (var interceptor : interceptors) {
             addInterceptor(interceptor);
@@ -72,14 +87,65 @@ public final class ServerBuilder {
     }
 
     public ServerBuilder addInterceptor(ServerInterceptor interceptor) {
-        return addInterceptor(interceptor, InterceptorScope.ALL);
+        return addInterceptor(null, interceptor, new BindingImpl());
     }
 
-    /** Adds an interceptor that applies only to the operations its scope selects. */
+    /**
+     * Adds an interceptor that applies only to the operations its scope selects. See {@link InterceptorScope} for
+     * what a scope leaves out.
+     */
     public ServerBuilder addInterceptor(ServerInterceptor interceptor, InterceptorScope scope) {
-        interceptors.add(new ServerConfig.ScopedInterceptor(
-                Objects.requireNonNull(interceptor, "interceptor"),
-                Objects.requireNonNull(scope, "scope")));
+        return addInterceptor(interceptor, Objects.requireNonNull(scope, "scope").toOperationScope());
+    }
+
+    /**
+     * Adds an interceptor that applies only to the operations its scope selects, which may depend on the service
+     * that hosts them. See {@link OperationScope} for what a scope leaves out.
+     */
+    public ServerBuilder addInterceptor(ServerInterceptor interceptor, OperationScope scope) {
+        var binding = new BindingImpl();
+        binding.scope(scope);
+        return addInterceptor(null, interceptor, binding);
+    }
+
+    /**
+     * Adds an interceptor under a name, with a placement: the operations it runs for, and its band at the points
+     * it takes part in.
+     *
+     * <pre>{@code
+     * Server.builder()
+     *         .addInterceptor("report", new Report(), b -> b.at(Point.READ_AFTER_EXECUTION, Band.LATE))
+     *         .addInterceptor("admin", new AdminAudit(), b -> b.scope(OperationScope.service(ADMIN)).alsoUnrouted())
+     * }</pre>
+     *
+     * <p>The interceptor is the contribution {@code app/<name>}. Without a placement, interceptors run at every
+     * hook in the order they were added.
+     *
+     * @param name a name no other interceptor of this server has: letters, digits, {@code .}, {@code _}, {@code -}
+     */
+    public ServerBuilder addInterceptor(
+            String name,
+            ServerInterceptor interceptor,
+            Consumer<InterceptorBinding> placement
+    ) {
+        Objects.requireNonNull(name, "name");
+        if (!CONTRIBUTION_NAME.matcher(name).matches()) {
+            throw new IllegalArgumentException("An interceptor's name is made of letters, digits, '.', '_' and '-' "
+                    + "and starts with a letter or a digit: '" + name + "'");
+        }
+        var binding = new BindingImpl();
+        Objects.requireNonNull(placement, "placement").accept(binding);
+        return addInterceptor(name, interceptor, binding);
+    }
+
+    private ServerBuilder addInterceptor(String name, ServerInterceptor interceptor, BindingImpl binding) {
+        Objects.requireNonNull(interceptor, "interceptor");
+        int position = ++declarations;
+        interceptors.add(new Assembler.Hand(position,
+                name,
+                "ServerBuilder.addInterceptor (declaration " + position + ")",
+                interceptor,
+                binding));
         return this;
     }
 
@@ -93,6 +159,7 @@ public final class ServerBuilder {
      */
     public ServerBuilder addMetricsSink(MetricsSink sink) {
         metricsSinks.add(Objects.requireNonNull(sink, "sink"));
+        declarations++;
         return this;
     }
 
@@ -144,14 +211,23 @@ public final class ServerBuilder {
      *
      * <p>A server has sinks or a factory: {@link #addMetricsSink} together with this is refused when the server
      * is built. Keys named with {@link #addMetricKeys} mean nothing to a factory.
+     *
+     * <p>A server has one metrics factory. Giving the same one again changes nothing; a second, different one
+     * fails when the server is built.
      */
     public ServerBuilder metricsFactory(MetricsWriterFactory factory) {
-        this.metricsFactory = Objects.requireNonNull(factory, "factory");
+        Objects.requireNonNull(factory, "factory");
+        metricsFactories.add(new Assembler.Offer<>(++declarations, "metricsFactory", factory));
         return this;
     }
 
+    /**
+     * Adds the authenticator of an auth scheme. A scheme has one authenticator: giving the same one again changes
+     * nothing, and a second, different one for the same scheme fails when the server is built.
+     */
     public ServerBuilder addAuthenticator(Authenticator authenticator) {
-        authenticators.add(Objects.requireNonNull(authenticator, "authenticator"));
+        Objects.requireNonNull(authenticator, "authenticator");
+        authenticators.add(new Assembler.Offer<>(++declarations, "addAuthenticator", authenticator));
         return this;
     }
 
@@ -164,8 +240,12 @@ public final class ServerBuilder {
         return this;
     }
 
+    /**
+     * Sets the authorizer. A server has one: giving the same one again changes nothing, and a second, different
+     * one fails when the server is built. {@code null} means none, and cannot take back one that was given.
+     */
     public ServerBuilder authorizer(Authorizer authorizer) {
-        this.authorizer = authorizer;
+        authorizers.add(new Assembler.Offer<>(++declarations, "authorizer", authorizer));
         return this;
     }
 
@@ -271,7 +351,11 @@ public final class ServerBuilder {
         return this;
     }
 
-    /** The configuration built so far, for engines that are created without {@link #build}. */
+    /**
+     * The configuration built so far, for engines that are created without {@link #build}.
+     *
+     * @throws ServerAssemblyException if what was registered cannot be assembled into one server
+     */
     public ServerConfig toConfig() {
         if (services.isEmpty()) {
             throw new IllegalStateException("At least one service is required");
@@ -279,6 +363,8 @@ public final class ServerBuilder {
         if (httpsEndpoint && tls == null) {
             throw new IllegalStateException("An https endpoint needs a TLS context: call tls(SSLContext)");
         }
+        var metricsFactory = Assembler
+                .single("metrics-factory", "metrics factory", "metrics factories", "", "A server", metricsFactories);
         if (metricsFactory != null && !metricsSinks.isEmpty()) {
             throw new IllegalStateException("A server has metrics sinks or a metrics factory, not both: call "
                     + "addMetricsSink(...) or metricsFactory(...)");
@@ -286,13 +372,28 @@ public final class ServerBuilder {
         var listen = listeners.isEmpty()
                 ? List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 8080))
                 : listeners;
+        var authorizer = Assembler.single("authorizer", "authorizer", "authorizers", "", "A server", authorizers);
+        Map<ShapeId, List<Assembler.Offer<Authenticator>>> byScheme = new LinkedHashMap<>();
+        for (var offer : authenticators) {
+            byScheme.computeIfAbsent(offer.value().schemeId(), scheme -> new ArrayList<>()).add(offer);
+        }
+        var schemeAuthenticators = new ArrayList<Authenticator>();
+        for (var scheme : byScheme.entrySet()) {
+            schemeAuthenticators.add(Assembler.single("authenticator",
+                    "authenticator",
+                    "authenticators",
+                    " for scheme " + scheme.getKey(),
+                    "A scheme",
+                    scheme.getValue()));
+        }
+        var hosted = List.copyOf(services);
         return new ServerConfig(
-                services,
-                interceptors,
+                hosted,
+                Assembler.order(hosted, interceptors),
                 metricsSinks,
                 metricKeys,
                 metricsFactory,
-                authenticators,
+                schemeAuthenticators,
                 authenticationDisabled,
                 authorizer,
                 additionalProtocols,

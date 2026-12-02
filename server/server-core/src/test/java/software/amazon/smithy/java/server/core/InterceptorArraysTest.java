@@ -37,6 +37,7 @@ import software.amazon.smithy.java.server.core.PipelineFixtures.WrapperOnly;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
 import software.amazon.smithy.java.server.plugins.InterceptorOrder;
+import software.amazon.smithy.java.server.plugins.OperationScope;
 import software.amazon.smithy.java.server.plugins.Participation;
 import software.amazon.smithy.java.server.plugins.Point;
 
@@ -222,6 +223,36 @@ class InterceptorArraysTest {
         assertThat(pipeline.plans()).hasSize(8);
         for (var plan : pipeline.plans()) {
             assertPlan(plan, Reference.of(byOperation.get(plan.operation().name())));
+        }
+    }
+
+    @Test
+    void aScopedInterceptorIsBeforeRoutingAndInUnroutedRequestsOnlyWhereItAsked() {
+        var service = new MockService("Shop", "GetMenu", "CreateOrder");
+        var menu = OperationScope.operations(service.getOperation("GetMenu").getApiOperation().schema().id());
+        var unscoped = new Everything();
+        var earlyToo = new Everything();
+        var unroutedToo = new Routed();
+        var both = new Everything();
+        var neither = new Routed();
+        var wrapper = new WrapperOnly();
+        var pipeline = pipeline(Server.builder()
+                .addService(service)
+                .addInterceptor(unscoped)
+                .addInterceptor("early-too", earlyToo, b -> b.scope(menu).alsoBeforeRouting())
+                .addInterceptor("unrouted-too", unroutedToo, b -> b.scope(menu).alsoUnrouted())
+                .addInterceptor("both", both, b -> b.scope(menu).alsoBeforeRouting().alsoUnrouted())
+                .addInterceptor(neither, menu)
+                .addInterceptor("wrapper", wrapper, b -> b.scope(menu).alsoUnrouted()));
+        assertWithoutOperation(pipeline.serverInterceptors,
+                Reference.of(List.of(unscoped, earlyToo, both)),
+                Reference.of(List.of(unscoped, unroutedToo, both)));
+        for (var plan : pipeline.plans()) {
+            // A routed operation's arrays are what they were: the interceptors whose scope selects it.
+            assertPlan(plan,
+                    Reference.of(plan.operation().name().equals("GetMenu")
+                            ? List.of(unscoped, earlyToo, unroutedToo, both, neither, wrapper)
+                            : List.of(unscoped)));
         }
     }
 
