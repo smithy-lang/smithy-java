@@ -5,24 +5,49 @@
 
 package software.amazon.smithy.java.server;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.regex.Pattern;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
+import software.amazon.smithy.java.server.plugins.AssemblyReport;
+import software.amazon.smithy.java.server.plugins.AssemblyReport.RuleOutcome;
+import software.amazon.smithy.java.server.plugins.Band;
+import software.amazon.smithy.java.server.plugins.Contributions;
+import software.amazon.smithy.java.server.plugins.InterceptorBinding;
 import software.amazon.smithy.java.server.plugins.InterceptorOrder;
 import software.amazon.smithy.java.server.plugins.Participation;
+import software.amazon.smithy.java.server.plugins.PluginContext;
 import software.amazon.smithy.java.server.plugins.Point;
+import software.amazon.smithy.java.server.plugins.Rule;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
+import software.amazon.smithy.java.server.plugins.ServerPlugin;
 
 /**
  * Turns what was registered into what a configuration carries: the {@link InterceptorOrder}, and the one value of
  * each thing a server has one of. Runs when a server is built, never for a request.
+ *
+ * <p>The order is one global order per point. Inside a point the bands are hard partitions; inside a band the
+ * declared rules are obeyed; what they leave open is decided by the tie key, which is total and made of declared
+ * positions and ids only. Nothing here depends on the order its inputs arrive in: every collection that is walked
+ * is sorted by the tie key or by rule id first, so the same declarations give the same order, the same report and,
+ * when they cannot be assembled, the same message.
  */
 final class Assembler {
+
+    static final Pattern LOCAL_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
 
     private Assembler() {}
 
@@ -37,9 +62,23 @@ final class Assembler {
         String id() {
             return "app/" + (name != null ? name : "interceptor-" + position);
         }
+    }
 
+    /**
+     * A plugin given to the builder.
+     *
+     * @param position where the call is among the builder's declarations, from 1
+     */
+    record PluginDecl(int position, ServerPlugin plugin) {}
+
+    /**
+     * A rule the application removed.
+     *
+     * @param call which call of waiveRule it was, from 1
+     */
+    record Waiver(int call, String ruleId, String reason) {
         String describe() {
-            return id() + "   " + origin + ", " + interceptor.getClass().getName();
+            return "ServerBuilder.waiveRule(\"" + ruleId + "\", \"" + reason + "\") (call " + call + ")";
         }
     }
 
@@ -57,6 +96,119 @@ final class Assembler {
         }
     }
 
+    /** What resolving gives: the order a configuration carries, and the account of how it came about. */
+    record Assembly(InterceptorOrder order, AssemblyReport report) {}
+
+    /**
+     * Decides between two contributions that the bands and the rules leave unordered. Total: no two contributions
+     * have equal keys.
+     *
+     * @param group 0 for what the application declared. Later: 1 for what only a policy added, 2 for what exists
+     *        only because something requires it
+     * @param position the position among the builder's declarations of the declaration that brought the instance
+     * @param plugin the plugin's id; {@code app} for a registration made by hand
+     * @param instance the instance's name; empty for the server-wide instance
+     * @param index the position of the contribution among those its instance declared, from 0
+     */
+    record TieKey(int group, int position, String plugin, String instance, int index) implements Comparable<TieKey> {
+        @Override
+        public int compareTo(TieKey other) {
+            int c = Integer.compare(group, other.group);
+            if (c == 0) {
+                c = Integer.compare(position, other.position);
+            }
+            if (c == 0) {
+                c = plugin.compareTo(other.plugin);
+            }
+            if (c == 0) {
+                c = instance.compareTo(other.instance);
+            }
+            if (c == 0) {
+                c = Integer.compare(index, other.index);
+            }
+            return c;
+        }
+    }
+
+    /** A plugin as it was added, or one registration made by hand. */
+    static final class Instance {
+        final TieKey key;
+        final String pluginId;
+        final String origin;
+        final String implementation;
+        final List<Contribution> contributions = new ArrayList<>();
+
+        Instance(TieKey key, String pluginId, String origin, String implementation) {
+            this.key = key;
+            this.pluginId = pluginId;
+            this.origin = origin;
+            this.implementation = implementation;
+        }
+    }
+
+    /** One interceptor an instance contributed, with everything the resolution finds out about it. */
+    static final class Contribution {
+        final String id;
+        final Instance instance;
+        final TieKey key;
+        final ServerInterceptor interceptor;
+        final BindingImpl binding;
+        /** The points whose hook the interceptor overrides, and the call wrapper if it wraps. */
+        Set<Point> points;
+        Participation participation;
+        /** The points where it takes part in some request: where it is a node of the order. */
+        final Set<Point> nodes = EnumSet.noneOf(Point.class);
+
+        Contribution(String id, Instance instance, ServerInterceptor interceptor, BindingImpl binding) {
+            this.id = id;
+            this.instance = instance;
+            var base = instance.key;
+            this.key = new TieKey(base.group, base.position, base.plugin, base.instance, instance.contributions.size());
+            this.interceptor = interceptor;
+            this.binding = binding;
+        }
+
+        boolean effective() {
+            return !nodes.isEmpty();
+        }
+
+        String describe() {
+            return id + "   " + instance.origin + ", " + interceptor.getClass().getName();
+        }
+    }
+
+    /**
+     * A rule as declared, with its id.
+     *
+     * @param point the point it was declared for, or null for a form that holds at every point
+     */
+    record Declared(String id, Contribution source, Point point, Rule rule) {}
+
+    /** What became of a declared rule. */
+    static final class RuleState {
+        final Declared declared;
+        RuleOutcome outcome = RuleOutcome.DROPPED;
+        String detail;
+        /** For each point it applies at, the targets there, and those of them the bands already order. */
+        final Map<Point, List<String>> targets = new EnumMap<>(Point.class);
+        final Map<Point, List<String>> implied = new EnumMap<>(Point.class);
+
+        RuleState(Declared declared) {
+            this.declared = declared;
+        }
+    }
+
+    /**
+     * "from runs before to", because of a rule.
+     *
+     * @param target the end that is not the rule's own contribution
+     */
+    record Edge(Contribution from, Contribution to, Contribution target, String ruleId) {}
+
+    private static final Comparator<Edge> EDGE_ORDER = Comparator.comparing((Edge e) -> e.from().key)
+            .thenComparing(e -> e.to().key)
+            .thenComparing(Edge::ruleId);
+
     /** The order of interceptors given to a configuration as a plain list: the order of the list. */
     static InterceptorOrder inListOrder(List<Service> services, List<ServerConfig.ScopedInterceptor> interceptors) {
         var hands = new ArrayList<Hand>();
@@ -68,84 +220,225 @@ final class Assembler {
                     null,
                     "ServerConfig (interceptor " + position + " of its list)",
                     scoped.interceptor(),
-                    binding));
+                    binding.close()));
         }
-        return order(services, hands);
+        return resolve(services, hands, List.of(), List.of()).order();
     }
 
     /**
-     * The order of the interceptors registered by hand: at each point, the ones that take part there, by band and
-     * within a band in the order they were registered.
+     * Resolves the order of everything that was declared. The lists may be in any order: positions are in the
+     * elements.
+     *
+     * @throws ServerAssemblyException if the declarations cannot be assembled
      */
-    static InterceptorOrder order(List<Service> services, List<Hand> hands) {
-        if (hands.isEmpty()) {
-            return InterceptorOrder.of(services, Map.of());
+    static Assembly resolve(List<Service> services, List<Hand> hands, List<PluginDecl> plugins, List<Waiver> waivers) {
+        var instances = instances(services, hands, plugins);
+        var contributions = new ArrayList<Contribution>();
+        for (var instance : instances) {
+            contributions.addAll(instance.contributions);
         }
-        Map<String, Hand> byId = new LinkedHashMap<>();
-        for (var hand : hands) {
-            var first = byId.putIfAbsent(hand.id(), hand);
-            if (first != null) {
-                throw new ServerAssemblyException("Cannot build server: 2 contributions have the id " + hand.id()
-                        + "\n  " + first.origin() + ", " + first.interceptor().getClass().getName()
-                        + "\n  " + hand.origin() + ", " + hand.interceptor().getClass().getName()
-                        + "\n  A contribution id names exactly one contribution. Give one of them another name.");
-            }
-        }
-        Map<Point, List<Node>> byPoint = new EnumMap<>(Point.class);
-        for (var hand : hands) {
-            var points = Point.of(hand.interceptor());
-            checkNamedPoints(hand, points);
-            var entry =
-                    new InterceptorOrder.Entry(hand.id(), hand.interceptor(), participation(services, hand, points));
-            for (var point : points) {
-                if (entry.participation().reaches(point)) {
-                    byPoint.computeIfAbsent(point, p -> new ArrayList<>()).add(new Node(hand, entry));
+        Map<String, Contribution> byId = uniqueIds(contributions);
+
+        for (var contribution : contributions) {
+            contribution.points = Point.of(contribution.interceptor);
+            checkNamedPoints(contribution);
+            contribution.participation = participation(services, contribution);
+            for (var point : contribution.points) {
+                if (contribution.participation.reaches(point)) {
+                    contribution.nodes.add(point);
                 }
             }
         }
-        Map<Point, List<InterceptorOrder.Entry>> ordered = new EnumMap<>(Point.class);
-        for (var atPoint : byPoint.entrySet()) {
-            var point = atPoint.getKey();
-            var nodes = atPoint.getValue();
-            // The sort is stable, and the nodes are in the order of registration.
-            nodes.sort(Comparator.comparing(node -> node.hand().binding().bandAt(point)));
-            var entries = new ArrayList<InterceptorOrder.Entry>(nodes.size());
-            for (var node : nodes) {
-                entries.add(node.entry());
+
+        Map<String, RuleState> rules = declaredRules(contributions);
+        applyWaivers(rules, waivers);
+        Map<Point, List<Edge>> edges = edges(rules, contributions, byId, instances);
+
+        Map<Point, List<Contribution>> ordered = new EnumMap<>(Point.class);
+        Map<Point, Map<Contribution, List<Edge>>> held = new EnumMap<>(Point.class);
+        Map<Point, List<InterceptorOrder.Entry>> entries = new EnumMap<>(Point.class);
+        for (var point : Point.values()) {
+            var nodes = new ArrayList<Contribution>();
+            for (var contribution : contributions) {
+                if (contribution.nodes.contains(point)) {
+                    nodes.add(contribution);
+                }
             }
-            ordered.put(point, entries);
+            if (nodes.isEmpty()) {
+                continue;
+            }
+            Map<Contribution, List<Edge>> out = new IdentityHashMap<>();
+            var order = sort(point, nodes, edges.getOrDefault(point, List.of()), rules, out, services);
+            ordered.put(point, order);
+            held.put(point, out);
+            var atPoint = new ArrayList<InterceptorOrder.Entry>(order.size());
+            for (var contribution : order) {
+                atPoint.add(new InterceptorOrder.Entry(contribution.id,
+                        contribution.interceptor,
+                        contribution.participation));
+            }
+            entries.put(point, atPoint);
         }
-        return InterceptorOrder.of(services, ordered);
+        return new Assembly(InterceptorOrder.of(services, entries),
+                new Report(instances, contributions, ordered, held, rules));
     }
 
-    private record Node(Hand hand, InterceptorOrder.Entry entry) {}
+    // ---- instances and contributions
 
-    private static void checkNamedPoints(Hand hand, Set<Point> points) {
-        for (var named : hand.binding().bandAt.entrySet()) {
-            var point = named.getKey();
-            if (!points.contains(point)) {
-                throw new ServerAssemblyException("Cannot build server: " + hand.id()
-                        + " names a point it does not take part in\n  " + hand.describe()
-                        + "\n  at(" + point + ", " + named.getValue() + "): the interceptor "
-                        + (point == Point.INTERCEPT_CALL
-                                ? "does not wrap calls (interceptCalls() is false)"
-                                : "does not override " + point.hookName())
-                        + "\n  It takes part in: " + (points.isEmpty() ? "no point" : points) + ".");
+    private static List<Instance> instances(List<Service> services, List<Hand> hands, List<PluginDecl> plugins) {
+        var instances = new ArrayList<Instance>();
+        for (var hand : hands) {
+            var instance = new Instance(new TieKey(0, hand.position(), "app", "", 0),
+                    "app",
+                    hand.origin(),
+                    hand.interceptor().getClass().getName());
+            instance.contributions.add(new Contribution(hand.id(), instance, hand.interceptor(), hand.binding()));
+            instances.add(instance);
+        }
+        var declared = new ArrayList<>(plugins);
+        declared.sort(Comparator.comparingInt(PluginDecl::position));
+        Map<String, Instance> byPluginId = new HashMap<>();
+        Map<Instance, ServerPlugin> pluginOf = new IdentityHashMap<>();
+        for (var plugin : declared) {
+            var descriptor = plugin.plugin().descriptor();
+            if (descriptor == null) {
+                throw new ServerAssemblyException("Cannot build server: a plugin has no descriptor\n  "
+                        + origin(plugin) + ", " + plugin.plugin().getClass().getName()
+                        + "\n  ServerPlugin.descriptor() returned null.");
+            }
+            var instance = new Instance(new TieKey(0, plugin.position(), descriptor.id(), "", 0),
+                    descriptor.id(),
+                    origin(plugin),
+                    plugin.plugin().getClass().getName());
+            var first = byPluginId.putIfAbsent(descriptor.id(), instance);
+            if (first != null) {
+                throw new ServerAssemblyException("Cannot build server: 2 plugins were added with the id "
+                        + descriptor.id() + "\n  " + first.origin + ", " + first.implementation + "\n  "
+                        + instance.origin + ", " + instance.implementation
+                        + "\n  A plugin is added once, and an id names one plugin. Remove one of the calls.");
+            }
+            pluginOf.put(instance, plugin.plugin());
+            instances.add(instance);
+        }
+        instances.sort(Comparator.comparing(instance -> instance.key));
+        PluginContext context = () -> services;
+        for (var instance : instances) {
+            var plugin = pluginOf.get(instance);
+            if (plugin != null) {
+                var collected = new Collected(instance);
+                plugin.assemble(context, collected);
+                collected.close();
             }
         }
+        return instances;
+    }
+
+    private static String origin(PluginDecl plugin) {
+        return "ServerBuilder.addPlugin (declaration " + plugin.position() + ")";
+    }
+
+    /** What a plugin declares while it assembles. */
+    private static final class Collected implements Contributions {
+        private final Instance instance;
+        private final Set<String> localIds = new HashSet<>();
+        private boolean closed;
+
+        Collected(Instance instance) {
+            this.instance = instance;
+        }
+
+        @Override
+        public InterceptorBinding interceptor(String localId, ServerInterceptor interceptor) {
+            if (closed) {
+                throw new IllegalStateException("Plugin " + instance.pluginId + " contributes while it assembles, "
+                        + "and not afterwards");
+            }
+            if (localId == null || !LOCAL_ID.matcher(localId).matches()) {
+                throw new ServerAssemblyException("Cannot build server: plugin " + instance.pluginId
+                        + " gave a contribution the local id '" + localId + "'\n  " + instance.origin + ", "
+                        + instance.implementation + "\n  A local id is made of letters, digits, '.', '_' and '-' "
+                        + "and starts with a letter or a digit.");
+            }
+            if (interceptor == null) {
+                throw new ServerAssemblyException("Cannot build server: plugin " + instance.pluginId
+                        + " contributed no interceptor as " + instance.pluginId + "/" + localId + "\n  "
+                        + instance.origin + ", " + instance.implementation);
+            }
+            if (!localIds.add(localId)) {
+                throw new ServerAssemblyException("Cannot build server: plugin " + instance.pluginId
+                        + " declared 2 contributions with the local id " + localId + "\n  " + instance.origin + ", "
+                        + instance.implementation
+                        + "\n  A local id names one contribution of a plugin.");
+            }
+            var binding = new BindingImpl();
+            instance.contributions.add(new Contribution(instance.pluginId + "/" + localId,
+                    instance,
+                    interceptor,
+                    binding));
+            return binding;
+        }
+
+        void close() {
+            closed = true;
+            for (var contribution : instance.contributions) {
+                contribution.binding.close();
+            }
+        }
+    }
+
+    private static Map<String, Contribution> uniqueIds(List<Contribution> contributions) {
+        Map<String, Contribution> byId = new HashMap<>();
+        for (var contribution : contributions) {
+            var first = byId.putIfAbsent(contribution.id, contribution);
+            if (first != null) {
+                throw new ServerAssemblyException("Cannot build server: 2 contributions have the id "
+                        + contribution.id + "\n  " + first.instance.origin + ", "
+                        + first.interceptor.getClass().getName() + "\n  " + contribution.instance.origin + ", "
+                        + contribution.interceptor.getClass().getName()
+                        + "\n  A contribution id names exactly one contribution. Give one of them another name.");
+            }
+        }
+        return byId;
+    }
+
+    private static void checkNamedPoints(Contribution contribution) {
+        var points = contribution.points;
+        for (var named : contribution.binding.bandAt.entrySet()) {
+            if (!points.contains(named.getKey())) {
+                throw notAPoint(contribution, named.getKey(), "at(" + named.getKey() + ", " + named.getValue() + ")");
+            }
+        }
+        for (var rule : contribution.binding.rules) {
+            if (rule.point() != null && !points.contains(rule.point())) {
+                throw notAPoint(contribution,
+                        rule.point(),
+                        "at(" + rule.point() + ", " + rule.rule().relation() + ":" + rule.rule().target() + ")");
+            }
+        }
+    }
+
+    private static ServerAssemblyException notAPoint(Contribution contribution, Point point, String said) {
+        return new ServerAssemblyException("Cannot build server: " + contribution.id
+                + " names a point it does not take part in\n  " + contribution.describe() + "\n  " + said
+                + ": the interceptor "
+                + (point == Point.INTERCEPT_CALL
+                        ? "does not wrap calls (interceptCalls() is false)"
+                        : "does not override " + point.hookName())
+                + "\n  It takes part in: " + (contribution.points.isEmpty() ? "no point" : contribution.points)
+                + ".");
     }
 
     /** The scope rule: which requests a binding takes part in. Each scope is asked once per hosted operation. */
-    private static Participation participation(List<Service> services, Hand hand, Set<Point> points) {
-        var binding = hand.binding();
+    private static Participation participation(List<Service> services, Contribution contribution) {
+        var binding = contribution.binding;
         if (!binding.scoped()) {
             return Participation.everywhere();
         }
         if (!binding.alsoBeforeRouting) {
-            for (var point : points) {
+            for (var point : contribution.points) {
                 if (point.beforeRouting()) {
-                    throw new ServerAssemblyException("Cannot build server: " + hand.id() + " is scoped and overrides "
-                            + point.hookName() + "\n  " + hand.describe()
+                    throw new ServerAssemblyException("Cannot build server: " + contribution.id
+                            + " is scoped and overrides " + point.hookName() + "\n  " + contribution.describe()
                             + "\n  readBeforeExecution and modifyBeforeRouting run for every request, before its "
                             + "operation is known, so a scope\n  cannot choose the requests they run for. Say "
                             + "alsoBeforeRouting() in the interceptor's placement to run them for\n  every request, "
@@ -163,6 +456,355 @@ final class Assembler {
         }
         return Participation.of(binding.alsoBeforeRouting, binding.alsoUnrouted, selected);
     }
+
+    // ---- rules
+
+    /** Every declared rule by its id. The same rule declared twice by one binding is one rule. */
+    private static Map<String, RuleState> declaredRules(List<Contribution> contributions) {
+        Map<String, RuleState> rules = new TreeMap<>();
+        for (var contribution : contributions) {
+            for (var placed : contribution.binding.rules) {
+                String id = "plugin:" + contribution.id + ":" + (placed.point() == null ? "*" : placed.point()) + ":"
+                        + placed.rule().relation() + ":" + placed.rule().target().id();
+                rules.putIfAbsent(id, new RuleState(new Declared(id, contribution, placed.point(), placed.rule())));
+            }
+        }
+        return rules;
+    }
+
+    /** Waivers are matched against the declared rules before anything is checked for those rules. */
+    private static void applyWaivers(Map<String, RuleState> rules, List<Waiver> waivers) {
+        var sorted = new ArrayList<>(waivers);
+        sorted.sort(Comparator.comparing(Waiver::ruleId).thenComparingInt(Waiver::call));
+        Waiver previous = null;
+        for (var waiver : sorted) {
+            if (previous != null && previous.ruleId().equals(waiver.ruleId())) {
+                throw new ServerAssemblyException("Cannot build server: a rule is waived twice\n  "
+                        + previous.describe() + "\n  " + waiver.describe() + "\n  Remove one of the calls.");
+            }
+            previous = waiver;
+            var rule = rules.get(waiver.ruleId());
+            if (rule == null) {
+                var message = new StringBuilder("Cannot build server: a waiver matches no declared rule\n  ")
+                        .append(waiver.describe())
+                        .append("\n  A waiver names one declared rule by its whole id, and a rule that changed has "
+                                + "another id. Remove the waiver,\n  or name one of the declared rules:");
+                if (rules.isEmpty()) {
+                    message.append(" there are none.");
+                }
+                for (var id : rules.keySet()) {
+                    message.append("\n    ").append(id);
+                }
+                throw new ServerAssemblyException(message.toString());
+            }
+            rule.outcome = RuleOutcome.WAIVED;
+            rule.detail = waiver.reason();
+        }
+    }
+
+    /** Turns the rules that are left into edges, point by point, and records what became of each. */
+    private static Map<Point, List<Edge>> edges(
+            Map<String, RuleState> rules,
+            List<Contribution> contributions,
+            Map<String, Contribution> byId,
+            List<Instance> instances
+    ) {
+        Map<Point, List<Edge>> edges = new EnumMap<>(Point.class);
+        for (var state : rules.values()) {
+            if (state.outcome == RuleOutcome.WAIVED) {
+                continue;
+            }
+            var declared = state.declared;
+            var source = declared.source();
+            if (!source.effective()) {
+                state.detail = source.id + " takes part in no request";
+                continue;
+            }
+            var targets = new ArrayList<Contribution>();
+            var target = declared.rule().target();
+            for (var candidate : contributions) {
+                if (candidate != source && candidate.effective()
+                        && (target.isContribution() ? candidate.id.equals(target.id())
+                                : candidate.instance.pluginId.equals(target.id()))) {
+                    targets.add(candidate);
+                }
+            }
+            if (declared.point() != null && !source.nodes.contains(declared.point())) {
+                // Its interceptor overrides the hook, but its scope leaves it no request to run in there.
+                state.detail = source.id + " takes part in no request at " + declared.point();
+                continue;
+            }
+            var points = declared.point() != null ? List.of(declared.point()) : List.copyOf(source.nodes);
+            for (var point : points) {
+                var atPoint = new ArrayList<Contribution>();
+                for (var candidate : targets) {
+                    if (candidate.nodes.contains(point)) {
+                        atPoint.add(candidate);
+                    }
+                }
+                if (atPoint.isEmpty()) {
+                    continue;
+                }
+                var names = new ArrayList<String>();
+                for (var candidate : atPoint) {
+                    names.add(candidate.id);
+                    edges.computeIfAbsent(point, p -> new ArrayList<>())
+                            .add(declared.rule().isBefore()
+                                    ? new Edge(source, candidate, candidate, declared.id())
+                                    : new Edge(candidate, source, candidate, declared.id()));
+                }
+                state.targets.put(point, names);
+                state.implied.put(point, new ArrayList<>());
+            }
+            if (!state.targets.isEmpty()) {
+                state.outcome = RuleOutcome.APPLIED;
+                continue;
+            }
+            String absent = absent(declared, targets, byId, instances);
+            if (declared.rule().isTolerant()) {
+                state.detail = absent;
+                continue;
+            }
+            String relation = declared.rule().isBefore() ? "before" : "after";
+            throw new ServerAssemblyException("Cannot build server: ordering rule with nothing to order against"
+                    + (declared.point() == null ? "" : " at " + declared.point()) + "\n  rule " + declared.id()
+                    + "\n    declared by " + source.describe() + "\n  " + absent + ".\n  Add what the rule names, "
+                    + "or declare the rule with " + relation + "IfPresent if the order only matters when it is "
+                    + "there,\n  or waive the rule by its id with ServerBuilder.waiveRule(id, reason).");
+        }
+        return edges;
+    }
+
+    /** Why a rule's target has nothing at the rule's point, or at any point of a rule for every point. */
+    private static String absent(
+            Declared declared,
+            List<Contribution> targets,
+            Map<String, Contribution> byId,
+            List<Instance> instances
+    ) {
+        var target = declared.rule().target();
+        String where = declared.point() != null
+                ? "at " + declared.point()
+                : "at any point where " + declared.source().id + " takes part";
+        if (target.isContribution()) {
+            var named = byId.get(target.id());
+            if (named == null) {
+                return "There is no contribution " + target.id();
+            }
+            if (named == declared.source()) {
+                return target.id() + " is the contribution that declared the rule, and a rule orders it against "
+                        + "others";
+            }
+            if (!named.effective()) {
+                return target.id() + " takes part in no request";
+            }
+            return target.id() + " does not take part " + where;
+        }
+        boolean added = false;
+        for (var instance : instances) {
+            added |= instance.pluginId.equals(target.id());
+        }
+        if (!added) {
+            return target.id().equals("app")
+                    ? "No interceptor was registered by hand"
+                    : "Plugin " + target.id() + " was not added";
+        }
+        if (targets.isEmpty()) {
+            return "Plugin " + target.id() + " has no other contribution that takes part in a request";
+        }
+        return "No contribution of plugin " + target.id() + " takes part " + where;
+    }
+
+    // ---- the order at one point
+
+    /**
+     * Sorts the nodes of a point: bands first, then inside each band the nodes all of whose predecessors are
+     * placed, smallest tie key first.
+     *
+     * @param nodes the contributions that take part at the point, in any order
+     * @param declaredEdges the edges of the rules that apply at the point, in any order
+     * @param out receives, for each node, the edges inside its band that leave it
+     */
+    static List<Contribution> sort(
+            Point point,
+            List<Contribution> nodes,
+            List<Edge> declaredEdges,
+            Map<String, RuleState> rules,
+            Map<Contribution, List<Edge>> out,
+            List<Service> services
+    ) {
+        var edges = new ArrayList<>(declaredEdges);
+        edges.sort(EDGE_ORDER);
+        Map<Contribution, int[]> waiting = new IdentityHashMap<>();
+        for (var node : nodes) {
+            out.put(node, new ArrayList<>());
+            waiting.put(node, new int[1]);
+        }
+        for (var edge : edges) {
+            var from = edge.from().binding.bandAt(point);
+            var to = edge.to().binding.bandAt(point);
+            int bands = from.compareTo(to);
+            if (bands > 0) {
+                throw new ServerAssemblyException("Cannot build server: ordering rule against a band at " + point
+                        + "\n  rule " + edge.ruleId() + "\n    needs " + edge.from().id + " before " + edge.to().id
+                        + "\n  but " + edge.from().id + " is in band " + from + " and " + edge.to().id
+                        + " is in band " + to + ", and " + to + " runs first.\n  Change one of the bands, or remove "
+                        + "or waive the rule.");
+            }
+            if (bands < 0) {
+                rules.get(edge.ruleId()).implied.get(point).add(edge.target().id);
+                continue;
+            }
+            out.get(edge.from()).add(edge);
+            waiting.get(edge.to())[0]++;
+        }
+        var result = new ArrayList<Contribution>(nodes.size());
+        Set<Contribution> placed = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (var band : Band.values()) {
+            var ready = new PriorityQueue<Contribution>(Comparator.comparing(node -> node.key));
+            int size = 0;
+            for (var node : nodes) {
+                if (node.binding.bandAt(point) == band) {
+                    size++;
+                    if (waiting.get(node)[0] == 0) {
+                        ready.add(node);
+                    }
+                }
+            }
+            int count = 0;
+            while (!ready.isEmpty()) {
+                var node = ready.poll();
+                result.add(node);
+                placed.add(node);
+                count++;
+                for (var edge : out.get(node)) {
+                    if (--waiting.get(edge.to())[0] == 0) {
+                        ready.add(edge.to());
+                    }
+                }
+            }
+            if (count != size) {
+                throw new ServerAssemblyException(cycle(point, band, nodes, out, placed, services));
+            }
+        }
+        return result;
+    }
+
+    /**
+     * A witness for a cycle among the nodes of a band that could not be placed. Not every one of them is on a
+     * cycle (one may only be downstream of a cycle), so: take them in tie-key order, and for the first that can
+     * reach itself, the shortest path back to it, breadth first, visiting each node's edges in the order of (tie
+     * key of the target, rule id). Every choice is by key or id, so the same declarations give the same message.
+     */
+    private static String cycle(
+            Point point,
+            Band band,
+            List<Contribution> nodes,
+            Map<Contribution, List<Edge>> out,
+            Set<Contribution> placed,
+            List<Service> services
+    ) {
+        var left = new ArrayList<Contribution>();
+        for (var node : nodes) {
+            if (node.binding.bandAt(point) == band && !placed.contains(node)) {
+                left.add(node);
+            }
+        }
+        left.sort(Comparator.comparing(node -> node.key));
+        Set<Contribution> unplaced = Collections.newSetFromMap(new IdentityHashMap<>());
+        unplaced.addAll(left);
+        for (var start : left) {
+            Map<Contribution, Edge> via = new IdentityHashMap<>();
+            var queue = new ArrayDeque<Contribution>();
+            queue.add(start);
+            Edge closing = null;
+            while (!queue.isEmpty() && closing == null) {
+                var at = queue.poll();
+                // Already in the order of (tie key of the target, rule id): all leave the same node.
+                for (var edge : out.get(at)) {
+                    if (!unplaced.contains(edge.to())) {
+                        continue;
+                    }
+                    if (edge.to() == start) {
+                        closing = edge;
+                        break;
+                    }
+                    if (via.putIfAbsent(edge.to(), edge) == null) {
+                        queue.add(edge.to());
+                    }
+                }
+            }
+            if (closing == null) {
+                continue;
+            }
+            var path = new ArrayDeque<Edge>();
+            path.addFirst(closing);
+            for (var at = closing.from(); at != start; at = via.get(at).from()) {
+                path.addFirst(via.get(at));
+            }
+            var message = new StringBuilder("Cannot build server: ordering cycle at " + point + " (band " + band
+                    + ")\n");
+            var members = new ArrayList<Contribution>();
+            for (var edge : path) {
+                members.add(edge.from());
+                message.append("  ")
+                        .append(edge.from().id)
+                        .append(" before ")
+                        .append(edge.to().id)
+                        .append('\n')
+                        .append("      rule ")
+                        .append(edge.ruleId())
+                        .append('\n');
+            }
+            message.append("  These rules cannot all hold in one order. The order the plugins were declared in is "
+                    + "only a\n  tie-break and cannot settle it. Remove one of the plugins, or waive one rule by its "
+                    + "id\n  with ServerBuilder.waiveRule(id, reason).");
+            if (!meet(point, members, services)) {
+                message.append("\n  No operation runs all of these (scopes:");
+                for (var member : members) {
+                    message.append(' ')
+                            .append(member.id)
+                            .append(": ")
+                            .append(Report.requests(member.participation))
+                            .append(';');
+                }
+                message.setLength(message.length() - 1);
+                message.append("); the server still needs one order per point.");
+            }
+            return message.toString();
+        }
+        throw new IllegalStateException("Nodes were left unplaced at " + point + " without a cycle");
+    }
+
+    /** Whether some request that reaches the point runs every one of the contributions. */
+    private static boolean meet(Point point, List<Contribution> members, List<Service> services) {
+        boolean beforeRouting = point.beforeRouting();
+        boolean unrouted = point.unrouted();
+        for (var member : members) {
+            beforeRouting &= member.participation.beforeRouting();
+            unrouted &= member.participation.unrouted();
+        }
+        if (beforeRouting || unrouted) {
+            return true;
+        }
+        if (!point.routed()) {
+            return false;
+        }
+        for (var service : services) {
+            for (var operation : service.getAllOperations()) {
+                boolean all = true;
+                for (var member : members) {
+                    all &= member.participation.routed(service, operation);
+                }
+                if (all) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // ---- things a server has one of
 
     /**
      * The one value among the offers for something a server has one of, or null if none was given. The same value
@@ -200,5 +842,14 @@ final class Assembler {
             }
         }
         return chosen == null ? null : chosen.value();
+    }
+
+    /** For the report's lists: the contributions in tie-key order by id. */
+    static Map<String, Contribution> inKeyOrder(List<Contribution> contributions) {
+        Map<String, Contribution> byId = new LinkedHashMap<>();
+        for (var contribution : contributions) {
+            byId.put(contribution.id, contribution);
+        }
+        return byId;
     }
 }

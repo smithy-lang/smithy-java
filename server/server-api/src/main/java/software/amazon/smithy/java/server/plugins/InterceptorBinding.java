@@ -10,6 +10,14 @@ package software.amazon.smithy.java.server.plugins;
  * in. An interceptor takes part in the points whose hook it overrides, and in {@link Point#INTERCEPT_CALL} if it
  * wraps calls; it is ordered separately at each of them, so one object can be early at one point and late at
  * another. Naming a point it does not take part in fails the build.
+ *
+ * <p>Inside a point, {@linkplain Band bands} come first, then the {@linkplain Rule rules}, and what they leave open
+ * is decided by the order of the declarations on the builder. Every rule has an id, made of who declared it, the
+ * point ({@code *} for the forms that hold at every point), the relation and the target, such as
+ * {@code plugin:example.integrity/digest:MODIFY_BEFORE_TRANSMIT:after?:example.compression}; the report lists
+ * them, and {@code ServerBuilder.waiveRule} removes one by its id.
+ *
+ * <p>A binding is written while the placement or the plugin's {@code assemble} runs, and is closed afterwards.
  */
 public interface InterceptorBinding {
 
@@ -38,4 +46,22 @@ public interface InterceptorBinding {
 
     /** The band at one point, in place of the one given with {@link #band(Band)}. */
     InterceptorBinding at(Point point, Band band);
+
+    /** Required rules at one point. See {@link Rule}. */
+    InterceptorBinding at(Point point, Rule... rules);
+
+    /**
+     * The interceptor runs before the target at every point where both take part. The target must have a
+     * contribution at one of those points at least, or the build fails.
+     */
+    InterceptorBinding before(Target target);
+
+    /** As {@link #before(Target)}, after the target. */
+    InterceptorBinding after(Target target);
+
+    /** As {@link #before(Target)}, and no rule, reported as dropped, if there is no such point. */
+    InterceptorBinding beforeIfPresent(Target target);
+
+    /** As {@link #after(Target)}, and no rule, reported as dropped, if there is no such point. */
+    InterceptorBinding afterIfPresent(Target target);
 }

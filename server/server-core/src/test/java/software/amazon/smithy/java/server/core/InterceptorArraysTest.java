@@ -20,6 +20,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.core.util.MethodOverrides;
 import software.amazon.smithy.java.server.Server;
@@ -36,10 +37,14 @@ import software.amazon.smithy.java.server.core.PipelineFixtures.Routed;
 import software.amazon.smithy.java.server.core.PipelineFixtures.WrapperOnly;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
+import software.amazon.smithy.java.server.plugins.Contributions;
 import software.amazon.smithy.java.server.plugins.InterceptorOrder;
 import software.amazon.smithy.java.server.plugins.OperationScope;
 import software.amazon.smithy.java.server.plugins.Participation;
+import software.amazon.smithy.java.server.plugins.PluginContext;
+import software.amazon.smithy.java.server.plugins.PluginDescriptor;
 import software.amazon.smithy.java.server.plugins.Point;
+import software.amazon.smithy.java.server.plugins.ServerPlugin;
 
 /**
  * The arrays a request executes are the arrays the pipeline had before interceptors were ordered per point: for
@@ -173,6 +178,51 @@ class InterceptorArraysTest {
             assertPlan(plan, expected);
         }
         assertWithoutOperation(pipeline.serverInterceptors, expected, expected);
+    }
+
+    @Test
+    void interceptorsContributedByPluginsWithoutBandsOrRulesGiveTheSameArraysAsByHand() {
+        var service = new MockService("Shop", "GetMenu", "CreateOrder");
+        List<ServerInterceptor> interceptors = List.of(
+                new Everything(),
+                new EarlyOnly(),
+                new InputOnly(),
+                new WrapperOnly(),
+                new ResponseOnly(),
+                new Everything());
+        // The first two by hand, the next three from one plugin, the last from another.
+        var pipeline = pipeline(Server.builder()
+                .addService(service)
+                .addInterceptor(interceptors.get(0))
+                .addInterceptor(interceptors.get(1))
+                .addPlugin(plugin("example.three", out -> {
+                    out.interceptor("input", interceptors.get(2));
+                    out.interceptor("wrapper", interceptors.get(3));
+                    out.interceptor("response", interceptors.get(4));
+                }))
+                .addPlugin(plugin("example.one", out -> out.interceptor("everything", interceptors.get(5)))));
+        var expected = Reference.of(interceptors);
+        for (var plan : pipeline.plans()) {
+            assertPlan(plan, expected);
+        }
+        assertWithoutOperation(pipeline.serverInterceptors, expected, expected);
+        // The elements are the interceptors themselves: nothing stands between the pipeline and them.
+        assertThat(pipeline.plans().get(0).interceptors.wrappers[1]).isSameAs(interceptors.get(3));
+    }
+
+    private static ServerPlugin plugin(String id, Consumer<Contributions> assemble) {
+        var descriptor = PluginDescriptor.builder(id).build();
+        return new ServerPlugin() {
+            @Override
+            public PluginDescriptor descriptor() {
+                return descriptor;
+            }
+
+            @Override
+            public void assemble(PluginContext context, Contributions out) {
+                assemble.accept(out);
+            }
+        };
     }
 
     @Test

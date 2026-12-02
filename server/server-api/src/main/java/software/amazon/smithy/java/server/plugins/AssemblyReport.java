@@ -1,0 +1,114 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package software.amazon.smithy.java.server.plugins;
+
+import java.util.List;
+
+/**
+ * What resolving a server decided, and why: the plugins, the order of the interceptors at each point with the
+ * reason each one follows its predecessor, the requests each interceptor takes part in, and what became of every
+ * declared rule. It tells a forced order (a band or a rule) from a tie-break, and never presents a tie-break as
+ * a rule.
+ */
+public interface AssemblyReport {
+
+    /**
+     * A plugin that was added, or one registration made by hand (plugin {@code app}).
+     *
+     * @param id the plugin's id
+     * @param origin the builder call, with its position among the declarations
+     * @param implementation the class of the plugin, or of the interceptor registered by hand
+     * @param contributions the full ids of what it contributed, in the order it declared them
+     */
+    record PluginReport(String id, String origin, String implementation, List<String> contributions) {
+        public PluginReport {
+            contributions = List.copyOf(contributions);
+        }
+    }
+
+    /**
+     * One interceptor in the order of a point.
+     *
+     * @param id the contribution's full id
+     * @param band its band at this point
+     * @param origin the builder call that brought it, with its position among the declarations
+     * @param participation the requests it takes part in
+     * @param why why it comes after the entry before it: a band, a rule or a tie-break; null for the first
+     */
+    record Placed(String id, Band band, String origin, Participation participation, String why) {}
+
+    /** What became of a declared rule. */
+    enum RuleOutcome {
+        /** It orders something at one point at least, or the bands already imply all of it. */
+        APPLIED,
+        /** It had nothing to order, and was tolerant of that or its own interceptor takes part nowhere. */
+        DROPPED,
+        /** The application removed it with {@code waiveRule}. */
+        WAIVED
+    }
+
+    /**
+     * A declared rule and what became of it.
+     *
+     * @param id the rule's id
+     * @param outcome what became of it
+     * @param detail why it was dropped, or the waiver's reason; null for an applied rule
+     * @param points for an applied rule, the points it applies at
+     */
+    record RuleReport(String id, RuleOutcome outcome, String detail, List<RuleAtPoint> points) {
+        public RuleReport {
+            points = List.copyOf(points);
+        }
+    }
+
+    /**
+     * A rule at one point.
+     *
+     * @param point the point
+     * @param targets the contributions it orders its own against there
+     * @param impliedByBands those of the targets that the bands order the same way already
+     */
+    record RuleAtPoint(Point point, List<String> targets, List<String> impliedByBands) {
+        public RuleAtPoint {
+            targets = List.copyOf(targets);
+            impliedByBands = List.copyOf(impliedByBands);
+        }
+    }
+
+    /** The plugins that were added and the registrations made by hand, in the order that breaks ties. */
+    List<PluginReport> plugins();
+
+    /** The interceptors at a point in the order they run, for the whole server. */
+    List<Placed> order(Point point);
+
+    /**
+     * The requests a contribution takes part in.
+     *
+     * @throws IllegalArgumentException if there is no such contribution
+     */
+    Participation participation(String contribution);
+
+    /** The contributions that take part in no request, each with the reason. They are in no order. */
+    List<String> ineffective();
+
+    /** Every declared rule, by id. */
+    List<RuleReport> rules();
+
+    /**
+     * Why {@code a} runs before {@code b} at a point: the bands, the rules on a path from one to the other, or
+     * {@code tie-break: declared 2nd and 5th}. If {@code b} runs first, it says so and why.
+     *
+     * @throws IllegalArgumentException if one of them does not take part at the point
+     */
+    String whyBefore(String a, String b, Point point);
+
+    /** A digest of every decision: equal inputs give an equal digest, on any machine. */
+    String digest();
+
+    /** All of the above as text. */
+    @Override
+    String toString();
+}

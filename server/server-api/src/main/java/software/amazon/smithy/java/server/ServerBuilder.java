@@ -27,9 +27,12 @@ import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
+import software.amazon.smithy.java.server.plugins.AssemblyReport;
 import software.amazon.smithy.java.server.plugins.InterceptorBinding;
 import software.amazon.smithy.java.server.plugins.OperationScope;
+import software.amazon.smithy.java.server.plugins.ResolvedServer;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
+import software.amazon.smithy.java.server.plugins.ServerPlugin;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -46,6 +49,8 @@ public final class ServerBuilder {
     /** How many declarations the builder has taken: the position of the last one, from 1. */
     private int declarations;
     private final List<Assembler.Hand> interceptors = new ArrayList<>();
+    private final List<Assembler.PluginDecl> plugins = new ArrayList<>();
+    private final List<Assembler.Waiver> waivers = new ArrayList<>();
     private final List<MetricsSink> metricsSinks = new ArrayList<>();
     private final List<Assembler.Offer<MetricsWriterFactory>> metricsFactories = new ArrayList<>();
     private final List<MetricKey> metricKeys = new ArrayList<>();
@@ -109,17 +114,42 @@ public final class ServerBuilder {
     }
 
     /**
-     * Adds an interceptor under a name, with a placement: the operations it runs for, and its band at the points
-     * it takes part in.
+     * Adds a plugin: everything it contributes, placed where the plugin says. Where the plugin says nothing, its
+     * contributions are ordered among the interceptors and the other plugins by the position of this call.
+     *
+     * <p>A plugin is added once; two plugins with one id fail when the server is built.
+     */
+    public ServerBuilder addPlugin(ServerPlugin plugin) {
+        plugins.add(new Assembler.PluginDecl(++declarations, Objects.requireNonNull(plugin, "plugin")));
+        return this;
+    }
+
+    /**
+     * Removes one ordering rule that a plugin or a placement declared, by the rule's id, as the report prints it:
+     * for when two libraries ship rules that contradict each other. It removes that rule and nothing else. The
+     * id holds the rule's whole definition, so a waiver does not match a rule that has changed, and a waiver that
+     * matches no declared rule fails when the server is built. The report shows the waiver with its reason.
+     */
+    public ServerBuilder waiveRule(String ruleId, String reason) {
+        waivers.add(new Assembler.Waiver(waivers.size() + 1,
+                Objects.requireNonNull(ruleId, "ruleId"),
+                Objects.requireNonNull(reason, "reason")));
+        return this;
+    }
+
+    /**
+     * Adds an interceptor under a name, with a placement: the operations it runs for, and its band and its rules
+     * at the points it takes part in.
      *
      * <pre>{@code
      * Server.builder()
      *         .addInterceptor("report", new Report(), b -> b.at(Point.READ_AFTER_EXECUTION, Band.LATE))
      *         .addInterceptor("admin", new AdminAudit(), b -> b.scope(OperationScope.service(ADMIN)).alsoUnrouted())
+     *         .addInterceptor("digest", new Digest(), b -> b.afterIfPresent(Target.plugin("example.compression")))
      * }</pre>
      *
-     * <p>The interceptor is the contribution {@code app/<name>}. Without a placement, interceptors run at every
-     * hook in the order they were added.
+     * <p>The interceptor is the contribution {@code app/<name>}, which a rule can name as its target. Without a
+     * placement, interceptors and plugins run at every hook in the order they were added to the builder.
      *
      * @param name a name no other interceptor of this server has: letters, digits, {@code .}, {@code _}, {@code -}
      */
@@ -145,7 +175,7 @@ public final class ServerBuilder {
                 name,
                 "ServerBuilder.addInterceptor (declaration " + position + ")",
                 interceptor,
-                binding));
+                binding.close()));
         return this;
     }
 
@@ -352,11 +382,13 @@ public final class ServerBuilder {
     }
 
     /**
-     * The configuration built so far, for engines that are created without {@link #build}.
+     * Resolves everything that was declared into one server, without creating it: the configuration, and a
+     * {@linkplain AssemblyReport report} of what was bound, in what order at each point, and why. Nothing is
+     * acquired, so this can be called for the report alone, and again for another server.
      *
      * @throws ServerAssemblyException if what was registered cannot be assembled into one server
      */
-    public ServerConfig toConfig() {
+    public ResolvedServer resolve() {
         if (services.isEmpty()) {
             throw new IllegalStateException("At least one service is required");
         }
@@ -387,9 +419,10 @@ public final class ServerBuilder {
                     scheme.getValue()));
         }
         var hosted = List.copyOf(services);
-        return new ServerConfig(
+        var assembly = Assembler.resolve(hosted, List.copyOf(interceptors), List.copyOf(plugins), List.copyOf(waivers));
+        var config = new ServerConfig(
                 hosted,
-                Assembler.order(hosted, interceptors),
+                assembly.order(),
                 metricsSinks,
                 metricKeys,
                 metricsFactory,
@@ -407,11 +440,43 @@ public final class ServerBuilder {
                 maxConcurrentRequests,
                 shutdownGracePeriod,
                 tls);
+        // What build() uses is what was given when the server was resolved.
+        var engineName = engine;
+        var engineProvider = provider;
+        return new ResolvedServer() {
+            @Override
+            public AssemblyReport report() {
+                return assembly.report();
+            }
+
+            @Override
+            public ServerConfig config() {
+                return config;
+            }
+
+            @Override
+            public Server build() {
+                return (engineProvider != null ? engineProvider : findProvider(engineName)).create(config);
+            }
+        };
     }
 
+    /**
+     * The configuration built so far, for engines that are created without {@link #build}.
+     *
+     * @throws ServerAssemblyException if what was registered cannot be assembled into one server
+     */
+    public ServerConfig toConfig() {
+        return resolve().config();
+    }
+
+    /**
+     * Builds the server.
+     *
+     * @throws ServerAssemblyException if what was registered cannot be assembled into one server
+     */
     public Server build() {
-        var config = toConfig();
-        return (provider != null ? provider : findProvider(engine)).create(config);
+        return resolve().build();
     }
 
     private static ServerProvider findProvider(String name) {
