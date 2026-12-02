@@ -249,6 +249,8 @@ final class Report implements AssemblyReport {
     static final class Names {
         private final HostedOperations hosted;
         private final Map<Service, String> services = new IdentityHashMap<>();
+        /** Each service's position among the hosted services, from 0. */
+        private final Map<Service, Integer> positions = new IdentityHashMap<>();
 
         Names(HostedOperations hosted) {
             this.hosted = hosted;
@@ -258,6 +260,7 @@ final class Report implements AssemblyReport {
             }
             int position = 0;
             for (var service : hosted.services()) {
+                positions.put(service, position);
                 position++;
                 String id = id(service);
                 services.put(service, count.get(id) > 1 ? id + " (service " + position + ")" : id);
@@ -381,19 +384,15 @@ final class Report implements AssemblyReport {
         try {
             var sha = MessageDigest.getInstance("SHA-256");
             sha.update(body.getBytes(StandardCharsets.UTF_8));
-            var services = names.hosted().services();
             for (var contribution : contributions) {
                 sha.update((byte) 0);
                 sha.update(contribution.id.getBytes(StandardCharsets.UTF_8));
                 for (var routed : contribution.participation.operations()) {
                     // The position of the service tells two hosted services with one shape id apart.
-                    int position = 0;
-                    while (services.get(position) != routed.service()) {
-                        position++;
-                    }
                     sha.update((byte) 1);
-                    sha.update((position + " " + names.services.get(routed.service()) + " "
-                            + routed.operation().getApiOperation().schema().id()).getBytes(StandardCharsets.UTF_8));
+                    sha.update((names.positions.get(routed.service()) + " " + names.services.get(routed.service())
+                            + " " + routed.operation().getApiOperation().schema().id())
+                            .getBytes(StandardCharsets.UTF_8));
                 }
             }
             return HexFormat.of().formatHex(sha.digest());
