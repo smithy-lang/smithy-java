@@ -101,6 +101,157 @@ The hooks, in order: `readBeforeExecution`, `modifyBeforeRouting`, *routing*, `r
 `modifyBeforeTransmit`, `readBeforeTransmit`, *transmit*, `readAfterTransmit`, `readAfterExecution`.
 See `ServerInterceptor` for what each may do and how errors move through them.
 
+These 19 hooks and the call wrapper are the 20 **points** of the pipeline (`Point`). An interceptor takes part in
+the points whose hook its class overrides, and in `INTERCEPT_CALL` if `interceptCalls()` is true. At every point
+interceptors run in one order for the whole server, also after the handler: nothing is reversed. At
+`INTERCEPT_CALL` the first is the outermost.
+
+Everything below is decided when the server is built. A request reads the same flat arrays whatever was used to
+arrange them, and costs what it costs with the same interceptors registered in that order by hand.
+
+### Scope
+
+A scope chooses the operations an interceptor runs for. `InterceptorScope` sees the operation; `OperationScope`
+also sees the service that hosts it, for a server with several services:
+
+```java
+.addInterceptor(new AdminAudit(), OperationScope.service(ShapeId.from("example#Admin")))
+.addInterceptor(new Idempotency(), OperationScope.whereTrait(IdempotentTrait.class))
+.addInterceptor(new OrderRules(), OperationScope.operations(ShapeId.from("example#CreateOrder")))
+```
+
+**A scoped interceptor runs only for requests routed to its operations.** Two kinds of hook run without an
+operation, and a scoped interceptor takes part in them only if its placement says so:
+
+- `readBeforeExecution` and `modifyBeforeRouting` run for every request, before its operation is known. A scoped
+  interceptor that overrides one of them **fails the build** unless it says `alsoBeforeRouting()`, which means
+  every request: it then sees the start of requests whose later hooks it is not part of.
+- The response and completion hooks (`readAfterSerialization` to `readAfterExecution`) of a request that was never
+  routed (no protocol claimed it, or it named no operation) run for a scoped interceptor only if it says
+  `alsoUnrouted()`.
+
+```java
+.addInterceptor("admin-audit", new AdminAudit(),
+        b -> b.scope(OperationScope.service(ADMIN)).alsoBeforeRouting().alsoUnrouted())
+```
+
+An interceptor is scoped by being given a scope other than `InterceptorScope.ALL` or `OperationScope.ALL`, even
+one that happens to select every operation. A class that overrides an early hook only to do nothing still
+overrides it.
+
+> This changed. A scope used to apply to routed hooks only: every interceptor ran its two early hooks for every
+> request and its completion hooks for every unrouted request, so an interceptor scoped to one service ran on
+> another service's traffic. A scoped interceptor that relied on that says `alsoBeforeRouting()` or
+> `alsoUnrouted()` now; one that overrides an early hook and says nothing is refused when the server is built.
+
+### Placement: bands and rules
+
+Without a placement, interceptors and plugins run at every point in the order they were added to the builder.
+`addInterceptor(name, interceptor, placement)` gives an interceptor a name and says where it goes. It is ordered
+separately at each point it takes part in, so one object can be early at one point and late at another:
+
+```java
+Server.builder()
+        .addService(service)
+        .addInterceptor("report", new Report(),                       // the contribution app/report
+                b -> b.at(Point.READ_AFTER_EXECUTION, Band.LATE))
+        .addInterceptor("trace", new TraceScope(tracer), b -> b
+                .at(Point.READ_BEFORE_EXECUTION, Band.EARLY)
+                .at(Point.READ_AFTER_EXECUTION, Rule.afterIfPresent(Target.plugin("example.audit"))))
+        .addInterceptor("digest", new Digest(),
+                b -> b.after(Target.plugin("example.compression")))   // at every point where both take part
+```
+
+Inside a point the order is decided by three things, in this order:
+
+1. **Bands.** `Band.EARLY`, `NORMAL` (the default), `LATE` are hard partitions: everything early runs before
+   everything normal, which runs before everything late. A band says where an interceptor belongs without naming
+   anyone. `LATE` is not a promise to be last: two late interceptors are ordered like any two.
+2. **Rules.** `Rule.before(target)` and `Rule.after(target)`: the interceptor runs somewhere before (after) every
+   contribution of the target at that point; it is not adjacency. `Target.plugin(id)` is every contribution of a
+   plugin, `Target.contribution("example.audit/capture")` exactly one; interceptors registered by hand are
+   contributions of the plugin `app` (`app/report`, or `app/interceptor-N` for the N-th declaration on the
+   builder when no name was given). The strict forms fail the build if the target has nothing at the point, so
+   that a misspelled id is not ignored; `beforeIfPresent` and `afterIfPresent` are dropped instead, and the report
+   lists them. `b.before(target)` and its siblings on the binding declare the rule at every point where both
+   take part.
+3. **The tie key.** What bands and rules leave open is decided by the position of the declaration on the builder
+   (`addService`, `addInterceptor`, `addPlugin`, `addAuthenticator`, `authorizer`, `metricsFactory` and
+   `addMetricsSink` each take one position), then by the order a plugin declared its contributions in. The
+   classpath never decides anything. The sort takes the first interceptor whose rules are satisfied, so a rule
+   can move a third one: declared A, B, C with "C before A" runs B, C, A.
+
+Every rule is required. What cannot hold fails the build, with a message that names the contributions and the
+rules:
+
+```text
+Cannot build server: ordering cycle at READ_AFTER_AUTHENTICATION (band NORMAL)
+  example.audit/capture before example.tenant/context
+      rule plugin:example.audit/capture:READ_AFTER_AUTHENTICATION:before:example.tenant
+  example.tenant/context before example.audit/capture
+      rule plugin:example.tenant/context:READ_AFTER_AUTHENTICATION:before:example.audit
+  These rules cannot all hold in one order. The order the plugins were declared in is only a
+  tie-break and cannot settle it. Remove one of the plugins, or waive one rule by its id
+  with ServerBuilder.waiveRule(id, reason).
+```
+
+A rule against a band (an early interceptor that must run after a normal one) is an error too, and so is naming a
+point the interceptor does not take part in. When two libraries ship rules that contradict each other,
+`waiveRule(ruleId, reason)` removes one rule by the id the message and the report print. The id holds the rule's
+whole definition, so a waiver does not match a rule that has changed, and a waiver that matches nothing fails
+the build.
+
+### Plugins
+
+A `ServerPlugin` is a named unit that contributes interceptors with their placements, so that an application adds
+one line and the plugin says where its parts go:
+
+```java
+public final class AuditPlugin implements ServerPlugin {
+    private static final PluginDescriptor DESCRIPTOR = PluginDescriptor.builder("example.audit").build();
+
+    @Override public PluginDescriptor descriptor() { return DESCRIPTOR; }
+
+    @Override public void assemble(PluginContext context, Contributions out) {
+        out.interceptor("capture", new AuditCapture())                 // the contribution example.audit/capture
+                .at(Point.READ_AFTER_AUTHENTICATION, Band.EARLY);
+        out.interceptor("write", new AuditWrite()).band(Band.LATE);
+    }
+}
+
+Server.builder().addService(service).addPlugin(new AuditPlugin())
+```
+
+A plugin never touches the builder: it declares, and the server orders what all plugins and the application
+declared together. `assemble` runs each time a server is resolved and must construct what it contributes anew, so
+that two servers built from one builder share nothing of the plugin's. A plugin is given to the builder with
+`addPlugin`, once; nothing is discovered on the classpath.
+
+### Seeing what was decided
+
+`ServerBuilder.resolve()` resolves the declarations without creating the server and returns the configuration
+(`config()`), the server (`build()`), and a report. It acquires nothing, so a test can call it for the report
+alone:
+
+```java
+var resolved = Server.builder().addService(service).addPlugin(new AuditPlugin()).addPlugin(new TracePlugin()).resolve();
+AssemblyReport report = resolved.report();
+
+report.order(Point.READ_AFTER_EXECUTION);       // each entry: id, band, the call that declared it, and why it
+                                                // follows the entry before it
+report.whyBefore("example.audit/write", "example.trace/scope", Point.READ_AFTER_EXECUTION);
+                                                // "rule plugin:example.trace/scope:READ_AFTER_EXECUTION:after?:example.audit",
+                                                // "band: ... is in NORMAL and ... is in LATE", or "tie-break: declared 2nd and 3rd"
+report.participation("example.audit/capture");  // the requests it takes part in
+report.rules();                                 // each declared rule: applied where, dropped why, or waived
+report.digest();                                // equal declarations give an equal digest, on any machine
+System.out.println(report);                     // all of it as text
+```
+
+The report tells a forced order (a band or a rule) from a tie-break and never presents a tie-break as a rule. A
+test can pin the decisions of a whole server by asserting the digest or comparing the text with a recorded file.
+`toConfig()` is `resolve().config()` and `build()` is `resolve().build()`.
+
 
 ## Metrics
 
@@ -289,6 +440,18 @@ The API is the `metrics` module, which depends on nothing but the JDK.
 Operations whose model gives them an auth scheme are authenticated before their input is parsed. Register an
 `Authenticator` per scheme with `addAuthenticator(...)`. If an operation requires a scheme that has no
 authenticator, `build()` fails; call `disableAuthentication()` to serve such a service without authentication.
+
+A scheme has one authenticator, and a server has one authorizer (`authorizer(...)`) and at most one metrics
+factory (`metricsFactory(...)`). Giving the same object again changes nothing; **a second, different one fails
+the build**, naming both calls, where it used to replace the first in silence. `authorizer(null)` still means
+none, and after an authorizer was given it is an error too: nothing on the builder takes a value back.
+
+```text
+Cannot build server: 2 different authorizers were given
+  app/authorizer-2   ServerBuilder.authorizer (declaration 2), com.example.RoleAuthorizer
+  app/authorizer-5   ServerBuilder.authorizer (declaration 5), com.example.TenantAuthorizer
+  A server has one authorizer, and a second call does not replace the first. Remove one of the calls.
+```
 
 ## Limits and timeouts
 
