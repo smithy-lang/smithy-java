@@ -20,6 +20,7 @@ import smithy.protocoltests.rpcv2Cbor.model.GreetingWithErrorsOutput;
 import smithy.protocoltests.rpcv2Cbor.model.SimpleScalarPropertiesInput;
 import smithy.protocoltests.rpcv2Cbor.model.SimpleScalarPropertiesOutput;
 import software.amazon.smithy.java.cbor.Rpcv2CborCodec;
+import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.io.datastream.DataStream;
@@ -30,6 +31,14 @@ import software.amazon.smithy.java.metrics.acmeshaped.AcmeWriter;
 import software.amazon.smithy.java.metrics.acmeshaped.SummingAcmeMetrics;
 import software.amazon.smithy.java.server.ServerBuilder;
 import software.amazon.smithy.java.server.core.InProcessExchange;
+import software.amazon.smithy.java.server.interceptors.CompletionHook;
+import software.amazon.smithy.java.server.interceptors.InputHook;
+import software.amazon.smithy.java.server.interceptors.InterceptorScope;
+import software.amazon.smithy.java.server.interceptors.NextCall;
+import software.amazon.smithy.java.server.interceptors.OperationRequestHook;
+import software.amazon.smithy.java.server.interceptors.RequestHook;
+import software.amazon.smithy.java.server.interceptors.ResponseHook;
+import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
 
 /**
  * Not a test of behaviour: prints how many bytes one request allocates on its way through the pipeline over the
@@ -61,7 +70,19 @@ class RequestAllocationProbe {
         long withFactory = measure(b -> b.metricsFactory(NoopWriter::new), false);
         long withAcmeShapedFactory =
                 measure(b -> b.metricsFactory(AcmeWriter.factory(new SummingAcmeMetrics.Factory())), false);
+        var called = InterceptorScope.forOperations("SimpleScalarProperties");
+        var notCalled = InterceptorScope.forOperations("GreetingWithErrors");
+        long withInterceptors = measure(b -> b.interceptors(new Edges(), new Middle(), new Wrapper()), false);
+        long withScoped = measure(b -> b.addInterceptor(new RoutedEdges(), notCalled)
+                .addInterceptor(new RoutedEdges(), called)
+                .addInterceptor(new Middle(), called)
+                .addInterceptor(new Middle(), notCalled)
+                .addInterceptor(new Wrapper(), called)
+                .addInterceptor(new Wrapper(), notCalled), false);
         System.out.println("PROBE without a metrics sink: " + without + " bytes/request");
+        System.out.println("PROBE without a sink, three interceptors: " + withInterceptors + " bytes/request");
+        System.out.println("PROBE without a sink, three scoped interceptors and three for another operation: "
+                + withScoped + " bytes/request");
         System.out.println("PROBE without a sink, with a request timeout: " + withTimeout + " bytes/request");
         System.out
                 .println("PROBE without a sink, handler reads the request id: " + withoutReadingId + " bytes/request");
@@ -72,6 +93,51 @@ class RequestAllocationProbe {
                 + withAcmeShapedFactory + " bytes/request");
         assertThat(without).isLessThan(with);
         assertThat(withTimeout).isEqualTo(without);
+    }
+
+    /** Reads the request before anything is known about it, and the completion. */
+    private static final class Edges implements ServerInterceptor {
+        @Override
+        public void readBeforeExecution(RequestHook<?> hook) {}
+
+        @Override
+        public void readAfterExecution(CompletionHook hook) {}
+    }
+
+    /** The same from routing on, for a scope. */
+    private static final class RoutedEdges implements ServerInterceptor {
+        @Override
+        public void readAfterRouting(OperationRequestHook<?, ?, ?> hook) {}
+
+        @Override
+        public void readAfterExecution(CompletionHook hook) {}
+    }
+
+    /** Reads the input and replaces the response with itself. */
+    private static final class Middle implements ServerInterceptor {
+        @Override
+        public void readAfterDeserialization(InputHook<?, ?, ?> hook) {}
+
+        @Override
+        public <ResponseT> ResponseT modifyBeforeTransmit(ResponseHook<?, ?, ?, ResponseT> hook) {
+            return hook.response();
+        }
+    }
+
+    /** Wraps the handler. */
+    private static final class Wrapper implements ServerInterceptor {
+        @Override
+        public boolean interceptCalls() {
+            return true;
+        }
+
+        @Override
+        public <I extends SerializableStruct, O extends SerializableStruct> O interceptCall(
+                InputHook<I, O, ?> hook,
+                NextCall<I, O> next
+        ) {
+            return next.proceed(hook.input());
+        }
     }
 
     /** A factory's writer that keeps nothing, so that what is measured is what the server adds around it. */
