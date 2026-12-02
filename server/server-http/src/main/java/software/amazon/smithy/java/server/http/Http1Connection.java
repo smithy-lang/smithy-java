@@ -23,6 +23,7 @@ import software.amazon.smithy.java.http.api.ModifiableHttpHeaders;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.ConnectionInfo;
+import software.amazon.smithy.java.server.core.BodyGrowth;
 import software.amazon.smithy.java.server.core.ServerExchange;
 import software.amazon.smithy.java.server.core.ServerHttpException;
 
@@ -270,7 +271,12 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
                     pos = 0;
                     limit = buffered;
                 } else {
-                    in = Arrays.copyOf(in, Math.min(in.length * 2, server.maxHeaderBytes + 4));
+                    // In long: a header limit near the largest int must not wrap.
+                    in = Arrays.copyOf(
+                            in,
+                            (int) Math.min(
+                                    in.length * 2L,
+                                    Math.min(server.maxHeaderBytes + 4L, BodyGrowth.MAX_BUFFERED)));
                 }
             }
             int n;
@@ -299,7 +305,7 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
 
     /** 414 if the request line alone is over the limit, 431 if the headers took it over. */
     private int tooLarge(int headStart) {
-        int end = Math.min(limit, headStart + server.maxHeaderBytes);
+        int end = (int) Math.min(limit, (long) headStart + server.maxHeaderBytes);
         return indexOf((byte) '\n', headStart, end) < 0 ? 414 : 431;
     }
 
@@ -717,24 +723,28 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
     }
 
     private ByteBuffer readFixedBody(long maxBytes) throws IOException {
-        if (contentLength > maxBytes) {
+        // Compared as a long, with what an array can hold: only then is the length narrowed.
+        if (contentLength > BodyGrowth.limit(maxBytes)) {
             // The limit is checked before anything is read. The unread body is dealt with when the exchange ends.
             throw new ServerHttpException(413, "Request body too large");
         }
         int length = (int) contentLength;
-        // The array belongs to the request. A large declared length is not trusted until the bytes arrive.
-        byte[] body = new byte[Math.min(length, PREALLOCATION_CAP)];
         int buffered = Math.min(bodyLimit - bodyPos, length);
-        if (buffered > body.length) {
-            body = new byte[length];
+        // The array belongs to the request. A large declared length is not trusted until the bytes arrive: the
+        // first array is small, and later ones are sized from what has been received.
+        int first = Math.min(length, PREALLOCATION_CAP);
+        if (buffered > first) {
+            // More than that is already here, in an input buffer that a large head has grown.
+            first = buffered == length ? length : BodyGrowth.next(buffered, length);
         }
+        byte[] body = new byte[first];
         System.arraycopy(bodyBuf, bodyPos, body, 0, buffered);
         bodyPos += buffered;
         int filled = buffered;
         if (filled < length) {
             while (filled < length) {
                 if (filled == body.length) {
-                    body = Arrays.copyOf(body, (int) Math.min(length, body.length * 2L));
+                    body = Arrays.copyOf(body, BodyGrowth.next(filled, length));
                 }
                 int n = read(body, filled, body.length - filled, TimedIo.READING, bodySince());
                 if (n < 0) {
@@ -749,18 +759,22 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
     }
 
     private ByteBuffer readChunkedBody(long maxBytes) throws IOException {
-        byte[] body = new byte[1024];
+        int limit = BodyGrowth.limit(maxBytes);
+        // The array may be one byte longer than the limit, so that a body over the limit is found by reading
+        // that byte, and a body of exactly the limit by reading its end.
+        long cap = limit + 1L;
+        byte[] body = new byte[(int) Math.min(1024, cap)];
         int filled = 0;
         while (true) {
             if (filled == body.length) {
-                body = Arrays.copyOf(body, body.length * 2);
+                body = Arrays.copyOf(body, BodyGrowth.grow(body.length, filled + 1L, cap));
             }
             int n = readBodyBytes(body, filled, body.length - filled);
             if (n < 0) {
                 break;
             }
             filled += n;
-            if (filled > maxBytes) {
+            if (filled > limit) {
                 throw new ServerHttpException(413, "Request body too large");
             }
         }

@@ -23,6 +23,7 @@ import software.amazon.smithy.java.http.hpack.HpackDecoder;
 import software.amazon.smithy.java.http.hpack.HpackEncoder;
 import software.amazon.smithy.java.io.ByteBufferOutputStream;
 import software.amazon.smithy.java.logging.InternalLogger;
+import software.amazon.smithy.java.server.core.BodyGrowth;
 
 /**
  * One HTTP/2 connection.
@@ -466,13 +467,15 @@ final class Http2Connection {
 
     private void appendHeaderBlock(int offset, int length) throws ConnectionError {
         // A header block is bounded however many frames it is spread over.
-        if (headerBlockLength + length > server.maxHeaderBytes) {
+        // In long: a header limit near the largest int must not wrap.
+        long needed = (long) headerBlockLength + length;
+        if (needed > Math.min(server.maxHeaderBytes, BodyGrowth.MAX_BUFFERED)) {
             throw new ConnectionError(ENHANCE_YOUR_CALM, "Header block too large");
         }
-        if (headerBlock == null || headerBlock.length < headerBlockLength + length) {
+        if (headerBlock == null || headerBlock.length < needed) {
             headerBlock = Arrays.copyOf(
                     headerBlock == null ? new byte[0] : headerBlock,
-                    Math.max(1024, (headerBlockLength + length) * 2));
+                    (int) Math.min(BodyGrowth.MAX_BUFFERED, Math.max(1024, needed * 2)));
         }
         System.arraycopy(in, offset, headerBlock, headerBlockLength, length);
         headerBlockLength += length;

@@ -489,4 +489,114 @@ class NettyServerTest {
             assertThat(response.body()).hasSize(length).isEqualTo("r".repeat(length));
         }
     }
+
+    private void startWithBodyLimit(ExchangeHandler handler, long maxBodyBytes) throws IOException {
+        var config = new ServerConfig(
+                List.of(),
+                List.of(),
+                List.of(),
+                List.of(),
+                true,
+                null,
+                Set.of(),
+                List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)),
+                maxBodyBytes,
+                1024,
+                Duration.ofSeconds(60),
+                Duration.ofSeconds(30),
+                null,
+                100,
+                0,
+                Duration.ofSeconds(2),
+                null);
+        server = new NettyServer(config, handler);
+        server.start();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        socket.setSoTimeout(10_000);
+    }
+
+    /** Answers with the body's length and a checksum. */
+    private static final ExchangeHandler MEASURES_THE_BODY = exchange -> {
+        var body = exchange.readBody(Long.MAX_VALUE);
+        var crc = new java.util.zip.CRC32();
+        int length = body.remaining();
+        crc.update(body);
+        exchange.respond(200, TEXT, ByteBuffer.wrap((length + ":" + crc.getValue()).getBytes(StandardCharsets.UTF_8)));
+    };
+
+    private static String measured(byte[] body) {
+        var crc = new java.util.zip.CRC32();
+        crc.update(body);
+        return body.length + ":" + crc.getValue();
+    }
+
+    private static byte[] pattern(int length) {
+        byte[] bytes = new byte[length];
+        for (int i = 0; i < length; i++) {
+            bytes[i] = (byte) ('a' + i % 23);
+        }
+        return bytes;
+    }
+
+    @Test
+    void readsBodiesOnBothSidesOfEveryGrowthStep() throws Exception {
+        startWithBodyLimit(MEASURES_THE_BODY, 16 * 1024 * 1024);
+        // The first array is 64 KB; it grows to 256 KB, 1 MB and then the length, or to the length at once when
+        // that is less than a quarter more.
+        int[] lengths = {
+                0,
+                1,
+                64 * 1024,
+                64 * 1024 + 1,
+                256 * 1024,
+                256 * 1024 + 1,
+                320 * 1024 - 1,
+                1024 * 1024 + 12,
+                3_000_000};
+        for (int length : lengths) {
+            byte[] body = pattern(length);
+            send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: " + length + "\r\n\r\n");
+            socket.getOutputStream().write(body);
+            socket.getOutputStream().flush();
+            var response = read();
+            assertThat(response.status()).isEqualTo(200);
+            assertThat(response.body()).as("length " + length).isEqualTo(measured(body));
+        }
+    }
+
+    @Test
+    void readsChunkedBodiesThatGrowByDoubling() throws Exception {
+        startWithBodyLimit(MEASURES_THE_BODY, 16 * 1024 * 1024);
+        for (int length : new int[] {1, 70_000, 300_000}) {
+            byte[] body = pattern(length);
+            send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n");
+            var out = socket.getOutputStream();
+            for (int at = 0; at < length;) {
+                int n = Math.min(4000, length - at);
+                out.write((Integer.toHexString(n) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                out.write(body, at, n);
+                out.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+                at += n;
+            }
+            out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            var response = read();
+            assertThat(response.status()).isEqualTo(200);
+            assertThat(response.body()).as("length " + length).isEqualTo(measured(body));
+        }
+    }
+
+    /** With a limit above what an array holds, a longer declared length used to be narrowed unchecked. */
+    @Test
+    void aDeclaredLengthThatNoArrayCanHoldIsRefusedWhateverTheLimit() throws Exception {
+        for (String length : new String[] {"4294967296", "2147483648", "2147483640"}) {
+            if (server != null) {
+                stop();
+            }
+            startWithBodyLimit(MEASURES_THE_BODY, Long.MAX_VALUE);
+            send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: " + length + "\r\n\r\n");
+            assertThat(read().status()).as("Content-Length " + length).isEqualTo(413);
+        }
+    }
 }

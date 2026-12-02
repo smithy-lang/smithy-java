@@ -38,6 +38,7 @@ import software.amazon.smithy.java.http.hpack.HpackEncoder;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.core.ExchangeHandler;
+import software.amazon.smithy.java.server.core.ServerHttpException;
 
 /**
  * HTTP/2 at the level of frames, over plaintext with prior knowledge: flow control, isolation between streams,
@@ -841,5 +842,30 @@ class Http2ConnectionTest {
         }
         // The server gave the deaf peer up: for the frames it would not take, or for sending too many.
         assertThat(closed).isTrue();
+    }
+
+    @Test
+    void aDeclaredLengthThatNoArrayCanHoldIsRefusedWhateverTheLimit() throws Exception {
+        start(exchange -> {
+            int status = 200;
+            try {
+                exchange.readBody(Long.MAX_VALUE);
+            } catch (ServerHttpException e) {
+                status = e.statusCode();
+            }
+            exchange.respond(status, TEXT, ByteBuffer.allocate(0));
+        });
+        var client = new Client(true);
+        int stream = 1;
+        for (String length : new String[] {"4294967296", "2147483648", "2147483640"}) {
+            client.post(stream, false, "content-length", length);
+            client.data(stream, false, "the first bytes".getBytes(StandardCharsets.UTF_8));
+            assertThat(client.response(stream)).as("content-length " + length).isEqualTo("413 ");
+            stream += 2;
+        }
+        // A length an array can hold is still read.
+        client.post(stream, false, "content-length", "5");
+        client.data(stream, true, "hello".getBytes(StandardCharsets.UTF_8));
+        assertThat(client.response(stream)).isEqualTo("200 ");
     }
 }

@@ -8,11 +8,13 @@ package software.amazon.smithy.java.server.http;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.sun.management.ThreadMXBean;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -776,5 +778,187 @@ class Http1ConnectionTest {
             assertThat(response.status()).isEqualTo(200);
             assertThat(response.body()).hasSize(length).isEqualTo("r".repeat(length));
         }
+    }
+
+    /** Bytes that differ from one position to the next, so a misplaced copy shows. */
+    private static byte[] pattern(int length) {
+        byte[] bytes = new byte[length];
+        for (int i = 0; i < length; i++) {
+            bytes[i] = (byte) ('a' + i % 23);
+        }
+        return bytes;
+    }
+
+    /** Reads a body under a limit the test chooses and answers with its length and a checksum, or the status. */
+    private static ExchangeHandler measuresTheBody(long maxBytes) {
+        return exchange -> {
+            String answer;
+            int status = 200;
+            try {
+                var body = exchange.readBody(maxBytes);
+                var crc = new java.util.zip.CRC32();
+                int length = body.remaining();
+                crc.update(body);
+                answer = length + ":" + crc.getValue();
+            } catch (ServerHttpException e) {
+                status = e.statusCode();
+                answer = "";
+            }
+            exchange.respond(status, TEXT, ByteBuffer.wrap(answer.getBytes(StandardCharsets.UTF_8)));
+        };
+    }
+
+    private static String measured(byte[] body) {
+        var crc = new java.util.zip.CRC32();
+        crc.update(body);
+        return body.length + ":" + crc.getValue();
+    }
+
+    @Test
+    void readsBodiesOnBothSidesOfEveryGrowthStep() throws Exception {
+        start(measuresTheBody(16 * 1024 * 1024));
+        // The first array is 64 KB; it grows to 256 KB, 1 MB and then the length, or to the length at once when
+        // that is less than a quarter more.
+        int[] lengths = {
+                0,
+                1,
+                64 * 1024 - 1,
+                64 * 1024,
+                64 * 1024 + 1,
+                256 * 1024,
+                256 * 1024 + 1,
+                320 * 1024 - 1,
+                320 * 1024,
+                1024 * 1024 + 12,
+                3_000_000};
+        for (int length : lengths) {
+            byte[] body = pattern(length);
+            send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: " + length + "\r\n\r\n");
+            socket.getOutputStream().write(body);
+            socket.getOutputStream().flush();
+            var response = read();
+            assertThat(response.status()).isEqualTo(200);
+            assertThat(response.body()).as("length " + length).isEqualTo(measured(body));
+        }
+    }
+
+    @Test
+    void readsChunkedBodiesOnBothSidesOfEveryGrowthStep() throws Exception {
+        start(measuresTheBody(16 * 1024 * 1024));
+        for (int length : new int[] {0, 1, 1023, 1024, 1025, 70_000, 300_000}) {
+            byte[] body = pattern(length);
+            send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n");
+            var out = socket.getOutputStream();
+            for (int at = 0; at < length;) {
+                int n = Math.min(4000, length - at);
+                out.write((Integer.toHexString(n) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                out.write(body, at, n);
+                out.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+                at += n;
+            }
+            out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            var response = read();
+            assertThat(response.status()).isEqualTo(200);
+            assertThat(response.body()).as("length " + length).isEqualTo(measured(body));
+        }
+    }
+
+    @Test
+    void aChunkedBodyOfExactlyTheLimitIsReadAndOneByteMoreIsRefused() throws Exception {
+        start(measuresTheBody(10));
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n6\r\nefghij\r\n0\r\n\r\n");
+        var exact = read();
+        assertThat(exact.status()).isEqualTo(200);
+        assertThat(exact.body()).isEqualTo(measured("abcdefghij".getBytes(StandardCharsets.UTF_8)));
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n7\r\nefghijk\r\n0\r\n\r\n");
+        assertThat(read().status()).isEqualTo(413);
+    }
+
+    @Test
+    void aChunkedBodyIsRefusedByALimitOfNothing() throws Exception {
+        start(measuresTheBody(0));
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        assertThat(read().body()).isEqualTo("0:0");
+        send("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n");
+        assertThat(read().status()).isEqualTo(413);
+    }
+
+    /**
+     * A length that does not fit an {@code int} used to be narrowed after a check against a limit that may be
+     * any {@code long}: 4 GiB became an empty body, with its bytes left on the connection as the next request.
+     */
+    @Test
+    void aDeclaredLengthThatNoArrayCanHoldIsRefusedWhateverTheLimit() throws Exception {
+        for (String length : new String[] {"4294967296", "2147483648", "2147483647", "2147483640", "8589934592"}) {
+            if (server != null) {
+                stop();
+            }
+            start(measuresTheBody(Long.MAX_VALUE));
+            send("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: " + length + "\r\n\r\nGET /smuggled HTTP/1.1\r\n"
+                    + "Host: h\r\n\r\n");
+            var response = read();
+            assertThat(response.status()).as("Content-Length " + length).isEqualTo(413);
+            // The rest is the body that was declared, not another request: the connection ends.
+            assertThat(closed()).as("Content-Length " + length).isTrue();
+        }
+    }
+
+    /**
+     * Once a large head has grown the connection's input buffer, more than 64 KB of a body can arrive with its
+     * head. That used to allocate the whole declared length for it.
+     */
+    @Test
+    void bytesThatArriveWithTheHeadDoNotMakeTheDeclaredLengthTrusted() throws Exception {
+        var entered = new CountDownLatch(1);
+        var config = new ServerConfig(
+                List.of(),
+                List.of(),
+                List.of(),
+                List.of(),
+                true,
+                null,
+                Set.of(),
+                List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)),
+                64 * 1024 * 1024,
+                512 * 1024,
+                Duration.ofSeconds(60),
+                Duration.ofSeconds(30),
+                null,
+                100,
+                0,
+                Duration.ofSeconds(5),
+                null);
+        server = new HttpServer(config, exchange -> {
+            if (exchange.contentLength() > 0) {
+                entered.countDown();
+            }
+            measuresTheBody(64 * 1024 * 1024).handle(exchange);
+        });
+        server.start();
+        socket = new Socket();
+        socket.connect(server.localAddresses().get(0));
+        socket.setSoTimeout(10_000);
+        // A head of 300 KB grows the input buffer.
+        send("GET / HTTP/1.1\r\nHost: h\r\nX-Pad: " + "p".repeat(300_000) + "\r\n\r\n");
+        assertThat(read().status()).isEqualTo(200);
+
+        var threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+        int declared = 48 * 1024 * 1024;
+        byte[] sent = pattern(100_000);
+        var head = ("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: " + declared + "\r\n\r\n")
+                .getBytes(StandardCharsets.ISO_8859_1);
+        byte[] first = new byte[head.length + sent.length];
+        System.arraycopy(head, 0, first, 0, head.length);
+        System.arraycopy(sent, 0, first, head.length, sent.length);
+        long before = threads.getTotalThreadAllocatedBytes();
+        // The head and 100 KB of the body in one write, and then nothing.
+        socket.getOutputStream().write(first);
+        socket.getOutputStream().flush();
+        assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+        Thread.sleep(300);
+        long allocated = threads.getTotalThreadAllocatedBytes() - before;
+        // Five times what was sent at the most, and the test's own allocation: nowhere near 48 MB.
+        assertThat(allocated).isLessThan(8L * 1024 * 1024);
     }
 }

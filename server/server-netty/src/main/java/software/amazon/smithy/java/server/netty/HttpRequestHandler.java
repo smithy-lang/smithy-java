@@ -31,6 +31,7 @@ import java.util.concurrent.ScheduledFuture;
 import software.amazon.smithy.java.http.api.Http1Syntax;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.ServerConfig;
+import software.amazon.smithy.java.server.core.BodyGrowth;
 import software.amazon.smithy.java.server.core.ExchangeHandler;
 import software.amazon.smithy.java.server.core.ServerExchange;
 
@@ -66,6 +67,8 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
     private HttpRequest head;
     private byte[] body;
     private int bodyLength;
+    /** The length the request being read declared, or -1 if it declared none. */
+    private long bodyDeclared;
     private boolean discarding;
     private boolean running;
     private final ArrayDeque<Object> pending = new ArrayDeque<>(2);
@@ -86,7 +89,8 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
         this.server = server;
         this.handler = handler;
         this.executor = executor;
-        this.maxBodyBytes = config.maxRequestBodyBytes();
+        // Every body is buffered here, so the limit is also what an array can hold.
+        this.maxBodyBytes = BodyGrowth.limit(config.maxRequestBodyBytes());
         this.headTimeoutMillis = Math.max(1, config.headerReadTimeout().toMillis());
     }
 
@@ -122,8 +126,10 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                     }
                 }
                 head = request;
+                // A large declared length is not trusted until the bytes arrive: the first array is small.
                 body = new byte[(int) Math.min(Math.max(length, 0), PREALLOCATION_CAP)];
                 bodyLength = 0;
+                bodyDeclared = length;
             }
             if (msg instanceof HttpContent content) {
                 if (head == null) {
@@ -137,7 +143,18 @@ final class HttpRequestHandler extends ChannelInboundHandlerAdapter {
                         return;
                     }
                     if (bodyLength + readable > body.length) {
-                        body = Arrays.copyOf(body, Math.max(bodyLength + readable, body.length * 2));
+                        // Sized from what has arrived. A body that says how long it is grows towards that; one
+                        // that does not, or that has sent more than it said, doubles.
+                        int needed = bodyLength + readable;
+                        int target;
+                        if (bodyDeclared > needed) {
+                            target = BodyGrowth.next(needed, bodyDeclared);
+                        } else if (bodyDeclared == needed) {
+                            target = needed;
+                        } else {
+                            target = BodyGrowth.grow(body.length, needed, maxBodyBytes);
+                        }
+                        body = Arrays.copyOf(body, target);
                     }
                     buf.readBytes(body, bodyLength, readable);
                     bodyLength += readable;

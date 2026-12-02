@@ -21,6 +21,7 @@ import software.amazon.smithy.java.http.api.ModifiableHttpHeaders;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.ConnectionInfo;
+import software.amazon.smithy.java.server.core.BodyGrowth;
 import software.amazon.smithy.java.server.core.ServerExchange;
 import software.amazon.smithy.java.server.core.ServerHttpException;
 
@@ -480,7 +481,9 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
     @Override
     public ByteBuffer readBody(long maxBytes) {
         takeBody();
-        if (declaredLength > maxBytes) {
+        // Compared as longs, with what an array can hold: lengths are narrowed only below this.
+        int limit = BodyGrowth.limit(maxBytes);
+        if (declaredLength > limit) {
             throw new ServerHttpException(413, "Request body too large");
         }
         byte[] body = null;
@@ -492,7 +495,7 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
                     byte[] chunk;
                     while ((chunk = chunks.poll()) != null) {
                         int length = chunks.isEmpty() ? tailLength : chunk.length;
-                        if ((long) filled + length > maxBytes) {
+                        if ((long) filled + length > limit) {
                             throw new ServerHttpException(413, "Request body too large");
                         }
                         if (body == null && chunks.isEmpty() && remoteClosed) {
@@ -503,7 +506,18 @@ final class Http2Stream implements ServerExchange, ConnectionInfo, Runnable {
                             long expected = declaredLength >= 0 ? declaredLength : length * 2L;
                             body = new byte[(int) Math.max(length, Math.min(expected, PREALLOCATION_CAP))];
                         } else if (filled + length > body.length) {
-                            body = Arrays.copyOf(body, Math.max(filled + length, body.length * 2));
+                            // Sized from what has arrived. A body that says how long it is grows towards that;
+                            // one that does not, or that has sent more than it said, doubles.
+                            int needed = filled + length;
+                            int target;
+                            if (declaredLength > needed) {
+                                target = BodyGrowth.next(needed, declaredLength);
+                            } else if (declaredLength == needed) {
+                                target = needed;
+                            } else {
+                                target = BodyGrowth.grow(body.length, needed, limit);
+                            }
+                            body = Arrays.copyOf(body, target);
                         }
                         System.arraycopy(chunk, 0, body, filled, length);
                         filled += length;

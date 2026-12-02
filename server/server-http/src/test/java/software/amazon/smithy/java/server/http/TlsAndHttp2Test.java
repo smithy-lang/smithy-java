@@ -405,4 +405,33 @@ class TlsAndHttp2Test {
     void http1OverTlsDoesNotReadAResponseBufferAfterRespondReturns() throws Exception {
         assertResponsesAreNotReadAfterRespond(HttpClient.Version.HTTP_1_1);
     }
+
+    @Test
+    void http2ReadsBodiesOnBothSidesOfEveryGrowthStep() throws Exception {
+        start(exchange -> exchange.respond(200, TEXT, exchange.readBody(16 * 1024 * 1024)), true);
+        try (var client = client(HttpClient.Version.HTTP_2)) {
+            // The first array is 64 KB; it grows to 256 KB, 1 MB and then the length, or to the length at once
+            // when that is less than a quarter more.
+            int[] lengths = {
+                    1,
+                    64 * 1024,
+                    64 * 1024 + 1,
+                    256 * 1024,
+                    256 * 1024 + 1,
+                    320 * 1024 - 1,
+                    1024 * 1024 + 12,
+                    3_000_000};
+            for (int length : lengths) {
+                byte[] body = new byte[length];
+                for (int i = 0; i < length; i++) {
+                    body[i] = (byte) ('a' + i % 23);
+                }
+                var response = client.send(
+                        HttpRequest.newBuilder(uri("/grow")).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
+                        HttpResponse.BodyHandlers.ofByteArray());
+                assertThat(response.version()).isEqualTo(HttpClient.Version.HTTP_2);
+                assertThat(response.body()).as("length " + length).isEqualTo(body);
+            }
+        }
+    }
 }
