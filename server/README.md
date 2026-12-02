@@ -461,20 +461,25 @@ are settings on `Server.builder()`. Shutdown stops accepting, lets requests in f
 `shutdownGracePeriod`, then closes what is left.
 
 A buffered request body can be at most what one array holds, 2 GB less a few bytes, whatever
-`maxRequestBodyBytes` is set to: a longer one is answered with 413. A streaming input has no such limit. The
-array is not allocated from the length the request declares. It starts at 64 KB at the most and grows by four
-times as the bytes arrive, going to the declared length as soon as that is less than a quarter more (a body
-without a declared length doubles), so a request makes the server hold less than five times what it has
-actually sent.
+`maxRequestBodyBytes` is set to: a longer one is answered with 413. A streaming input on the built-in engine
+has no such limit; the Netty engine buffers every body, so there the limit applies to all of them.
+
+A declared length is not trusted for more than the body's first array, which is the declared length or 64 KB,
+whichever is less, and may be allocated before any of the body has arrived. Every later array is sized from
+what has been received: four times that, or the declared length as soon as that is less than a quarter more,
+so less than five times what the peer has sent. A body without a declared length doubles. This bounds the
+array being filled; while it is regrown the one before it is alive too.
 
 ### Response buffers
 
-A response body of 1 KB or more stays in the serializer's pooled buffer until the transport has read it,
-instead of being copied into an array of its own first. An application cannot see this. An interceptor that is
-shown the serialized response (`readAfterSerialization`, `modifyBeforeTransmit`, `readBeforeTransmit`,
-`readAfterTransmit`) is always given an array that it may keep, and an operation with such an interceptor is
-not pooled at all. Streaming and event-stream responses, `@httpPayload` members and responses serialized by the
-Jackson JSON provider are not pooled either.
+A buffered response body of 1 KB or more may stay in the serializer's pooled buffer until the transport has
+read it, instead of being copied into an array of its own first. Whether it does is decided from the size of
+the operation's previous response, so the first large response of an operation is still copied. An
+application cannot see the difference. An interceptor that is shown a buffered response
+(`readAfterSerialization`, `modifyBeforeTransmit`, `readBeforeTransmit`, `readAfterTransmit`) is always given
+an array that it may keep, and an operation with such an interceptor is not pooled at all. Streaming and
+event-stream responses, `@httpPayload` members and responses serialized by the Jackson JSON provider are not
+pooled either.
 
 A `ServerExchange` implementation must read the buffer it is given before `respond` returns and keep nothing
 of it, as the built-in engines and `InProcessExchange` do: the memory belongs to another request afterwards.
@@ -509,5 +514,5 @@ HttpResponse response = InProcessExchange.call(pipeline, httpRequest);
 
 This runs the whole pipeline, including protocol serde and interceptors, on the calling thread. A request body
 that is already in memory is handed to the handler as it is, so the caller must not change it afterwards; one
-that is a stream is read up to `maxRequestBodyBytes` and no further. The response body is a copy of the
-caller's own.
+that is a stream is read up to the limit for a buffered body and one byte more, which is how a body over the
+limit is found. A buffered response body is a copy of the caller's own; a streamed one is handed over unread.

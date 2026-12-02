@@ -733,14 +733,8 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
         }
         int length = (int) contentLength;
         int buffered = Math.min(bodyLimit - bodyPos, length);
-        // The array belongs to the request. A large declared length is not trusted until the bytes arrive: the
-        // first array is small, and later ones are sized from what has been received.
-        int first = Math.min(length, PREALLOCATION_CAP);
-        if (buffered > first) {
-            // More than that is already here, in an input buffer that a large head has grown.
-            first = buffered == length ? length : BodyGrowth.next(buffered, length);
-        }
-        byte[] body = new byte[first];
+        // The array belongs to the request.
+        byte[] body = new byte[firstBodyArray(length, buffered)];
         System.arraycopy(bodyBuf, bodyPos, body, 0, buffered);
         bodyPos += buffered;
         int filled = buffered;
@@ -759,6 +753,23 @@ final class Http1Connection implements ServerExchange, ConnectionInfo {
         bodyRemaining = 0;
         bodyDone = true;
         return ByteBuffer.wrap(body);
+    }
+
+    /**
+     * The size of the first array for a body of a declared length. A large declared length is not trusted until
+     * the bytes arrive: the first array is small, and later ones are sized from what has been received.
+     *
+     * @param length the declared length
+     * @param buffered how much of the body arrived with the head, at most {@code length}
+     */
+    static int firstBodyArray(int length, int buffered) {
+        int first = Math.min(length, PREALLOCATION_CAP);
+        if (buffered > first) {
+            // More than that is already here, in an input buffer that a large head has grown. It is sized like
+            // any later array, not from the declared length.
+            first = buffered == length ? length : BodyGrowth.next(buffered, length);
+        }
+        return first;
     }
 
     private ByteBuffer readChunkedBody(long maxBytes) throws IOException {

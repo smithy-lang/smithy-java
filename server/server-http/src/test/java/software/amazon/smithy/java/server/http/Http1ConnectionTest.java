@@ -904,9 +904,32 @@ class Http1ConnectionTest {
         }
     }
 
+    /** However much of a body arrives with its head, its first array is not the declared length. */
+    @Test
+    void theFirstBodyArrayIsSizedFromWhatHasArrived() {
+        int cap = 64 * 1024;
+        int declared = 48 * 1024 * 1024;
+        // Nothing or little buffered: the cap, or the length if that is less.
+        assertThat(Http1Connection.firstBodyArray(declared, 0)).isEqualTo(cap);
+        assertThat(Http1Connection.firstBodyArray(declared, cap)).isEqualTo(cap);
+        assertThat(Http1Connection.firstBodyArray(100, 0)).isEqualTo(100);
+        assertThat(Http1Connection.firstBodyArray(100, 100)).isEqualTo(100);
+        // More than the cap buffered, which a grown input buffer allows: four times that, not 48 MB.
+        assertThat(Http1Connection.firstBodyArray(declared, cap + 1)).isEqualTo(4 * (cap + 1));
+        assertThat(Http1Connection.firstBodyArray(declared, 100_000)).isEqualTo(400_000);
+        // The length itself once that is less than a quarter more, or all of it is here.
+        assertThat(Http1Connection.firstBodyArray(450_000, 100_000)).isEqualTo(450_000);
+        assertThat(Http1Connection.firstBodyArray(100_000, 100_000)).isEqualTo(100_000);
+        for (int buffered = cap + 1; buffered < declared; buffered += 37_777) {
+            int first = Http1Connection.firstBodyArray(declared, buffered);
+            assertThat(first).isGreaterThanOrEqualTo(buffered).isLessThan(5 * buffered).isLessThanOrEqualTo(declared);
+        }
+    }
+
     /**
-     * Once a large head has grown the connection's input buffer, more than 64 KB of a body can arrive with its
-     * head. That used to allocate the whole declared length for it.
+     * The same over a socket: once a large head has grown the connection's input buffer, more than 64 KB of a
+     * body can arrive with its head, which used to allocate the whole declared length. Whether one read
+     * returns that much is up to the transport, so the rule itself is tested above.
      */
     @Test
     void bytesThatArriveWithTheHeadDoNotMakeTheDeclaredLengthTrusted() throws Exception {
