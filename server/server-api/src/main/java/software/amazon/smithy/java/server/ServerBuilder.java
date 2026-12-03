@@ -104,6 +104,17 @@ public final class ServerBuilder {
     }
 
     /**
+     * States the id of the policy this server runs under. The policy with that id must be present, or the server
+     * does not build. A hosted service that was generated for a policy, and the system property
+     * {@code smithy.java.server.policy}, state an id too; every id stated must be the same one. Nothing states
+     * that a server has no policy, and nothing on the builder removes a policy or what it requires.
+     */
+    public ServerBuilder policy(String policyId) {
+        declared.policies.add(Objects.requireNonNull(policyId, "policyId"));
+        return this;
+    }
+
+    /**
      * Declares a feature for the whole server, with the feature's default settings. The one plugin that provides
      * the feature is found among the plugins on the classpath and those added to the builder, and is activated;
      * none, or several with no {@link #provider} to choose, fails when the server is built. A plugin on the

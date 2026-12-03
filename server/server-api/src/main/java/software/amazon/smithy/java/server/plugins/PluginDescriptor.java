@@ -69,7 +69,8 @@ public final class PluginDescriptor {
         return new BuilderImpl(checkId(id));
     }
 
-    static String checkId(String id) {
+    /** Checks the form of a plugin id. */
+    public static String checkId(String id) {
         Objects.requireNonNull(id, "id");
         if (!ID.matcher(id).matches()) {
             throw new IllegalArgumentException("A plugin id is lower-case words of letters, digits and '-' "

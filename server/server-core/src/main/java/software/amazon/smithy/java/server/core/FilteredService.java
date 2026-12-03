@@ -113,6 +113,12 @@ public final class FilteredService implements Service {
         return delegate.protocols();
     }
 
+    /** The policy the delegate was generated for, whatever this service filters out. */
+    @Override
+    public String policyId() {
+        return delegate.policyId();
+    }
+
     /**
      * The features the delegate's model declares, each for the operations this service keeps. A declaration whose
      * operations are all filtered out is passed on without any, and creates nothing.

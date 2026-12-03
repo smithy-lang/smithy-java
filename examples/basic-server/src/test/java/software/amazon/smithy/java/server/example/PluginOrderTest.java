@@ -79,6 +79,28 @@ class PluginOrderTest {
     }
 
     @Test
+    void theServiceRunsUnderThePolicyItWasGeneratedFor() {
+        AssemblyReport report = BasicServerExample.server().resolve().report();
+
+        // The generated service states the id; the policy with that id is found on the classpath.
+        assertEquals("example.standard", report.policy().stated());
+        assertEquals(List.of("generated service smithy.example#BeerService"), report.policy().statedBy());
+        // The policy requires a plugin the builder never mentions, and pins it last where it changes the response.
+        List<AssemblyReport.Placed> transmit = report.order(Point.MODIFY_BEFORE_TRANSMIT);
+        assertEquals("example.served-by/header", transmit.get(transmit.size() - 1).id());
+        assertEquals("suffix", transmit.get(transmit.size() - 1).partition());
+    }
+
+    @Test
+    void theApplicationCannotGoAgainstThePolicy() {
+        ServerAssemblyException e = assertThrows(ServerAssemblyException.class,
+                () -> BasicServerExample.server().disableAuthentication().resolve());
+        // The message names the statement of the policy.
+        assertTrue(e.getMessage().contains("policy example.standard: lock(authenticationDisabled, false)"),
+                e.getMessage());
+    }
+
+    @Test
     void theOrderDoesNotDependOnWhichPluginIsAddedFirst() {
         // Added to the builder, the audit plugin is for the whole server, and the model's declaration is
         // superseded.

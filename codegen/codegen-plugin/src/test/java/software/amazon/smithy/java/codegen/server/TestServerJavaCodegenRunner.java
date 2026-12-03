@@ -34,6 +34,7 @@ public final class TestServerJavaCodegenRunner {
                                 .withMember("service", "smithy.java.codegen.server.only.test#TestService")
                                 .withMember("namespace", "smithy.java.codegen.server.only.test")
                                 .withMember("modes", ArrayNode.fromStrings("server"))
+                                .withMember("policy", "example.standard")
                                 .withMember("featureTraits",
                                         ObjectNode.builder()
                                                 .withMember("smithy.java.codegen.server.only.test#audited",

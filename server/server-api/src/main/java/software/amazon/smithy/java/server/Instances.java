@@ -22,6 +22,7 @@ import software.amazon.smithy.java.server.Assembler.Instance;
 import software.amazon.smithy.java.server.Assembler.PluginDecl;
 import software.amazon.smithy.java.server.Declarations.Disable;
 import software.amazon.smithy.java.server.Declarations.Enable;
+import software.amazon.smithy.java.server.PolicySelection.Policy;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.FeatureReport;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.ModelFeatureOutcome;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.ModelFeatureReport;
@@ -30,6 +31,8 @@ import software.amazon.smithy.java.server.plugins.PluginDescriptor;
 import software.amazon.smithy.java.server.plugins.PluginEnvironment;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
+import software.amazon.smithy.java.server.plugins.ServerPolicy.Kind;
+import software.amazon.smithy.java.server.plugins.ServerPolicy.Statement;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -66,6 +69,9 @@ final class Instances {
     record Provider(Available plugin, String why) {}
 
     private final Declarations declarations;
+    private final Policy policy;
+    /** The instances the policy requires, each with the statement that requires it. */
+    private final Map<Statement, Instance> required = new IdentityHashMap<>();
     /** Whether the plugins were supplied, and not discovered. */
     final boolean explicit;
     final Map<String, Available> catalog = new TreeMap<>();
@@ -82,8 +88,9 @@ final class Instances {
     /** For each feature that is declared for some instance, the id of its provider. */
     final Map<String, String> activeFeatures = new TreeMap<>();
 
-    Instances(Declarations declarations, PluginEnvironment environment) {
+    Instances(Declarations declarations, PluginEnvironment environment, Policy policy) {
         this.declarations = declarations;
+        this.policy = policy;
         this.explicit = environment.isExplicit();
         catalog(environment);
         for (var hand : declarations.hands) {
@@ -94,6 +101,7 @@ final class Instances {
             all.add(instance);
         }
         start();
+        policy();
         model();
         close();
         supersededByARequirement();
@@ -101,6 +109,8 @@ final class Instances {
             instance.place();
         }
         conflicts();
+        forbidden();
+        locks();
         all.addAll(active.values());
         all.sort(Comparator.comparing(instance -> instance.key));
         report();
@@ -226,7 +236,21 @@ final class Instances {
         }
         Provider provider;
         var choice = declarations.providers.get(feature.id());
-        if (choice != null) {
+        var lock = policy.providerLock(feature.id());
+        var byDefault = policy.providerDefault(feature.id());
+        if (lock != null) {
+            // A lock: the application cannot choose against it.
+            if (choice != null && !choice.pluginId().equals(lock.subject())) {
+                throw new ServerAssemblyException("Cannot build server: the policy chooses the provider of feature "
+                        + feature.id() + ", and the application chose another\n  " + policy.name(lock) + "\n  "
+                        + choice.describe() + "\n  Remove the application's choice.");
+            }
+            provider =
+                    new Provider(named(feature, lock.subject(), policy.name(lock)), "chosen by " + policy.name(lock));
+        } else if (choice == null && byDefault != null) {
+            provider = new Provider(named(feature, byDefault.subject(), policy.name(byDefault)),
+                    "default of " + policy.name(byDefault));
+        } else if (choice != null) {
             var chosen = catalog.get(choice.pluginId());
             if (chosen == null) {
                 throw new ServerAssemblyException("Cannot build server: the provider chosen for feature "
@@ -260,6 +284,22 @@ final class Instances {
         }
         providers.put(feature.id(), provider);
         return provider;
+    }
+
+    /** A provider that the policy names: it must be available and provide the feature. */
+    private Available named(Feature<?> feature, String pluginId, String statement) {
+        var chosen = catalog.get(pluginId);
+        if (chosen == null) {
+            throw new ServerAssemblyException("Cannot build server: the policy's provider of feature " + feature.id()
+                    + " is not available\n  " + statement + "\n  " + available()
+                    + "\n  Add a dependency on the plugin.");
+        }
+        if (!chosen.descriptor.providedFeatures().contains(feature)) {
+            throw new ServerAssemblyException("Cannot build server: the policy's provider of feature " + feature.id()
+                    + " does not provide it\n  " + statement + "\n  " + chosen.id + " provides: " + provided(chosen)
+                    + "\n  The policy has to be corrected.");
+        }
+        return chosen;
     }
 
     private String available() {
@@ -333,6 +373,126 @@ final class Instances {
             work.add(instance);
             declare(instance, feature, enable.settings());
         }
+    }
+
+    /** What the policy binds: always for the whole server, after the application's in the tie key. */
+    private void policy() {
+        for (var statement : policy.statements) {
+            int position = policy.position(statement);
+            switch (statement.kind()) {
+                case REQUIRE_PLUGIN, BIND_IF_AVAILABLE -> {
+                    var entry = catalog.get(statement.subject());
+                    if (entry == null) {
+                        if (statement.kind() == Kind.BIND_IF_AVAILABLE) {
+                            policy.note(statement, "not available");
+                            continue;
+                        }
+                        throw new ServerAssemblyException("Cannot build server: policy " + policy.id
+                                + " requires plugin " + statement.subject() + ", which is not "
+                                + (explicit ? "in the environment" : "on the classpath") + ".\n  "
+                                + policy.name(statement) + "\n  " + available()
+                                + "\n  Add the plugin's artifact. Nothing on the builder takes a required plugin out.");
+                    }
+                    String origin = statement.kind() == Kind.REQUIRE_PLUGIN
+                            ? "required by policy " + policy.id
+                            : "bound by policy " + policy.id + " (available)";
+                    var instance = serverWide(entry, 1, position, origin);
+                    declareAll(instance, entry, origin);
+                    policy.note(statement, "bound (" + entry.where + ")");
+                    if (statement.kind() == Kind.REQUIRE_PLUGIN) {
+                        required.put(statement, instance);
+                    }
+                }
+                case REQUIRE_FEATURE -> {
+                    String origin = "feature " + statement.subject() + " required by policy " + policy.id;
+                    var provider = provider(statement.feature(), policy.name(statement)).plugin();
+                    var instance = serverWide(provider, 1, position, origin);
+                    declare(instance, statement.feature(), null);
+                    policy.note(statement, "bound: " + provider.id);
+                    required.put(statement, instance);
+                }
+                default -> {
+                }
+            }
+        }
+    }
+
+    /** A plugin the policy requires must contribute something that takes effect. Checked once it has assembled. */
+    void requiredTakeEffect() {
+        for (var statement : policy.statements) {
+            var instance = required.get(statement);
+            if (instance == null) {
+                continue;
+            }
+            boolean effective = !instance.offers.isEmpty() || !instance.sinks.isEmpty()
+                    || !instance.metricKeys.isEmpty()
+                    || !instance.lifecycles.isEmpty();
+            for (var contribution : instance.contributions) {
+                effective |= contribution.effective();
+            }
+            if (!effective) {
+                throw new ServerAssemblyException("Cannot build server: policy " + policy.id + " requires plugin "
+                        + instance.pluginId + ", and the plugin contributes nothing that takes effect\n  "
+                        + policy.name(statement) + "\n  " + instance.label() + "   "
+                        + String.join("; ", instance.originTexts()) + ", " + instance.implementation
+                        + "\n  A required plugin that does nothing is not what the policy asked for.");
+            }
+        }
+    }
+
+    /** What the policy forbids: a plugin, however it was activated; a feature, by whatever route it was declared. */
+    private void forbidden() {
+        for (var instance : active.values()) {
+            var plugin = policy.forbids(instance.pluginId);
+            if (plugin != null) {
+                throw new ServerAssemblyException("Cannot build server: policy " + policy.id + " forbids plugin "
+                        + instance.pluginId + "\n  " + policy.name(plugin) + "\n  " + instance.label() + "   "
+                        + String.join("; ", instance.originTexts())
+                        + "\n  Remove what activates the plugin.");
+            }
+            for (var feature : instance.declared.keySet()) {
+                var forbidden = policy.forbids(feature);
+                if (forbidden != null) {
+                    throw new ServerAssemblyException("Cannot build server: policy " + policy.id + " forbids feature "
+                            + feature + "\n  " + policy.name(forbidden) + "\n  declared for " + instance.label()
+                            + "   " + String.join("; ", instance.originTexts())
+                            + "\n  Remove what declares the feature. Activating a plugin by id declares every "
+                            + "feature it provides.");
+                }
+            }
+        }
+    }
+
+    /** Settings the application gave for a feature, on the builder or in a model, against the policy's lock. */
+    private void locks() {
+        for (var instance : active.values()) {
+            for (var given : instance.featureSettings.entrySet()) {
+                var lock = policy.featureLock(given.getKey());
+                if (lock != null && !lock.value().equals(given.getValue())) {
+                    throw new ServerAssemblyException("Cannot build server: the settings of feature " + given.getKey()
+                            + " are locked by the policy, and the application gave others\n  " + policy.name(lock)
+                            + "\n  " + instance.label() + "   " + String.join("; ", instance.originTexts())
+                            + "   settings: " + given.getValue() + "\n  Remove the application's settings.");
+                }
+            }
+        }
+    }
+
+    /**
+     * The settings of a feature for an instance: what the application gave, on the builder or as a trait's value;
+     * else the policy's lock; else the policy's default; else the feature's defaults. Never null.
+     */
+    Object settingsOf(Instance instance, Feature<?> feature) {
+        Object given = instance.featureSettings.get(feature.id());
+        if (given != null) {
+            return given;
+        }
+        var lock = policy.featureLock(feature.id());
+        if (lock != null) {
+            return lock.value();
+        }
+        var byDefault = policy.featureDefault(feature.id());
+        return byDefault != null ? byDefault.value() : feature.defaults();
     }
 
     /** Adds what active plugins require, until nothing is added. Requirements are about server-wide instances. */
@@ -464,6 +624,12 @@ final class Instances {
                 var declaration = new ModelDeclaration(service, position, feature);
                 modelDeclarations.add(declaration);
                 for (var disable : disables) {
+                    var forbidden = policy.forbidsOptOut(disable.featureId());
+                    if (forbidden != null) {
+                        throw new ServerAssemblyException("Cannot build server: policy " + policy.id
+                                + " forbids opting out of model-declared features\n  " + disable.describe() + "\n  "
+                                + policy.name(forbidden) + "\n  Remove the call.");
+                    }
                     if (disable.featureId().equals(feature.feature())
                             && (disable.service() == null
                                     || disable.service().toString().equals(declaration.serviceId))) {
@@ -490,9 +656,7 @@ final class Instances {
                     declaration.provider = provider(contract, "declared by the model: " + declaration.describe());
                     declaration.settings = settings(contract, declaration);
                     var instance = active.get(declaration.provider.plugin().id + '\0');
-                    Object own = instance.featureSettings.containsKey(contract.id())
-                            ? instance.featureSettings.get(contract.id())
-                            : contract.defaults();
+                    Object own = settingsOf(instance, contract);
                     declaration.outcome = ModelFeatureOutcome.SUPERSEDED;
                     declaration.detail = builder + (own.equals(declaration.settings)
                             ? "; the settings are equal"
@@ -627,9 +791,7 @@ final class Instances {
                 continue;
             }
             var contract = features.get(featureId);
-            Object settings = whole.featureSettings.containsKey(featureId)
-                    ? whole.featureSettings.get(featureId)
-                    : contract.defaults();
+            Object settings = settingsOf(whole, contract);
             whole.place();
             if (!settings.equals(declaration.settings)) {
                 throw new ServerAssemblyException("Cannot build server: the model and a requirement disagree about "
@@ -758,10 +920,12 @@ final class Instances {
             for (var feature : instance.declared.values()) {
                 Object given = instance.featureSettings.get(feature.id());
                 declaredFor.computeIfAbsent(feature.id(), id -> new ArrayList<>())
-                        .add(instance.label() + "   settings: "
-                                + (given != null ? given + " (the application's)"
-                                        : feature.defaults()
-                                                + " (the feature's defaults)"));
+                        .add(instance.label() + "   settings: " + settingsOf(instance, feature)
+                                + (given != null ? " (the application's)"
+                                        : policy.featureLock(feature.id()) != null ? " (locked by the policy)"
+                                                : policy.featureDefault(feature.id()) != null
+                                                        ? " (the policy's default)"
+                                                        : " (the feature's defaults)"));
                 activeFeatures.put(feature.id(), instance.pluginId);
             }
         }

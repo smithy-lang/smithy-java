@@ -35,7 +35,7 @@ final class PipelineFixtures {
     private PipelineFixtures() {}
 
     /** A service with the named operations that enables both test protocols. */
-    static final class MockService implements Service {
+    static class MockService implements Service {
         private final List<Operation<?, ?>> operations = new ArrayList<>();
         private final Schema schema;
 

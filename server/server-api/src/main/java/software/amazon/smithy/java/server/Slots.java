@@ -20,10 +20,12 @@ import software.amazon.smithy.java.server.Assembler.Instance;
 import software.amazon.smithy.java.server.Assembler.Offer;
 import software.amazon.smithy.java.server.Assembler.TieKey;
 import software.amazon.smithy.java.server.Declarations.Select;
+import software.amazon.smithy.java.server.PolicySelection.Policy;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.SlotReport;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
+import software.amazon.smithy.java.server.plugins.ServerPolicy;
 import software.amazon.smithy.java.server.plugins.Slot;
 import software.amazon.smithy.java.server.plugins.SlotOffer;
 import software.amazon.smithy.model.shapes.ShapeId;
@@ -77,6 +79,7 @@ final class Slots {
     /** A sink, from the application or a plugin, with what orders it among the sinks. */
     record Sink(TieKey key, String id, String origin, MetricsSink sink) {}
 
+    private final Policy policy;
     Authorizer authorizer;
     MetricsWriterFactory metricsFactory;
     final List<Authenticator> authenticators = new ArrayList<>();
@@ -88,7 +91,8 @@ final class Slots {
     /**
      * @param instances the active plugins, assembled, in tie-key order
      */
-    Slots(Declarations declarations, List<Instance> instances) {
+    Slots(Declarations declarations, List<Instance> instances, Policy policy) {
+        this.policy = policy;
         Map<Slot, List<PluginOffer>> offered = new LinkedHashMap<>();
         for (var instance : instances) {
             for (var offer : instance.offers) {
@@ -139,6 +143,12 @@ final class Slots {
         for (var slot : selected.keySet()) {
             if (slot.scheme() != null && !byScheme.containsKey(slot.scheme()) && !schemes.contains(slot.scheme())) {
                 schemes.add(slot.scheme());
+            }
+        }
+        for (var statement : policy.of(ServerPolicy.Kind.SLOT)) {
+            var scheme = statement.slot().scheme();
+            if (scheme != null && !byScheme.containsKey(scheme) && !schemes.contains(scheme)) {
+                schemes.add(scheme);
             }
         }
         schemes.sort(Comparator.comparing(ShapeId::toString));
@@ -250,6 +260,34 @@ final class Slots {
             chosen = named;
             by = select;
         }
+        var pin = policy.slotPin(slot);
+        if (pin != null) {
+            PluginOffer pinned = null;
+            for (var offer : offers) {
+                if (offer.id.equals(pin.subject())) {
+                    pinned = offer;
+                }
+            }
+            if (pinned == null) {
+                var message = new StringBuilder("Cannot build server: the policy's owner of the " + what
+                        + " is not an offer for it\n  " + policy.name(pin) + "\n  Offers for the " + what + ":");
+                if (offers.isEmpty()) {
+                    message.append(" there are none.");
+                }
+                for (var offer : offers) {
+                    message.append("\n    ").append(offer.describe());
+                }
+                throw new ServerAssemblyException(message.toString());
+            }
+            if (own != null || (chosen != null && chosen != pinned)) {
+                throw new ServerAssemblyException("Cannot build server: the policy chooses the " + what
+                        + ", and the application chose another\n  " + policy.name(pin) + "\n  "
+                        + (own != null ? own.describe(kind) : by.describe())
+                        + "\n  Remove the application's choice.");
+            }
+            chosen = pinned;
+            by = null;
+        }
         if (own != null && chosen != null) {
             throw new ServerAssemblyException("Cannot build server: the " + what
                     + " was given and another was selected\n  " + own.describe(kind) + "\n  " + by.describe() + "\n  "
@@ -268,7 +306,7 @@ final class Slots {
         } else if (chosen != null) {
             ownerId = chosen.id;
             ownerLine = chosen.describe();
-            why = "selected with " + by.describe();
+            why = by != null ? "selected with " + by.describe() : "pinned by " + policy.name(pin);
             value = chosen.value;
         } else if (offers.isEmpty()) {
             return null;

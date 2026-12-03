@@ -11,7 +11,7 @@ import java.util.Objects;
 import java.util.ServiceLoader;
 
 /**
- * Where a resolution finds the plugins it may use. By default they are discovered with {@link ServiceLoader};
+ * Where a resolution finds the plugins and the policy providers it may use. By default they are discovered with {@link ServiceLoader};
  * an explicit environment supplies them instead, for tests and for embedders. A plugin that is found is only
  * available: nothing is activated by being present.
  *
@@ -21,10 +21,16 @@ import java.util.ServiceLoader;
 public final class PluginEnvironment {
 
     private final List<ServerPlugin> plugins;
+    private final List<ServerPolicyProvider> policyProviders;
     private final boolean explicit;
 
-    private PluginEnvironment(List<ServerPlugin> plugins, boolean explicit) {
+    private PluginEnvironment(
+            List<ServerPlugin> plugins,
+            List<ServerPolicyProvider> policyProviders,
+            boolean explicit
+    ) {
         this.plugins = List.copyOf(plugins);
+        this.policyProviders = List.copyOf(policyProviders);
         this.explicit = explicit;
     }
 
@@ -34,7 +40,12 @@ public final class PluginEnvironment {
         for (var plugin : ServiceLoader.load(ServerPlugin.class, ServerPlugin.class.getClassLoader())) {
             found.add(plugin);
         }
-        return new PluginEnvironment(found, false);
+        var policies = new ArrayList<ServerPolicyProvider>();
+        for (var provider : ServiceLoader.load(ServerPolicyProvider.class,
+                ServerPolicyProvider.class.getClassLoader())) {
+            policies.add(provider);
+        }
+        return new PluginEnvironment(found, policies, false);
     }
 
     /** These plugins and nothing discovered. With none: only what the builder was given. */
@@ -42,17 +53,35 @@ public final class PluginEnvironment {
         return isolated(List.of(plugins));
     }
 
-    /** These plugins and nothing discovered. */
+    /** These plugins, no policy provider, and nothing discovered. */
     public static PluginEnvironment isolated(List<ServerPlugin> plugins) {
+        return isolated(plugins, List.of());
+    }
+
+    /**
+     * These plugins and policy providers, and nothing discovered. The environment supplies providers; it cannot
+     * state a policy id for the server or take one away. A server that states an id cannot be resolved in an
+     * environment without a provider of that id, and a server that states none has no policy here either,
+     * whatever providers it is given.
+     */
+    public static PluginEnvironment isolated(List<ServerPlugin> plugins, List<ServerPolicyProvider> policyProviders) {
         for (var plugin : plugins) {
             Objects.requireNonNull(plugin, "plugin");
         }
-        return new PluginEnvironment(plugins, true);
+        for (var provider : policyProviders) {
+            Objects.requireNonNull(provider, "provider");
+        }
+        return new PluginEnvironment(plugins, policyProviders, true);
     }
 
     /** The plugins that are available, in no order that matters. */
     public List<ServerPlugin> plugins() {
         return plugins;
+    }
+
+    /** The policy providers that are present, in no order that matters. */
+    public List<ServerPolicyProvider> policyProviders() {
+        return policyProviders;
     }
 
     /** Whether the plugins were supplied, and not discovered. */

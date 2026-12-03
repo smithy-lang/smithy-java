@@ -105,6 +105,8 @@ public class ServiceBuilderTest {
     void theGeneratedServiceCarriesTheFeaturesItsModelDeclares() {
         var service = TestService.create(new TestServiceImpl());
         String namespace = "smithy.java.codegen.server.only.test#";
+        // The policy the code generator was told the service is for.
+        assertThat(service.policyId()).isEqualTo("example.standard");
         var features = service.modelFeatures();
         // Sorted by feature and then by the shape that carries the trait.
         assertThat(features).extracting(f -> f.feature() + " " + f.shape().getName())

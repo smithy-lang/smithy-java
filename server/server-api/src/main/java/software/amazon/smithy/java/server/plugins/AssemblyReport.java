@@ -50,6 +50,30 @@ public interface AssemblyReport {
         }
     }
 
+    /**
+     * The policy a server runs under.
+     *
+     * @param stated the id the server states, or null if it states none
+     * @param statedBy everything that stated it: hosted services, the builder, the system property
+     * @param version the version of the policy in effect; null if none is
+     * @param provider the class of the provider of the policy in effect, with where it came from; null if none is
+     * @param statements each statement of the policy in effect, with what it did
+     * @param notInEffect the policies that are present and have no authority over this server
+     */
+    record PolicyReport(
+            String stated,
+            List<String> statedBy,
+            String version,
+            String provider,
+            List<String> statements,
+            List<String> notInEffect) {
+        public PolicyReport {
+            statedBy = List.copyOf(statedBy);
+            statements = List.copyOf(statements);
+            notInEffect = List.copyOf(notInEffect);
+        }
+    }
+
     /** What became of a feature that a model declares. */
     enum ModelFeatureOutcome {
         /** It is declared for an instance of the feature's provider. */
@@ -113,12 +137,13 @@ public interface AssemblyReport {
      * One interceptor in the order of a point.
      *
      * @param id the contribution's full id
-     * @param band its band at this point
+     * @param band its band at this point; null for one the policy pinned first or last
+     * @param partition where it is at this point: {@code prefix}, a band's name, or {@code suffix}
      * @param origin the builder call that brought it, with its position among the declarations
      * @param participation the requests it takes part in
      * @param why why it comes after the entry before it: a band, a rule or a tie-break; null for the first
      */
-    record Placed(String id, Band band, String origin, Participation participation, String why) {}
+    record Placed(String id, Band band, String partition, String origin, Participation participation, String why) {}
 
     /** What became of a declared rule. */
     enum RuleOutcome {
@@ -157,6 +182,9 @@ public interface AssemblyReport {
             impliedByBands = List.copyOf(impliedByBands);
         }
     }
+
+    /** The policy the server runs under, and the policies that are present without authority. */
+    PolicyReport policy();
 
     /** The active plugins and the registrations made by hand, in the order that breaks ties. */
     List<PluginReport> plugins();

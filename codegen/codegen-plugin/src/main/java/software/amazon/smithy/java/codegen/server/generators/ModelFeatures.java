@@ -95,6 +95,36 @@ final class ModelFeatures {
         origins.putIfAbsent(trait, origin);
     }
 
+    /**
+     * The id of the policy the generated service states, or null: what the {@code policy} setting and the
+     * integrations say, which must agree.
+     *
+     * @throws CodegenException if two different ids are stated
+     */
+    static String policy(CodeGenerationContext context) {
+        String id = context.settings().policy();
+        String origin = "the policy setting";
+        var integrations = new ArrayList<>(context.integrations());
+        integrations.sort(Comparator.comparing(integration -> integration.getClass().getName()));
+        for (var integration : integrations) {
+            String stated = integration.serverPolicy();
+            if (stated == null) {
+                continue;
+            }
+            String by = "integration " + integration.getClass().getName();
+            if (id != null && !id.equals(stated)) {
+                throw new CodegenException("Two different server policies are stated for the generated service: "
+                        + id + " by " + origin + ", and " + stated + " by " + by
+                        + ". A service is generated for one policy: remove one of the statements.");
+            }
+            if (id == null) {
+                id = stated;
+                origin = by;
+            }
+        }
+        return id;
+    }
+
     /** The declarations of one service, sorted by feature and then by the shape that carries the trait. */
     static List<Declaration> of(Model model, ServiceShape service, Map<ShapeId, String> mappings) {
         var declarations = new ArrayList<Declaration>();

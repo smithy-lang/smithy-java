@@ -27,6 +27,7 @@ import java.util.regex.Pattern;
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.metrics.MetricsWriterFactory;
+import software.amazon.smithy.java.server.PolicySelection.Policy;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
@@ -47,6 +48,8 @@ import software.amazon.smithy.java.server.plugins.Point;
 import software.amazon.smithy.java.server.plugins.Rule;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
+import software.amazon.smithy.java.server.plugins.ServerPolicy.Kind;
+import software.amazon.smithy.java.server.plugins.ServerPolicy.Statement;
 import software.amazon.smithy.java.server.plugins.ServerSetting;
 import software.amazon.smithy.java.server.plugins.Slot;
 import software.amazon.smithy.java.server.plugins.SlotOffer;
@@ -197,6 +200,8 @@ final class Assembler {
         final List<Slots.Sink> sinks = new ArrayList<>();
         final List<MetricKey> metricKeys = new ArrayList<>();
         final List<ShapeId> protocols = new ArrayList<>();
+        /** The start and stop hooks it contributed. */
+        final List<Object> lifecycles = new ArrayList<>();
 
         Instance(
                 String pluginId,
@@ -262,6 +267,8 @@ final class Assembler {
         InterceptorOrder.Entry entry;
         /** The points where it takes part in some request: where it is a node of the order. */
         final Set<Point> nodes = EnumSet.noneOf(Point.class);
+        /** Where the policy put it at a point: its prefix, its suffix, or another band. Empty without a policy. */
+        final Map<Point, Integer> partitions = new EnumMap<>(Point.class);
 
         Contribution(String id, Instance instance, ServerInterceptor interceptor, BindingImpl binding) {
             this.id = id;
@@ -276,9 +283,32 @@ final class Assembler {
             return !nodes.isEmpty();
         }
 
+        /**
+         * Its partition at a point. A point has five: the policy's prefix, the three bands, the policy's suffix.
+         * Everything in one runs before everything in the next.
+         */
+        int partition(Point point) {
+            var pinned = partitions.get(point);
+            return pinned != null ? pinned : binding.bandAt(point).ordinal() + 1;
+        }
+
         String describe() {
             return id + "   " + instance.origin + ", " + typeName(interceptor);
         }
+    }
+
+    static final int PREFIX = 0;
+    static final int SUFFIX = 4;
+
+    /** A partition of a point as the report writes it. */
+    static String partitionName(int partition) {
+        return partition == PREFIX ? "prefix" : partition == SUFFIX ? "suffix" : Band.values()[partition - 1].name();
+    }
+
+    /** A partition of a point in a sentence. */
+    private static String partitionPhrase(int partition) {
+        return partition == PREFIX ? "the policy's prefix"
+                : partition == SUFFIX ? "the policy's suffix" : "band " + Band.values()[partition - 1];
     }
 
     /**
@@ -296,6 +326,9 @@ final class Assembler {
         /** For each point it applies at, the targets there, and those of them the bands already order. */
         final Map<Point, List<String>> targets = new EnumMap<>(Point.class);
         final Map<Point, List<String>> implied = new EnumMap<>(Point.class);
+
+        /** The statement of the policy that made the rule, or null for a rule of a plugin or a placement. */
+        Statement policy;
 
         RuleState(Declared declared) {
             this.declared = declared;
@@ -360,12 +393,16 @@ final class Assembler {
         var names = new Report.Names(hosted);
         // The set of active plugins is closed first; every setting is decided next, from descriptors alone;
         // only then does any plugin assemble, so none sees a value that another later changes.
-        var active = new Instances(declarations, environment);
+        var policy = PolicySelection.select(declarations,
+                environment,
+                services,
+                System.getProperty(PolicySelection.PROPERTY));
+        var active = new Instances(declarations, environment, policy);
         var instances = active.all;
-        var settings = new Settings(declarations, instances);
+        var settings = new Settings(declarations, instances, policy);
         var engine = settings.engine(declarations, engines);
         assemble(active, settings, services);
-        var slots = new Slots(declarations, instances);
+        var slots = new Slots(declarations, instances, policy);
         var contributions = new ArrayList<Contribution>();
         for (var instance : instances) {
             contributions.addAll(instance.contributions);
@@ -386,8 +423,10 @@ final class Assembler {
             }
         }
 
+        active.requiredTakeEffect();
         Map<String, RuleState> rules = declaredRules(contributions);
-        applyWaivers(rules, declarations.waivers);
+        Map<Point, List<Edge>> pinned = placements(policy, rules, byId, active);
+        applyWaivers(rules, declarations.waivers, policy);
         Map<Point, List<Edge>> edges = edges(rules, contributions, byId, active);
         checkCoverage(contributions, active, hosted, names);
 
@@ -405,17 +444,19 @@ final class Assembler {
                 continue;
             }
             Map<Contribution, List<Edge>> out = new IdentityHashMap<>();
-            var order = sort(point, nodes, edges.getOrDefault(point, List.of()), rules, out, names);
+            var atPoint = new ArrayList<>(edges.getOrDefault(point, List.of()));
+            atPoint.addAll(pinned.getOrDefault(point, List.of()));
+            var order = sort(point, nodes, atPoint, rules, out, names);
             ordered.put(point, order);
             held.put(point, out);
-            var atPoint = new ArrayList<InterceptorOrder.Entry>(order.size());
+            var inOrder = new ArrayList<InterceptorOrder.Entry>(order.size());
             for (var contribution : order) {
-                atPoint.add(contribution.entry);
+                inOrder.add(contribution.entry);
             }
-            entries.put(point, atPoint);
+            entries.put(point, inOrder);
         }
         return new Assembly(InterceptorOrder.of(hosted, entries),
-                new Report(active, contributions, ordered, held, rules, names, settings, engine, slots),
+                new Report(active, contributions, ordered, held, rules, names, settings, engine, slots, policy),
                 settings,
                 engine,
                 slots,
@@ -456,8 +497,7 @@ final class Assembler {
                         throw new IllegalArgumentException("Plugin " + instance.pluginId
                                 + " does not provide feature " + feature.id());
                     }
-                    Object given = instance.featureSettings.get(feature.id());
-                    return given != null ? feature.settingsType().cast(given) : feature.defaults();
+                    return feature.settingsType().cast(active.settingsOf(instance, feature));
                 }
 
                 @Override
@@ -698,8 +738,105 @@ final class Assembler {
         return rules;
     }
 
+    /**
+     * What the policy places: the prefix and the suffix of points, bands it overrides, and its own rules. Every
+     * contribution a placement names must take part at the point, so that a misspelled name cannot pass; the one
+     * exception, which is reported, is a contribution of a plugin that the policy binds only if available and
+     * that is not available.
+     *
+     * @return for each point, the edges that keep its prefix and its suffix in the policy's stated order
+     */
+    private static Map<Point, List<Edge>> placements(
+            Policy policy,
+            Map<String, RuleState> rules,
+            Map<String, Contribution> byId,
+            Instances active
+    ) {
+        Map<Point, List<Edge>> chains = new EnumMap<>(Point.class);
+        for (var statement : policy.statements) {
+            switch (statement.kind()) {
+                case PIN_FIRST, PIN_LAST -> {
+                    int partition = statement.kind() == Kind.PIN_FIRST ? PREFIX : SUFFIX;
+                    Contribution previous = null;
+                    for (var name : statement.contributions()) {
+                        var contribution = placed(policy, statement, name, statement.point(), byId, active);
+                        if (contribution == null) {
+                            continue;
+                        }
+                        var other = contribution.partitions.put(statement.point(), partition);
+                        if (other != null && other != partition) {
+                            throw new ServerAssemblyException("Cannot build server: the policy pins " + name
+                                    + " both first and last at " + statement.point() + "\n  "
+                                    + policy.name(policy.pin(Kind.PIN_FIRST, statement.point())) + "\n  "
+                                    + policy.name(policy.pin(Kind.PIN_LAST, statement.point()))
+                                    + "\n  The policy has to be corrected.");
+                        }
+                        if (previous != null && previous != contribution) {
+                            chains.computeIfAbsent(statement.point(), p -> new ArrayList<>())
+                                    .add(new Edge(previous,
+                                            contribution,
+                                            contribution,
+                                            "policy:" + policy.id + ":" + statement.text()));
+                        }
+                        previous = contribution;
+                    }
+                }
+                case BAND -> {
+                    var contribution = placed(policy, statement, statement.subject(), statement.point(), byId, active);
+                    if (contribution != null) {
+                        contribution.partitions.putIfAbsent(statement.point(), statement.band().ordinal() + 1);
+                    }
+                }
+                case RULE -> {
+                    var contribution = placed(policy, statement, statement.subject(), statement.point(), byId, active);
+                    if (contribution != null) {
+                        String id = "policy:" + policy.id + ":" + contribution.id + ":" + statement.point() + ":"
+                                + statement.rule().relation() + ":" + statement.rule().target().id();
+                        var state = new RuleState(new Declared(id, contribution, statement.point(), statement.rule()));
+                        state.policy = statement;
+                        rules.putIfAbsent(id, state);
+                    }
+                }
+                default -> {
+                }
+            }
+        }
+        return chains;
+    }
+
+    /** The contribution a placement of the policy names at a point, or null if the placement is skipped for it. */
+    private static Contribution placed(
+            Policy policy,
+            Statement statement,
+            String name,
+            Point point,
+            Map<String, Contribution> byId,
+            Instances active
+    ) {
+        var contribution = byId.get(name);
+        if (contribution != null && contribution.nodes.contains(point)) {
+            return contribution;
+        }
+        int slash = name.indexOf('/');
+        String plugin = slash < 0 ? name : name.substring(0, slash);
+        if (plugin.indexOf('[') >= 0) {
+            plugin = plugin.substring(0, plugin.indexOf('['));
+        }
+        if (contribution == null && policy.bindsIfAvailable(plugin) && !active.catalog.containsKey(plugin)) {
+            policy.note(statement, "skipped for " + name + ": plugin " + plugin + " is not available");
+            return null;
+        }
+        throw new ServerAssemblyException("Cannot build server: a placement of the policy names nothing at " + point
+                + "\n  " + policy.name(statement) + "\n  " + name + ": "
+                + (contribution == null ? "there is no such contribution"
+                        : !contribution.effective() ? "it takes part in no request"
+                                : "it does not take part at " + point + "; it takes part in " + contribution.nodes)
+                + "\n  A placement names a contribution that takes part at its point, so that a misspelled name "
+                + "cannot pass. The policy has to be corrected.");
+    }
+
     /** Waivers are matched against the declared rules before anything is checked for those rules. */
-    private static void applyWaivers(Map<String, RuleState> rules, List<Waiver> waivers) {
+    private static void applyWaivers(Map<String, RuleState> rules, List<Waiver> waivers, Policy policy) {
         var sorted = new ArrayList<>(waivers);
         sorted.sort(Comparator.comparing(Waiver::ruleId).thenComparingInt(Waiver::call));
         Waiver previous = null;
@@ -722,6 +859,16 @@ final class Assembler {
                     message.append("\n    ").append(id);
                 }
                 throw new ServerAssemblyException(message.toString());
+            }
+            if (rule.policy != null) {
+                throw new ServerAssemblyException("Cannot build server: a rule of the policy cannot be waived\n  "
+                        + waiver.describe() + "\n  " + policy.name(rule.policy)
+                        + "\n  A waiver removes a rule that a plugin or a placement declared. Remove the waiver.");
+            }
+            var forbidden = policy.forbidsWaiver(rule.declared.source().instance.pluginId);
+            if (forbidden != null) {
+                throw new ServerAssemblyException("Cannot build server: the policy forbids waiving this rule\n  "
+                        + waiver.describe() + "\n  " + policy.name(forbidden) + "\n  Remove the waiver.");
             }
             rule.outcome = RuleOutcome.WAIVED;
             rule.detail = waiver.reason();
@@ -965,15 +1112,16 @@ final class Assembler {
             waiting.put(node, new int[1]);
         }
         for (var edge : edges) {
-            var from = edge.from().binding.bandAt(point);
-            var to = edge.to().binding.bandAt(point);
-            int bands = from.compareTo(to);
+            int from = edge.from().partition(point);
+            int to = edge.to().partition(point);
+            int bands = Integer.compare(from, to);
             if (bands > 0) {
                 throw new ServerAssemblyException("Cannot build server: ordering rule against a band at " + point
                         + "\n  rule " + edge.ruleId() + "\n    needs " + edge.from().id + " before " + edge.to().id
-                        + "\n  but " + edge.from().id + " is in band " + from + " and " + edge.to().id
-                        + " is in band " + to + ", and " + to + " runs first.\n  Change one of the bands, or remove "
-                        + "or waive the rule.");
+                        + "\n  but " + edge.from().id + " is in " + partitionPhrase(from) + " and " + edge.to().id
+                        + " is in " + partitionPhrase(to) + ", and "
+                        + (to == PREFIX ? "the prefix" : partitionName(to))
+                        + " runs first.\n  Change one of the bands, or remove or waive the rule.");
             }
             if (bands < 0) {
                 rules.get(edge.ruleId()).implied.get(point).add(edge.target().id);
@@ -984,11 +1132,11 @@ final class Assembler {
         }
         var result = new ArrayList<Contribution>(nodes.size());
         Set<Contribution> placed = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (var band : Band.values()) {
+        for (int band = PREFIX; band <= SUFFIX; band++) {
             var ready = new PriorityQueue<Contribution>(Comparator.comparing(node -> node.key));
             int size = 0;
             for (var node : nodes) {
-                if (node.binding.bandAt(point) == band) {
+                if (node.partition(point) == band) {
                     size++;
                     if (waiting.get(node)[0] == 0) {
                         ready.add(node);
@@ -1022,7 +1170,7 @@ final class Assembler {
      */
     private static String cycle(
             Point point,
-            Band band,
+            int band,
             List<Contribution> nodes,
             Map<Contribution, List<Edge>> out,
             Set<Contribution> placed,
@@ -1030,7 +1178,7 @@ final class Assembler {
     ) {
         var left = new ArrayList<Contribution>();
         for (var node : nodes) {
-            if (node.binding.bandAt(point) == band && !placed.contains(node)) {
+            if (node.partition(point) == band && !placed.contains(node)) {
                 left.add(node);
             }
         }
@@ -1066,8 +1214,9 @@ final class Assembler {
             for (var at = closing.from(); at != start; at = via.get(at).from()) {
                 path.addFirst(via.get(at));
             }
-            var message = new StringBuilder("Cannot build server: ordering cycle at " + point + " (band " + band
-                    + ")\n");
+            var message =
+                    new StringBuilder("Cannot build server: ordering cycle at " + point + " (" + partitionPhrase(band)
+                            + ")\n");
             var members = new ArrayList<Contribution>();
             for (var edge : path) {
                 members.add(edge.from());

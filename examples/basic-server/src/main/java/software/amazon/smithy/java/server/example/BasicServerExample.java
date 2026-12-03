@@ -31,7 +31,7 @@ import software.amazon.smithy.java.server.plugins.ResolvedServer;
 
 /**
  * A small service, start to finish: the two ways to implement it, an interceptor, a plugin, a feature enabled on
- * the builder, a feature the model declares, and metrics.
+ * the builder, a feature the model declares, a policy, and metrics.
  *
  * <p>Run it with {@code ./gradlew :examples:basic-server:run} and call it:
  *
@@ -62,7 +62,13 @@ public final class BasicServerExample {
         }
     }
 
-    /** The server's declarations. {@code PluginOrderTest} resolves the same builder to check the order. */
+    /**
+     * The server's declarations. {@code PluginOrderTest} resolves the same builder to check the order.
+     *
+     * <p>Not everything this server runs is declared here. The model declares the audit, and the service was
+     * generated for the policy {@code example.standard}, which requires a plugin of its own (see ExamplePolicy).
+     * The report that {@code main} prints shows all of it.
+     */
     static ServerBuilder server() {
         return Server.builder()
                 .endpoints(URI.create("http://localhost:8080"))

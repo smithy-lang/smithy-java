@@ -57,7 +57,7 @@ class ModelFeaturesTest {
             .build();
 
     /** A service with operations and with the features its model declares. */
-    static final class ModelService implements Service {
+    static class ModelService implements Service {
         private final Schema schema;
         private final List<Operation<?, ?>> operations = new ArrayList<>();
         final List<ModelFeature> features = new ArrayList<>();

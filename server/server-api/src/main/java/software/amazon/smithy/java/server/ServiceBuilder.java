@@ -29,6 +29,7 @@ public final class ServiceBuilder {
     private final Map<String, Binding<?, ?>> bindings = new LinkedHashMap<>();
     private Set<ShapeId> protocols = Set.of();
     private final List<ModelFeature> modelFeatures = new ArrayList<>();
+    private String policyId;
 
     ServiceBuilder(Schema schema, TypeRegistry typeRegistry, SchemaIndex schemaIndex) {
         this.schema = Objects.requireNonNull(schema, "schema");
@@ -60,6 +61,12 @@ public final class ServiceBuilder {
         return this;
     }
 
+    /** States the id of the policy the service was generated for. Generated services call this. */
+    public ServiceBuilder policy(String policyId) {
+        this.policyId = Objects.requireNonNull(policyId, "policyId");
+        return this;
+    }
+
     public Service build() {
         return new BuiltService(this);
     }
@@ -80,6 +87,7 @@ public final class ServiceBuilder {
         private final List<Operation<?, ?>> all;
         private final Set<ShapeId> protocols;
         private final List<ModelFeature> modelFeatures;
+        private final String policyId;
 
         BuiltService(ServiceBuilder builder) {
             this.schema = builder.schema;
@@ -87,6 +95,7 @@ public final class ServiceBuilder {
             this.schemaIndex = builder.schemaIndex;
             this.protocols = builder.protocols;
             this.modelFeatures = List.copyOf(builder.modelFeatures);
+            this.policyId = builder.policyId;
             Map<String, Operation<?, ?>> operations = new LinkedHashMap<>();
             for (var entry : builder.bindings.entrySet()) {
                 operations.put(entry.getKey(), entry.getValue().bind(entry.getKey(), this));
@@ -136,6 +145,11 @@ public final class ServiceBuilder {
         @Override
         public List<ModelFeature> modelFeatures() {
             return modelFeatures;
+        }
+
+        @Override
+        public String policyId() {
+            return policyId;
         }
 
         @Override

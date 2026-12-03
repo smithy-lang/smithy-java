@@ -69,6 +69,7 @@ public final class ServiceGenerator implements
         protocols.sort(null);
         var modelFeatures =
                 ModelFeatures.of(directive.model(), shape, ModelFeatures.mappings(directive.context()));
+        var policy = ModelFeatures.policy(directive.context());
         directive.context()
                 .writerDelegator()
                 .useFileWriter(
@@ -130,7 +131,8 @@ public final class ServiceGenerator implements
                                             errorSymbols,
                                             generatedSchemaIndex,
                                             protocols,
-                                            modelFeatures));
+                                            modelFeatures,
+                                            policy));
                             writer.write(template);
                             writer.popState();
                         });
@@ -157,7 +159,8 @@ public final class ServiceGenerator implements
             List<Symbol> errorSymbols,
             String generatedSchemaIndex,
             List<ShapeId> protocols,
-            List<ModelFeatures.Declaration> modelFeatures) implements Runnable {
+            List<ModelFeatures.Declaration> modelFeatures,
+            String policy) implements Runnable {
 
         @Override
         public void run() {
@@ -234,6 +237,10 @@ public final class ServiceGenerator implements
             // The features the model declares, with each trait's value: compiled in, so that what the model
             // asks for does not depend on what is on the classpath when the server runs.
             writer.putContext("modelFeatures", writer.consumer(w -> {
+                if (policy != null) {
+                    // The policy the service was generated for: a server that hosts it runs under that policy.
+                    w.write(".policy($S)", policy);
+                }
                 for (var feature : modelFeatures) {
                     var operations = new StringBuilder();
                     for (var operation : feature.operations()) {

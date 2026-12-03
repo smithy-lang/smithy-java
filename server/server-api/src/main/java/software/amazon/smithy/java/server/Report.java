@@ -19,7 +19,9 @@ import java.util.Map;
 import software.amazon.smithy.java.server.Assembler.Contribution;
 import software.amazon.smithy.java.server.Assembler.Edge;
 import software.amazon.smithy.java.server.Assembler.RuleState;
+import software.amazon.smithy.java.server.PolicySelection.Policy;
 import software.amazon.smithy.java.server.plugins.AssemblyReport;
+import software.amazon.smithy.java.server.plugins.Band;
 import software.amazon.smithy.java.server.plugins.HostedOperations;
 import software.amazon.smithy.java.server.plugins.Participation;
 import software.amazon.smithy.java.server.plugins.Point;
@@ -38,6 +40,7 @@ final class Report implements AssemblyReport {
     private final Names names;
     /** How many plugins an explicit environment made available, or -1 if plugins were discovered. */
     private final int explicitEnvironment;
+    private final PolicyReport policy;
     private final List<FeatureReport> features;
     private final List<ModelFeatureReport> modelFeatures;
     private final List<SettingReport> settings;
@@ -55,8 +58,10 @@ final class Report implements AssemblyReport {
             Names names,
             Settings settings,
             Settings.Engine engine,
-            Slots slots
+            Slots slots,
+            Policy policy
     ) {
+        this.policy = policy.report();
         var instances = active.all;
         this.explicitEnvironment = active.explicit ? active.catalog.size() : -1;
         this.features = List.copyOf(active.reports);
@@ -87,7 +92,12 @@ final class Report implements AssemblyReport {
             for (int i = 0; i < order.size(); i++) {
                 var contribution = order.get(i);
                 entries.add(new Placed(contribution.id,
-                        contribution.binding.bandAt(point),
+                        contribution.partitions.containsKey(point) && (contribution.partition(point) == Assembler.PREFIX
+                                || contribution.partition(point) == Assembler.SUFFIX)
+                                        ? null
+                                        : Band
+                                                .values()[contribution.partition(point) - 1],
+                        Assembler.partitionName(contribution.partition(point)),
                         contribution.instance.origin,
                         contribution.participation,
                         i == 0 ? null : why(order.get(i - 1), contribution, point)));
@@ -122,6 +132,11 @@ final class Report implements AssemblyReport {
     @Override
     public List<PluginReport> plugins() {
         return plugins;
+    }
+
+    @Override
+    public PolicyReport policy() {
+        return policy;
     }
 
     @Override
@@ -208,10 +223,11 @@ final class Report implements AssemblyReport {
 
     /** Why {@code first}, which is before {@code second} in the order of the point, is before it. */
     private String why(Contribution first, Contribution second, Point point) {
-        var firstBand = first.binding.bandAt(point);
-        var secondBand = second.binding.bandAt(point);
+        int firstBand = first.partition(point);
+        int secondBand = second.partition(point);
         if (firstBand != secondBand) {
-            return "band: " + first.id + " is in " + firstBand + " and " + second.id + " is in " + secondBand;
+            return "band: " + first.id + " is in " + Assembler.partitionName(firstBand) + " and " + second.id
+                    + " is in " + Assembler.partitionName(secondBand);
         }
         var out = held.get(point);
         var path = path(first, second, out);
@@ -368,6 +384,28 @@ final class Report implements AssemblyReport {
 
     private String body() {
         var text = new StringBuilder();
+        if (policy.stated() != null) {
+            text.append("Policy stated: ")
+                    .append(policy.stated())
+                    .append("   (")
+                    .append(String.join("; ", policy.statedBy()))
+                    .append(")\n");
+            text.append("Policy in effect: ")
+                    .append(policy.stated())
+                    .append(' ')
+                    .append(policy.version())
+                    .append("   (")
+                    .append(policy.provider())
+                    .append(")\n");
+            for (var statement : policy.statements()) {
+                text.append("  ").append(statement).append('\n');
+            }
+        } else if (!policy.notInEffect().isEmpty()) {
+            text.append("Policy: none stated\n");
+        }
+        for (var present : policy.notInEffect()) {
+            text.append("Present, not in effect: ").append(present).append('\n');
+        }
         if (explicitEnvironment >= 0) {
             text.append("Plugin environment: explicit, ").append(explicitEnvironment).append(" available\n");
         }
@@ -475,7 +513,7 @@ final class Report implements AssemblyReport {
                         .append(' ')
                         .append(entry.id())
                         .append("   ")
-                        .append(entry.band())
+                        .append(entry.partition())
                         .append("   ")
                         .append(entry.origin());
                 if (entry.why() != null) {

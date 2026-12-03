@@ -57,6 +57,7 @@ public final class JavaCodegenSettings {
     private static final String INPUT_SUFFIX = "inputSuffix";
     private static final String OUTPUT_SUFFIX = "outputSuffix";
     private static final String FEATURE_TRAITS = "featureTraits";
+    private static final String POLICY = "policy";
 
     // Legacy default name for types-only generation. Before types generation was driven by a shape
     // closure, it relied on a synthetic service named "TypesGenService", so the generated name
@@ -83,7 +84,8 @@ public final class JavaCodegenSettings {
             CLOSURE,
             INPUT_SUFFIX,
             OUTPUT_SUFFIX,
-            FEATURE_TRAITS);
+            FEATURE_TRAITS,
+            POLICY);
 
     private final ShapeId service;
     private final String closure;
@@ -106,6 +108,7 @@ public final class JavaCodegenSettings {
     private final String inputSuffix;
     private final String outputSuffix;
     private final Map<ShapeId, String> featureTraits;
+    private final String policy;
 
     private JavaCodegenSettings(Builder builder) {
         this.service = builder.service;
@@ -128,6 +131,7 @@ public final class JavaCodegenSettings {
         this.inputSuffix = builder.inputSuffix;
         this.outputSuffix = builder.outputSuffix;
         this.featureTraits = Collections.unmodifiableMap(new TreeMap<>(builder.featureTraits));
+        this.policy = builder.policy;
     }
 
     // Resolves the generated name: an explicit name wins, otherwise the service name when a service
@@ -171,7 +175,8 @@ public final class JavaCodegenSettings {
                 .getObjectMember(HTTP_CONFIG, builder::httpConfig)
                 .getStringMember(INPUT_SUFFIX, builder::inputSuffix)
                 .getStringMember(OUTPUT_SUFFIX, builder::outputSuffix)
-                .getObjectMember(FEATURE_TRAITS, builder::featureTraits);
+                .getObjectMember(FEATURE_TRAITS, builder::featureTraits)
+                .getStringMember(POLICY, builder::policy);
 
         builder.sourceLocation(settingsNode.getSourceLocation().getFilename());
         return builder.build();
@@ -337,6 +342,11 @@ public final class JavaCodegenSettings {
         return featureTraits;
     }
 
+    /** The id of the server policy the {@code policy} setting states for the generated service, or null. */
+    public String policy() {
+        return policy;
+    }
+
     public String outputSuffix() {
         return outputSuffix;
     }
@@ -390,6 +400,7 @@ public final class JavaCodegenSettings {
         private String inputSuffix = "Input";
         private String outputSuffix = "Output";
         private final Map<ShapeId, String> featureTraits = new HashMap<>();
+        private String policy;
 
         public Builder service(String string) {
             this.service = ShapeId.from(string);
@@ -517,6 +528,15 @@ public final class JavaCodegenSettings {
             for (var entry : featureTraits.getStringMap().entrySet()) {
                 this.featureTraits.put(ShapeId.from(entry.getKey()), entry.getValue().expectStringNode().getValue());
             }
+            return this;
+        }
+
+        /**
+         * The id of the server policy the generated service states: a server that hosts the service runs under
+         * that policy, which must then be present.
+         */
+        public Builder policy(String policy) {
+            this.policy = Objects.requireNonNull(policy, "policy");
             return this;
         }
 

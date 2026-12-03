@@ -1,2 +1,3 @@
 software.amazon.smithy.java.server.example.AccessLogPlugin
 software.amazon.smithy.java.server.example.AuditPlugin
+software.amazon.smithy.java.server.example.ServedByPlugin

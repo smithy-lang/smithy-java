@@ -245,6 +245,8 @@ report.whyBefore("example.audit/write", "example.trace/scope", Point.READ_AFTER_
                                                 // "band: ... is in NORMAL and ... is in LATE", or "tie-break: declared 2nd and 3rd"
 report.participation("example.audit/capture");  // the requests it takes part in
 report.rules();                                 // each declared rule: applied where, dropped why, or waived
+report.policy();                                // the id stated and by what, the policy in effect and each of
+                                                // its statements with what it did, policies present without authority
 report.plugins();                               // each active plugin instance and everything that activated it
 report.features();                              // each declared feature, its provider and why, its settings
 report.slots();                                 // who owns the authorizer and the rest, why, and which offers lost
@@ -438,6 +440,98 @@ the pipeline.
 
 `report.modelFeatures()` says for each declaration whether it is bound and to which instance, superseded and by
 what, opted out and by which call, or ineffective because it applies to no operation.
+
+### Policy
+
+A **policy** is what a distribution (a company's platform, a product line) decides for every server built with
+it: plugins that are always bound and where they go, who owns what a server has one of, which plugin provides a
+feature, what is forbidden, and settings that are defaulted or locked. It ships in the distribution's own
+library as a `ServerPolicyProvider`, listed in
+`META-INF/services/software.amazon.smithy.java.server.plugins.ServerPolicyProvider`:
+
+```java
+public final class ExamplePolicyProvider implements ServerPolicyProvider {
+    @Override public String id() { return "example.standard"; }
+
+    @Override public ServerPolicy policy(PolicyContext context) {
+        return ServerPolicy.builder("example.standard", "3")
+                .require("example.trace")                          // must be available, or the build fails
+                .bindIfAvailable("example.leak-detection")         // bound when its jar is there
+                .require(Features.ACCESS_LOG)                      // the feature's provider
+                .enclose(Point.READ_BEFORE_EXECUTION, Point.READ_AFTER_EXECUTION,
+                        "example.trace/scope", "example.leak-detection/scope")   // first at the start, last at the end
+                .pinFirst(Point.INTERCEPT_CALL, "example.trace/activity")
+                .slot(Slot.METRICS_FACTORY, "example.metrics/unit")
+                .provider(Features.TRACING, "example.otel-tracing")
+                .lock(ServerSetting.AUTHENTICATION_DISABLED, false)
+                .settingDefault(ServerSetting.REQUEST_TIMEOUT, Duration.ofSeconds(30))
+                .forbid("example.debug-endpoints")
+                .forbidModelOptOut()
+                .forbidWaivers("example.trace")
+                .build();
+    }
+}
+```
+
+**A policy governs a server only because the server states its id.** Being on the classpath gives a policy no
+authority: any number of policies with different ids may be present, and only the one the server states is asked
+for its policy. The id is stated in three places, which must all agree:
+
+| Where | How |
+|---|---|
+| The generated service | The code generator's setting `"policy": "example.standard"` in `smithy-build.json`, or a code generation integration (`JavaCodegenIntegration.serverPolicy()`), so that a distribution's build states it for every service. The service returns it from `Service.policyId()`, and a wrapping service passes it on |
+| The builder | `Server.builder().policy("example.standard")` |
+| The deployment | `-Dsmithy.java.server.policy=example.standard` |
+
+- An id is stated and the policy with that id is present: it is in effect. Other policies that are present are
+  listed in the report as "present, not in effect".
+- An id is stated and no policy with that id is present: the build fails. A stated policy cannot be left out.
+- Two different ids are stated (two services generated for different policies, say): the build fails. They are
+  two servers.
+- No id is stated: no policy is in effect, whatever is present. The report says "none stated" and lists what is
+  present.
+- Two providers with one id: the build fails, whether or not that id is stated.
+
+Nothing states that a server has no policy, and nothing on the builder removes a policy or what it requires. An
+application's declaration that contradicts a statement fails the build and names the statement:
+
+```text
+Cannot build server: setting authenticationDisabled is locked by the policy, and the application gave another value
+  policy example.standard: lock(authenticationDisabled, false)
+  the application: authenticationDisabled = true
+  Remove the application's value.
+```
+
+What the statements do:
+
+- `require(pluginId)`, `require(feature)`, `bindIfAvailable(pluginId)` bind a plugin for the whole server. Where
+  the tie key decides, what only the policy added comes after what the application declared, in the policy's
+  order; a plugin the application also declares keeps its place. A required plugin that contributes nothing that
+  takes effect fails the build.
+- `pinFirst` and `pinLast` put contributions before `EARLY` and after `LATE` at a point, in the stated order,
+  where no plugin's band reaches; `enclose(start, end, a, b)` is `pinFirst(start, a, b)` and
+  `pinLast(end, b, a)`. `band(...)` overrides a contribution's band, and `rule(...)` adds a rule that the
+  application cannot waive. Every contribution a placement names must take part at the point, so a misspelled
+  name fails the build; a contribution of a plugin that is bound only if available, and is not, is skipped and
+  reported. A plugin's rule that would reach into the prefix or out of the suffix is a rule against a band.
+- `slot(...)` names the owner of a slot; the application's own value for it is then an error.
+  `provider(feature, id)` is a lock, `providerDefault` applies when the application did not choose.
+- A setting's value is the first of: the policy's `lock`; the application's value; the policy's
+  `settingDefault`; a plugin's default; the server's default. The same for a feature's settings with
+  `lock(feature, settings)` and `settingsDefault(feature, settings)`; a lock applies to every instance, named and
+  model-declared ones included.
+- `forbid(pluginId)`: no instance of the plugin may exist, however it was activated. `forbid(featureId)`: the
+  feature may not be declared by any route.
+- `forbidModelOptOut()` refuses `disableModelFeature`; `forbidWaivers(...)` refuses `waiveRule`.
+- `exemption(what, reason)` records something the provider left out on purpose; the report shows it.
+
+A policy is not a security boundary against code in the same process. What it promises is that what it requires
+cannot be removed through the builder, and that it is in the report, with its provider's class and jar.
+
+To test without the real policy, or with another, a test names the environment:
+`resolve(PluginEnvironment.isolated(plugins, policyProviders))`. The environment supplies providers; it cannot
+state an id or take one away, so a service generated for `example.standard` needs a provider with that id there
+too, the real one or a stand-in.
 
 A test supplies the plugins instead of discovering them: `builder.resolve(PluginEnvironment.isolated(plugins))`.
 The report then says the environment was explicit.

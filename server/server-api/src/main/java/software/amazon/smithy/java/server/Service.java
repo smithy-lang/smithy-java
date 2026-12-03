@@ -46,6 +46,14 @@ public interface Service {
     }
 
     /**
+     * The id of the policy this service was generated for, or null. A server that hosts the service runs under
+     * that policy, which must then be present; a service that wraps another passes the id on.
+     */
+    default String policyId() {
+        return null;
+    }
+
+    /**
      * The features this service's model declares. Generated; empty for a service without any. A service that
      * wraps another passes them on, keeping for each only the operations it keeps.
      */

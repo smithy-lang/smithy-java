@@ -90,6 +90,8 @@ final class Declarations {
     /** For each service, the position of its addService call. */
     final List<Integer> servicePositions = new ArrayList<>();
     final List<Disable> disables = new ArrayList<>();
+    /** The policy ids the builder was given. */
+    final List<String> policies = new ArrayList<>();
     final List<Hand> hands = new ArrayList<>();
     final List<PluginDecl> plugins = new ArrayList<>();
     final List<Enable> enables = new ArrayList<>();
@@ -115,6 +117,7 @@ final class Declarations {
         copy.services.addAll(services);
         copy.servicePositions.addAll(servicePositions);
         copy.disables.addAll(disables);
+        copy.policies.addAll(policies);
         copy.hands.addAll(hands);
         copy.plugins.addAll(plugins);
         copy.enables.addAll(enables);

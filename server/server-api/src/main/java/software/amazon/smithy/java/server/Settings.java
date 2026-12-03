@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import software.amazon.smithy.java.server.Assembler.Instance;
+import software.amazon.smithy.java.server.PolicySelection.Policy;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.EngineReport;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.SettingReport;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
@@ -37,13 +38,28 @@ final class Settings {
     /**
      * @param instances the active plugins, in tie-key order
      */
-    Settings(Declarations declarations, List<Instance> instances) {
+    Settings(Declarations declarations, List<Instance> instances, Policy policy) {
         for (var setting : ServerSetting.all()) {
             Object value;
             String why;
-            if (declarations.settings.containsKey(setting)) {
+            var lock = policy.settingLock(setting);
+            var policyDefault = policy.settingDefault(setting);
+            if (lock != null) {
+                value = lock.value();
+                why = "locked by policy " + policy.id;
+                if (declarations.settings.containsKey(setting)
+                        && !Objects.equals(declarations.settings.get(setting), value)) {
+                    throw new ServerAssemblyException("Cannot build server: setting " + setting.name()
+                            + " is locked by the policy, and the application gave another value\n  "
+                            + policy.name(lock) + "\n  the application: " + setting.name() + " = "
+                            + declarations.settings.get(setting) + "\n  Remove the application's value.");
+                }
+            } else if (declarations.settings.containsKey(setting)) {
                 value = declarations.settings.get(setting);
                 why = "the application";
+            } else if (policyDefault != null) {
+                value = policyDefault.value();
+                why = "default of policy " + policy.id;
             } else {
                 Instance from = null;
                 Object chosen = null;

@@ -60,4 +60,16 @@ public interface JavaCodegenIntegration
     default Map<ShapeId, String> serverFeatureTraits() {
         return Map.of();
     }
+
+    /**
+     * The id of the server policy that generated server services state, or null. A server that hosts such a
+     * service runs under that policy. This is how a distribution makes every service generated with its build
+     * state its policy, without each service writing a setting.
+     *
+     * <p>Every id stated, by the {@code policy} setting and by integrations, must be the same one: different ids
+     * fail code generation. This is not done through {@link #customizeSettings}, where the last one would win.
+     */
+    default String serverPolicy() {
+        return null;
+    }
 }
