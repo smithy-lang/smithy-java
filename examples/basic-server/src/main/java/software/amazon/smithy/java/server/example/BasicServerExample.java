@@ -15,6 +15,7 @@ import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.Server;
+import software.amazon.smithy.java.server.ServerBuilder;
 import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.java.server.example.model.AddBeerInput;
@@ -28,9 +29,10 @@ import software.amazon.smithy.java.server.interceptors.NextCall;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
 import software.amazon.smithy.java.server.plugins.Band;
 import software.amazon.smithy.java.server.plugins.Point;
+import software.amazon.smithy.java.server.plugins.ResolvedServer;
 
 /**
- * A small service, start to finish: the two ways to implement it, an interceptor, and metrics.
+ * A small service, start to finish: the two ways to implement it, an interceptor, two plugins, and metrics.
  *
  * <p>Run it with {@code ./gradlew :examples:basic-server:run} and call it:
  *
@@ -45,16 +47,13 @@ public final class BasicServerExample {
     private static final CountKey BEERS_ADDED = CountKey.of("BeersAdded");
 
     public static void main(String[] args) throws InterruptedException, ExecutionException {
-        Server server = Server.builder()
-                .endpoints(URI.create("http://localhost:8080"))
-                .addService(implementedAsOneClass())
-                // An interceptor with a name and a place: outermost around the handler.
-                .addInterceptor("slow-call-warning",
-                        new SlowCallWarning(),
-                        placement -> placement.at(Point.INTERCEPT_CALL, Band.EARLY))
-                // Every request is one record: what the server measured and what the handler added.
-                .addMetricsSink(accessLog())
-                .build();
+        // resolve() works out where every interceptor goes without starting anything, and reports it: what is
+        // bound at each point, in what order, and whether a band, a rule or the order of declaration decided.
+        // build() on the builder is resolve().build().
+        ResolvedServer resolved = server().resolve();
+        System.out.println(resolved.report());
+
+        Server server = resolved.build();
         server.start();
         System.out.println("Listening on " + server.localAddresses());
         try {
@@ -62,6 +61,23 @@ public final class BasicServerExample {
         } catch (InterruptedException e) {
             server.shutdown().get();
         }
+    }
+
+    /** The server's declarations. {@code PluginOrderTest} resolves the same builder to check the order. */
+    static ServerBuilder server() {
+        return Server.builder()
+                .endpoints(URI.create("http://localhost:8080"))
+                .addService(implementedAsOneClass())
+                // An interceptor with a name and a place: outermost around the handler.
+                .addInterceptor("slow-call-warning",
+                        new SlowCallWarning(),
+                        placement -> placement.at(Point.INTERCEPT_CALL, Band.EARLY))
+                // Plugins: each contributes interceptors and says where they go. Audit is added first, but the
+                // timing plugin has a rule that puts it outside the audit, whichever is added first.
+                .addPlugin(new AuditPlugin())
+                .addPlugin(new TimingPlugin())
+                // Every request is one record: what the server measured and what the handler added.
+                .addMetricsSink(accessLog());
     }
 
     // ---------------------------------------------------------------- two ways to implement a service

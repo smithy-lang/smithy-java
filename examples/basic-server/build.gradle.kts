@@ -18,6 +18,9 @@ dependencies {
 
     implementation("software.amazon.smithy.java:server-http:$smithyJavaVersion")
     implementation("software.amazon.smithy.java:aws-server-restjson:$smithyJavaVersion")
+
+    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 // Use that application plugin to start the service via the `run` task.
@@ -40,6 +43,9 @@ afterEvaluate {
 tasks {
     compileJava {
         dependsOn(smithyBuild)
+    }
+    test {
+        useJUnitPlatform()
     }
 }
 
