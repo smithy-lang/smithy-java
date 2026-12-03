@@ -17,9 +17,12 @@ public interface ResolvedServer {
     /** What was bound, in what order, at which points, and why. */
     AssemblyReport report();
 
-    /** The configuration, for engines and in-process pipelines that are created without {@link #build}. */
+    /**
+     * The configuration, for an engine or an in-process owner that is created without {@link #build}. It backs
+     * one of them: whatever starts its lifecycles claims it, and a second claim is refused.
+     */
     ServerConfig config();
 
-    /** Creates the server with the engine the builder named, or the one found. */
+    /** Creates the server with the engine that was resolved, which claims the configuration. */
     Server build();
 }

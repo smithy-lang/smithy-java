@@ -204,6 +204,9 @@ public interface AssemblyReport {
     /** The engine that {@code build()} uses. */
     EngineReport engine();
 
+    /** The full ids of the lifecycles in the order they start. They stop in the reverse. */
+    List<String> lifecycleOrder();
+
     /** The interceptors at a point in the order they run, for the whole server. */
     List<Placed> order(Point point);
 

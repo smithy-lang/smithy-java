@@ -44,6 +44,7 @@ import software.amazon.smithy.java.server.plugins.Participation;
 import software.amazon.smithy.java.server.plugins.PluginContext;
 import software.amazon.smithy.java.server.plugins.PluginDescriptor;
 import software.amazon.smithy.java.server.plugins.Point;
+import software.amazon.smithy.java.server.plugins.ServerLifecycles;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
 
 /**
@@ -476,6 +477,8 @@ class InterceptorArraysTest {
                 base.maxConnections(),
                 base.maxConcurrentRequests(),
                 base.shutdownGracePeriod(),
-                base.tls());
+                base.tls(),
+                ServerLifecycles.of(List.of()),
+                null);
     }
 }

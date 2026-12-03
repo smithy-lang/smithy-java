@@ -5,6 +5,10 @@
 
 package software.amazon.smithy.java.server.example;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import software.amazon.smithy.java.server.core.InProcessServer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -125,6 +129,23 @@ class PluginOrderTest {
         assertEquals("example.features#accessLog", feature.id());
         assertEquals("example.access-log", feature.provider());
         assertTrue(report.toString().contains("Settings[beersAdded=true] (the application's)"), report.toString());
+    }
+
+    @Test
+    void theAccessLogIsOpenedWhenTheServerStartsAndClosedWhenItStops() {
+        // The report lists what starts and stops with the server.
+        assertEquals(List.of("example.access-log/log"), BasicServerExample.server().resolve().report().lifecycleOrder());
+
+        // An in-process server starts the plugins without an engine or a socket, and stops them when closed.
+        PrintStream console = System.out;
+        ByteArrayOutputStream printed = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(printed, true, StandardCharsets.UTF_8));
+        try (InProcessServer server = InProcessServer.start(BasicServerExample.server().toConfig())) {
+            assertTrue(printed.toString(StandardCharsets.UTF_8).contains("access log opened"));
+        } finally {
+            System.setOut(console);
+        }
+        assertTrue(printed.toString(StandardCharsets.UTF_8).endsWith("access log closed" + System.lineSeparator()));
     }
 
     @Test

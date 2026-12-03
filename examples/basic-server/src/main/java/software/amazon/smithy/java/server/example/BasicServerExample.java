@@ -31,7 +31,7 @@ import software.amazon.smithy.java.server.plugins.ResolvedServer;
 
 /**
  * A small service, start to finish: the two ways to implement it, an interceptor, a plugin, a feature enabled on
- * the builder, a feature the model declares, a policy, and metrics.
+ * the builder, a feature the model declares, a policy, a plugin that starts and stops with the server, and metrics.
  *
  * <p>Run it with {@code ./gradlew :examples:basic-server:run} and call it:
  *

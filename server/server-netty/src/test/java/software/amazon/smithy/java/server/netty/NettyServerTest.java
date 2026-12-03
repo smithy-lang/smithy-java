@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -29,6 +30,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.http.api.HttpHeaders;
@@ -148,6 +150,49 @@ class NettyServerTest {
             return socket.getInputStream().read() < 0;
         } catch (IOException e) {
             return true;
+        }
+    }
+
+    @Test
+    void aStartThatCannotBindEveryListenerLeavesNoneListening() throws Exception {
+        // A port that is free now, and one that is taken.
+        int free;
+        try (var probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            free = probe.getLocalPort();
+        }
+        try (var taken = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            var config = new ServerConfig(
+                    List.of(),
+                    List.of(),
+                    List.of(),
+                    List.of(),
+                    true,
+                    null,
+                    Set.of(),
+                    List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), free),
+                            new InetSocketAddress(InetAddress.getLoopbackAddress(), taken.getLocalPort())),
+                    1024,
+                    1024,
+                    Duration.ofSeconds(60),
+                    Duration.ofSeconds(30),
+                    null,
+                    100,
+                    0,
+                    Duration.ofSeconds(2),
+                    null);
+            var failing = new NettyServer(config, ECHO);
+            try {
+                Assertions.assertThatThrownBy(failing::start)
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageStartingWith("Unable to start server on ");
+                // The first listener did bind. It is closed again: nothing is accepting.
+                assertThat(failing.localAddresses()).isEmpty();
+                try (var again = new ServerSocket()) {
+                    again.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), free));
+                }
+            } finally {
+                failing.shutdown().get(10, java.util.concurrent.TimeUnit.SECONDS);
+            }
         }
     }
 

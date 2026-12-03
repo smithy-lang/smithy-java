@@ -39,6 +39,7 @@ import software.amazon.smithy.java.server.plugins.Feature;
 import software.amazon.smithy.java.server.plugins.HostedOperations;
 import software.amazon.smithy.java.server.plugins.InterceptorBinding;
 import software.amazon.smithy.java.server.plugins.InterceptorOrder;
+import software.amazon.smithy.java.server.plugins.LifecycleBinding;
 import software.amazon.smithy.java.server.plugins.OperationScope;
 import software.amazon.smithy.java.server.plugins.Participation;
 import software.amazon.smithy.java.server.plugins.PluginContext;
@@ -47,6 +48,8 @@ import software.amazon.smithy.java.server.plugins.PluginEnvironment;
 import software.amazon.smithy.java.server.plugins.Point;
 import software.amazon.smithy.java.server.plugins.Rule;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
+import software.amazon.smithy.java.server.plugins.ServerLifecycle;
+import software.amazon.smithy.java.server.plugins.ServerLifecycles;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
 import software.amazon.smithy.java.server.plugins.ServerPolicy.Kind;
 import software.amazon.smithy.java.server.plugins.ServerPolicy.Statement;
@@ -140,7 +143,8 @@ final class Assembler {
             Settings settings,
             Settings.Engine engine,
             Slots slots,
-            List<Service> hosted) {}
+            List<Service> hosted,
+            ServerLifecycles lifecycles) {}
 
     /**
      * Decides between two contributions that the bands and the rules leave unordered. Total: no two contributions
@@ -201,7 +205,7 @@ final class Assembler {
         final List<MetricKey> metricKeys = new ArrayList<>();
         final List<ShapeId> protocols = new ArrayList<>();
         /** The start and stop hooks it contributed. */
-        final List<Object> lifecycles = new ArrayList<>();
+        final List<Lifecycles.Declared> lifecycles = new ArrayList<>();
 
         Instance(
                 String pluginId,
@@ -455,12 +459,24 @@ final class Assembler {
             }
             entries.put(point, inOrder);
         }
+        var lifecycles = new Lifecycles(instances);
         return new Assembly(InterceptorOrder.of(hosted, entries),
-                new Report(active, contributions, ordered, held, rules, names, settings, engine, slots, policy),
+                new Report(active,
+                        contributions,
+                        ordered,
+                        held,
+                        rules,
+                        names,
+                        settings,
+                        engine,
+                        slots,
+                        policy,
+                        lifecycles.order),
                 settings,
                 engine,
                 slots,
-                services);
+                services,
+                ServerLifecycles.of(lifecycles.entries));
     }
 
     // ---- instances and contributions
@@ -625,6 +641,14 @@ final class Assembler {
         }
 
         @Override
+        public LifecycleBinding lifecycle(String localId, ServerLifecycle lifecycle) {
+            String id = declare(localId, lifecycle, "lifecycle");
+            var declared = new Lifecycles.Declared(id, instance, instance.lifecycles.size(), lifecycle);
+            instance.lifecycles.add(declared);
+            return declared;
+        }
+
+        @Override
         public void metricKeys(MetricKey... keys) {
             open();
             for (var key : keys) {
@@ -647,6 +671,9 @@ final class Assembler {
             }
             for (var offer : instance.offers) {
                 offer.close();
+            }
+            for (var lifecycle : instance.lifecycles) {
+                lifecycle.close();
             }
         }
     }

@@ -251,6 +251,7 @@ report.plugins();                               // each active plugin instance a
 report.features();                              // each declared feature, its provider and why, its settings
 report.slots();                                 // who owns the authorizer and the rest, why, and which offers lost
 report.settings(); report.engine();             // each setting's value and where it came from; the engine
+report.lifecycleOrder();                        // what starts with the server, in order
 report.digest();                                // equal declarations give an equal digest, on any machine
 System.out.println(report);                     // all of it as text
 ```
@@ -533,6 +534,47 @@ To test without the real policy, or with another, a test names the environment:
 state an id or take one away, so a service generated for `example.standard` needs a provider with that id there
 too, the real one or a stand-in.
 
+### Start and stop
+
+A plugin that owns something (a connection pool, a background thread, another library's lifecycle) contributes a
+`ServerLifecycle`. `assemble` acquires nothing: the plugin constructs the lifecycle there, anew each time, and an
+interceptor that needs what it acquires holds a field that `start()` sets.
+
+```java
+@Override public void assemble(PluginContext context, Contributions out) {
+    var pool = new ConnectionPool(context.settings(POOL));      // holds nothing yet
+    out.lifecycle("connections", pool);                         // start() connects, stop() closes
+    out.lifecycle("warm-up", new CacheWarmUp(pool)).startAfter("example.pool/connections");
+    out.interceptor("lease", new LeaseInterceptor(pool));
+}
+```
+
+- **Start is all or nothing.** `server.start()` starts the lifecycles, in the order of their `startAfter`
+  declarations and otherwise of the tie key, and then binds the listeners. If a lifecycle fails to start, those
+  that had started are stopped in reverse order and the server has not started. If a listener cannot be bound,
+  every listener that was bound is closed first, and then the lifecycles are stopped: nothing accepts requests
+  over stopped plugin resources. Both engines now close the listeners they did bind when another cannot be bound.
+  The first failure is thrown with later ones attached. A server starts once.
+- **Stop comes after the engine has shut down.** `shutdown()` stops accepting, lets requests in flight finish
+  within `shutdownGracePeriod`, closes what is left, and then stops the lifecycles in the reverse of their start
+  order. Every stop is attempted, and failures complete the shutdown's future exceptionally after all of them.
+- **What a plugin puts on the request path must be safe against `stop()` at any moment.** By the time
+  lifecycles stop every request has normally been answered. But the engines wait for connections, not for the
+  last line of request code: the work a request does after its response (completion hooks, the end of its
+  metrics) and a handler that outlived the grace period can still be running when `stop()` is called, or begin
+  after it. The server does not count requests to rule that out. So a call into a plugin that is stopping or
+  stopped completes or fails with an exception and corrupts nothing; and a metrics factory may still be asked to
+  open a unit of work, and a writer it returned is still closed exactly once.
+- `startAfter(id)` names a lifecycle contribution by its full id; it activates nothing, a name that is not
+  contributed fails the build, and `startAfterIfPresent` tolerates its absence. A cycle fails the build.
+- **A resolved configuration backs one server.** `build()`, an engine provider and `InProcessServer` each claim
+  the configuration they are given, and a second claim is refused: resolve the builder again for another server.
+  A lifecycle object is started by one server at a time, so a plugin that hands out the same object twice is
+  refused when the second server starts.
+- `server.assembly()` gives a running server's report. When it starts, the server logs one line with its policy
+  and the digest of its assembly (and a warning if policies are present and none is stated), and the whole
+  report at debug.
+
 A test supplies the plugins instead of discovering them: `builder.resolve(PluginEnvironment.isolated(plugins))`.
 The report then says the environment was explicit.
 
@@ -794,6 +836,20 @@ a second.
 ServerPipeline pipeline = ServerPipeline.create(Server.builder().addService(service).toConfig());
 HttpResponse response = InProcessExchange.call(pipeline, httpRequest);
 ```
+
+If the server's plugins contribute lifecycles, a pipeline on its own would never start them, and
+`ServerPipeline.create` refuses the configuration. `InProcessServer` starts them, gives the pipeline, and stops
+them when it is closed:
+
+```java
+try (InProcessServer server = InProcessServer.start(Server.builder().addService(service).toConfig())) {
+    HttpResponse response = InProcessExchange.call(server.pipeline(), httpRequest);
+}
+```
+
+`toConfig()` resolves what `build()` resolves: a feature the model declares needs its provider on the test's
+classpath, and a service generated for a policy needs that policy, or a stand-in given in an explicit
+environment (`resolve(PluginEnvironment.isolated(plugins, policyProviders)).config()`).
 
 This runs the whole pipeline, including protocol serde and interceptors, on the calling thread. A request body
 that is already in memory is handed to the handler as it is, so the caller must not change it afterwards; one

@@ -543,7 +543,9 @@ public final class ServerBuilder {
                 settings.get(ServerSetting.MAX_CONNECTIONS),
                 settings.get(ServerSetting.MAX_CONCURRENT_REQUESTS),
                 settings.get(ServerSetting.SHUTDOWN_GRACE_PERIOD),
-                tls);
+                tls,
+                assembly.lifecycles(),
+                assembly.report());
         var engine = assembly.engine();
         if (needsEngine && engine.provider() == null) {
             throw new ServerAssemblyException("Cannot build server: " + engine.missing());

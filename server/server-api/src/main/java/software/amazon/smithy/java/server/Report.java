@@ -40,6 +40,7 @@ final class Report implements AssemblyReport {
     private final Names names;
     /** How many plugins an explicit environment made available, or -1 if plugins were discovered. */
     private final int explicitEnvironment;
+    private final List<String> lifecycleOrder;
     private final PolicyReport policy;
     private final List<FeatureReport> features;
     private final List<ModelFeatureReport> modelFeatures;
@@ -59,8 +60,10 @@ final class Report implements AssemblyReport {
             Settings settings,
             Settings.Engine engine,
             Slots slots,
-            Policy policy
+            Policy policy,
+            List<String> lifecycleOrder
     ) {
+        this.lifecycleOrder = List.copyOf(lifecycleOrder);
         this.policy = policy.report();
         var instances = active.all;
         this.explicitEnvironment = active.explicit ? active.catalog.size() : -1;
@@ -162,6 +165,11 @@ final class Report implements AssemblyReport {
     @Override
     public EngineReport engine() {
         return engine;
+    }
+
+    @Override
+    public List<String> lifecycleOrder() {
+        return lifecycleOrder;
     }
 
     @Override
@@ -520,6 +528,12 @@ final class Report implements AssemblyReport {
                     text.append("   ").append(entry.why());
                 }
                 text.append('\n');
+            }
+        }
+        if (!lifecycleOrder.isEmpty()) {
+            text.append("Lifecycles, in the order they start; they stop in the reverse\n");
+            for (int i = 0; i < lifecycleOrder.size(); i++) {
+                text.append("  ").append(i + 1).append(' ').append(lifecycleOrder.get(i)).append('\n');
             }
         }
         if (!rules.isEmpty()) {

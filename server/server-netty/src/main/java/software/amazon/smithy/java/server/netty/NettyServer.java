@@ -100,9 +100,17 @@ final class NettyServer implements Server {
                 var channel = bootstrap.bind(address).sync().channel();
                 channels.add(channel);
                 addresses.add((InetSocketAddress) channel.localAddress());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Unable to start server on " + address, e);
+            } catch (Throwable t) {
+                // All or nothing: a listener that did bind must not go on accepting when another could not.
+                channels.close().awaitUninterruptibly();
+                addresses.clear();
+                if (t instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                if (t instanceof Error error) {
+                    throw error;
+                }
+                throw new IllegalStateException("Unable to start server on " + address, t);
             }
             LOG.info("Started listening on {}", address);
         }

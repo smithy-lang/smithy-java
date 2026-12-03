@@ -8,7 +8,7 @@ package software.amazon.smithy.java.server.netty;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.ServerProvider;
-import software.amazon.smithy.java.server.core.ServerPipeline;
+import software.amazon.smithy.java.server.core.ManagedServer;
 
 /**
  * Provides the Netty engine under the name {@code netty}.
@@ -29,6 +29,6 @@ public final class NettyServerProvider implements ServerProvider {
 
     @Override
     public Server create(ServerConfig config) {
-        return new NettyServer(config, ServerPipeline.create(config));
+        return ManagedServer.create(config, pipeline -> new NettyServer(config, pipeline));
     }
 }

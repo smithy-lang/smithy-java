@@ -129,21 +129,32 @@ public final class ServerPipeline implements ExchangeHandler {
      * Builds the pipeline for a server configuration, discovering protocol implementations with
      * {@link ServiceLoader}.
      *
+     * <p>A pipeline on its own starts nothing: for a configuration whose plugins contribute lifecycles, use
+     * {@link InProcessServer#start}, which starts them and gives the pipeline.
+     *
      * @throws IllegalStateException if a service has no usable protocol, or an operation requires an auth scheme
-     *         that has no authenticator and authentication has not been disabled
+     *         that has no authenticator and authentication has not been disabled, or the configuration has
+     *         lifecycles
      */
     public static ServerPipeline create(ServerConfig config) {
+        ServerOwner.refuseLifecycles(config);
         var providers = new ArrayList<ServerProtocolProvider>();
         for (var provider : ServiceLoader.load(ServerProtocolProvider.class, ServerPipeline.class.getClassLoader())) {
             providers.add(provider);
         }
-        return create(config, providers);
+        return build(config, providers);
     }
 
     /**
      * Builds the pipeline with the given protocol implementations instead of discovering them.
      */
     public static ServerPipeline create(ServerConfig config, List<ServerProtocolProvider> providers) {
+        ServerOwner.refuseLifecycles(config);
+        return build(config, providers);
+    }
+
+    /** The pipeline of a configuration whose lifecycles, if it has any, the caller starts and stops. */
+    static ServerPipeline build(ServerConfig config, List<ServerProtocolProvider> providers) {
         var sorted = new ArrayList<>(providers);
         sorted.sort(Comparator.comparingInt(ServerProtocolProvider::precedence)
                 .thenComparing(p -> p.protocolId().toString()));

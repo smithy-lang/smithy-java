@@ -8,7 +8,7 @@ package software.amazon.smithy.java.server.http;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.ServerProvider;
-import software.amazon.smithy.java.server.core.ServerPipeline;
+import software.amazon.smithy.java.server.core.ManagedServer;
 
 /**
  * Provides the built-in engine under the name {@code smithy}.
@@ -29,6 +29,6 @@ public final class HttpServerProvider implements ServerProvider {
 
     @Override
     public Server create(ServerConfig config) {
-        return new HttpServer(config, ServerPipeline.create(config));
+        return ManagedServer.create(config, pipeline -> new HttpServer(config, pipeline));
     }
 }

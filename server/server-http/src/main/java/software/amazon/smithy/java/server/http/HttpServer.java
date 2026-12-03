@@ -117,11 +117,14 @@ final class HttpServer implements Server {
             }
             LOGGER.info("Using {} sockets", useEpoll ? "epoll" : "JDK");
         } catch (IOException e) {
+            // All or nothing: a listener that did bind is closed again, and is not reported as listening.
             closeListeners();
+            addresses.clear();
             closeEpoll();
             throw new UncheckedIOException("Unable to start server on " + config.listeners(), e);
         } catch (RuntimeException | Error e) {
             closeListeners();
+            addresses.clear();
             closeEpoll();
             throw e;
         }
@@ -141,6 +144,7 @@ final class HttpServer implements Server {
                 draining = true;
             }
             closeListeners();
+            addresses.clear();
             joinAll(acceptThreads);
             for (var connection : connections) {
                 connection.forceClose();

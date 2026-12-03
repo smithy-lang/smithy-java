@@ -18,7 +18,9 @@ import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
+import software.amazon.smithy.java.server.plugins.AssemblyReport;
 import software.amazon.smithy.java.server.plugins.InterceptorOrder;
+import software.amazon.smithy.java.server.plugins.ServerLifecycles;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -43,6 +45,9 @@ import software.amazon.smithy.model.shapes.ShapeId;
  * @param maxConcurrentRequests most requests in flight at once, or 0 for no limit
  * @param shutdownGracePeriod how long shutdown waits for in-flight requests
  * @param tls the TLS context every listener uses, or null for plaintext
+ * @param lifecycles what the server's plugins acquire at start and release at stop, in the order it starts, with
+ *        the one claim of this configuration
+ * @param assembly the report of the resolution that made this configuration, or null for one put together by hand
  */
 public record ServerConfig(
         List<Service> services,
@@ -63,7 +68,9 @@ public record ServerConfig(
         int maxConnections,
         int maxConcurrentRequests,
         Duration shutdownGracePeriod,
-        SSLContext tls) {
+        SSLContext tls,
+        ServerLifecycles lifecycles,
+        AssemblyReport assembly) {
 
     /** An interceptor and the operations it applies to. */
     public record ScopedInterceptor(ServerInterceptor interceptor, InterceptorScope scope) {}
@@ -111,7 +118,9 @@ public record ServerConfig(
                 maxConnections,
                 maxConcurrentRequests,
                 shutdownGracePeriod,
-                tls);
+                tls,
+                ServerLifecycles.of(List.of()),
+                null);
     }
 
     /** A configuration with no metric keys registered and no metrics factory. */
@@ -206,6 +215,7 @@ public record ServerConfig(
     public ServerConfig {
         services = List.copyOf(services);
         Objects.requireNonNull(interceptorOrder, "interceptorOrder");
+        Objects.requireNonNull(lifecycles, "lifecycles");
         metricsSinks = List.copyOf(metricsSinks);
         metricKeys = List.copyOf(metricKeys);
         if (metricsFactory != null && !metricsSinks.isEmpty()) {

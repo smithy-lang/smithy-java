@@ -8,6 +8,7 @@ package software.amazon.smithy.java.server;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import software.amazon.smithy.java.server.plugins.AssemblyReport;
 
 /**
  * A server hosting one or more {@link Service}s.
@@ -26,8 +27,20 @@ public interface Server extends AutoCloseable {
         return new ServerBuilder();
     }
 
-    /** Binds the listeners and starts serving. */
+    /**
+     * Starts what the server's plugins acquire, then binds the listeners and starts serving. If anything fails
+     * the server has not started: what did start is stopped again, and the failure is thrown. A server starts
+     * once.
+     */
     void start();
+
+    /**
+     * What was bound when this server was resolved, in what order and why; or null for a server made from a
+     * configuration that was put together by hand.
+     */
+    default AssemblyReport assembly() {
+        return null;
+    }
 
     /**
      * The addresses the server is listening on, in the order the listeners were configured. Available after
@@ -37,7 +50,8 @@ public interface Server extends AutoCloseable {
 
     /**
      * Stops accepting connections, lets in-flight requests finish within the configured grace period, then closes
-     * what is left.
+     * what is left, and then stops what the server's plugins acquired, in the reverse of the order it started in.
+     * Accepted in any state, and more than once.
      */
     CompletableFuture<Void> shutdown();
 

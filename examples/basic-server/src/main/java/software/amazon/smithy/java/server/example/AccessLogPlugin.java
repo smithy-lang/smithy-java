@@ -5,12 +5,14 @@
 
 package software.amazon.smithy.java.server.example;
 
+import java.io.PrintStream;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.plugins.Contributions;
 import software.amazon.smithy.java.server.plugins.Feature;
 import software.amazon.smithy.java.server.plugins.PluginContext;
 import software.amazon.smithy.java.server.plugins.PluginDescriptor;
+import software.amazon.smithy.java.server.plugins.ServerLifecycle;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
 
 /**
@@ -39,11 +41,45 @@ public final class AccessLogPlugin implements ServerPlugin {
 
     @Override
     public void assemble(PluginContext context, Contributions out) {
+        // assemble acquires nothing: what the plugin owns is acquired when the server starts and released when
+        // it stops, by a lifecycle that the plugin makes here, anew each time.
+        var log = new Log();
+        out.lifecycle("log", log);
         // A sink is handed each request's record when the request ends.
-        out.metricsSink("write", sink(context.settings(ACCESS_LOG)));
+        out.metricsSink("write", sink(context.settings(ACCESS_LOG), log));
     }
 
-    private static MetricsSink sink(Settings settings) {
+    /**
+     * Where the lines go. The server starts it before it listens, and stops it after it has shut down. A request
+     * can still be finishing then, so writing a line is safe at any moment: before the start and after the stop
+     * it is dropped.
+     */
+    private static final class Log implements ServerLifecycle {
+        private volatile PrintStream out;
+
+        @Override
+        public void start() {
+            out = System.out;
+            out.println("access log opened");
+        }
+
+        @Override
+        public void stop() {
+            var open = out;
+            out = null;
+            open.println("access log closed");
+            open.flush();
+        }
+
+        void line(CharSequence line) {
+            var open = out;
+            if (open != null) {
+                open.println(line);
+            }
+        }
+    }
+
+    private static MetricsSink sink(Settings settings, Log log) {
         return record -> {
             if (record.parent() != null || record.find(ServerMetrics.TIME) == null) {
                 // A unit of work the application started inside a request, or a request that was given up on.
@@ -61,7 +97,7 @@ public final class AccessLogPlugin implements ServerPlugin {
             if (settings.beersAdded()) {
                 line.append(", beers added: ").append((long) record.count(BasicServerExample.BEERS_ADDED));
             }
-            System.out.println(line);
+            log.line(line);
         };
     }
 }

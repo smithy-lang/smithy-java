@@ -49,4 +49,10 @@ public interface Contributions {
 
     /** Enables protocols on every service, as {@code ServerBuilder.additionalProtocols}. */
     void additionalProtocols(ShapeId... protocols);
+
+    /**
+     * Contributes what the plugin acquires when the server starts and releases when it stops. The lifecycle must
+     * be constructed in {@code assemble}, anew each time, and must acquire nothing until it is started.
+     */
+    LifecycleBinding lifecycle(String localId, ServerLifecycle lifecycle);
 }
