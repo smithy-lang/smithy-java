@@ -19,7 +19,9 @@ public class BasicServerExample implements Runnable {
 
     @Override
     public void run() {
-        Server server = Server.builder()
+        // One handler per operation, each a class of its own. A service can also be one class that implements
+        // the generated CoffeeShop interface: see the basic-server example.
+        var resolved = Server.builder()
                 .endpoints(endpoint)
                 .addService(
                         CoffeeShop.builder()
@@ -27,7 +29,11 @@ public class BasicServerExample implements Runnable {
                                 .getMenu(new GetMenu())
                                 .getOrder(new GetOrder())
                                 .build())
-                .build();
+                .addPlugin(new RequestLogPlugin())
+                .resolve();
+        // What was bound, at which points, in what order, and why.
+        System.out.println(resolved.report());
+        Server server = resolved.build();
         System.out.println("Starting server...");
         server.start();
         try {
