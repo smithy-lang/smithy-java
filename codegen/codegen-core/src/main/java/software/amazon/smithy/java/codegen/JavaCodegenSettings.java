@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import software.amazon.smithy.codegen.core.CodegenException;
 import software.amazon.smithy.codegen.core.Symbol;
 import software.amazon.smithy.java.logging.InternalLogger;
@@ -55,6 +56,7 @@ public final class JavaCodegenSettings {
     private static final String CLOSURE = "closure";
     private static final String INPUT_SUFFIX = "inputSuffix";
     private static final String OUTPUT_SUFFIX = "outputSuffix";
+    private static final String FEATURE_TRAITS = "featureTraits";
 
     // Legacy default name for types-only generation. Before types generation was driven by a shape
     // closure, it relied on a synthetic service named "TypesGenService", so the generated name
@@ -80,7 +82,8 @@ public final class JavaCodegenSettings {
             MODES,
             CLOSURE,
             INPUT_SUFFIX,
-            OUTPUT_SUFFIX);
+            OUTPUT_SUFFIX,
+            FEATURE_TRAITS);
 
     private final ShapeId service;
     private final String closure;
@@ -102,6 +105,7 @@ public final class JavaCodegenSettings {
     private final Map<String, Set<Symbol>> generatedSymbols = new HashMap<>();
     private final String inputSuffix;
     private final String outputSuffix;
+    private final Map<ShapeId, String> featureTraits;
 
     private JavaCodegenSettings(Builder builder) {
         this.service = builder.service;
@@ -123,6 +127,7 @@ public final class JavaCodegenSettings {
         this.httpConfig = builder.httpConfig;
         this.inputSuffix = builder.inputSuffix;
         this.outputSuffix = builder.outputSuffix;
+        this.featureTraits = Collections.unmodifiableMap(new TreeMap<>(builder.featureTraits));
     }
 
     // Resolves the generated name: an explicit name wins, otherwise the service name when a service
@@ -165,7 +170,8 @@ public final class JavaCodegenSettings {
                 .getStringMember(RUNTIME_TRAITS_SELECTOR, builder::runtimeTraitsSelector)
                 .getObjectMember(HTTP_CONFIG, builder::httpConfig)
                 .getStringMember(INPUT_SUFFIX, builder::inputSuffix)
-                .getStringMember(OUTPUT_SUFFIX, builder::outputSuffix);
+                .getStringMember(OUTPUT_SUFFIX, builder::outputSuffix)
+                .getObjectMember(FEATURE_TRAITS, builder::featureTraits);
 
         builder.sourceLocation(settingsNode.getSourceLocation().getFilename());
         return builder.build();
@@ -324,6 +330,13 @@ public final class JavaCodegenSettings {
         return inputSuffix;
     }
 
+    /**
+     * The traits the {@code featureTraits} setting maps to server features: for each trait id, the feature's id.
+     */
+    public Map<ShapeId, String> featureTraits() {
+        return featureTraits;
+    }
+
     public String outputSuffix() {
         return outputSuffix;
     }
@@ -376,6 +389,7 @@ public final class JavaCodegenSettings {
         private ObjectNode httpConfig;
         private String inputSuffix = "Input";
         private String outputSuffix = "Output";
+        private final Map<ShapeId, String> featureTraits = new HashMap<>();
 
         public Builder service(String string) {
             this.service = ShapeId.from(string);
@@ -492,6 +506,17 @@ public final class JavaCodegenSettings {
 
         public Builder outputSuffix(String outputSuffix) {
             this.outputSuffix = Objects.requireNonNull(outputSuffix, "outputSuffix");
+            return this;
+        }
+
+        /**
+         * Traits that declare server features, by trait id, each with the id of its feature: for a trait whose
+         * definition is somebody else's and cannot carry {@code smithy.java.server#feature}.
+         */
+        public Builder featureTraits(ObjectNode featureTraits) {
+            for (var entry : featureTraits.getStringMap().entrySet()) {
+                this.featureTraits.put(ShapeId.from(entry.getKey()), entry.getValue().expectStringNode().getValue());
+            }
             return this;
         }
 

@@ -50,6 +50,34 @@ public interface AssemblyReport {
         }
     }
 
+    /** What became of a feature that a model declares. */
+    enum ModelFeatureOutcome {
+        /** It is declared for an instance of the feature's provider. */
+        BOUND,
+        /** Another declaration of the same feature stands for it. */
+        SUPERSEDED,
+        /** The application turned it off with {@code disableModelFeature}. */
+        OPTED_OUT,
+        /** It applies to no operation the service hosts. */
+        INEFFECTIVE
+    }
+
+    /**
+     * A feature that a hosted service's model declares, and what became of it.
+     *
+     * @param feature the feature's id
+     * @param declaration the trait and the shape that carries it, with its service
+     * @param outcome what became of it
+     * @param detail the instance it is bound to; or what superseded it; or the call that opted it out
+     * @param settings the settings made from the trait's value, as text; null if they were not made
+     */
+    record ModelFeatureReport(
+            String feature,
+            String declaration,
+            ModelFeatureOutcome outcome,
+            String detail,
+            String settings) {}
+
     /**
      * Who owns a slot.
      *
@@ -135,6 +163,9 @@ public interface AssemblyReport {
 
     /** Every declared feature, by id. */
     List<FeatureReport> features();
+
+    /** Every feature a hosted service's model declares, in the order of the services. */
+    List<ModelFeatureReport> modelFeatures();
 
     /** Every slot that has an owner or an offer. */
     List<SlotReport> slots();

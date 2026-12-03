@@ -28,6 +28,7 @@ public final class ServiceBuilder {
     private final SchemaIndex schemaIndex;
     private final Map<String, Binding<?, ?>> bindings = new LinkedHashMap<>();
     private Set<ShapeId> protocols = Set.of();
+    private final List<ModelFeature> modelFeatures = new ArrayList<>();
 
     ServiceBuilder(Schema schema, TypeRegistry typeRegistry, SchemaIndex schemaIndex) {
         this.schema = Objects.requireNonNull(schema, "schema");
@@ -53,6 +54,12 @@ public final class ServiceBuilder {
         return this;
     }
 
+    /** Adds a feature that the service's model declares. Generated services call this for each. */
+    public ServiceBuilder modelFeature(ModelFeature feature) {
+        modelFeatures.add(Objects.requireNonNull(feature, "feature"));
+        return this;
+    }
+
     public Service build() {
         return new BuiltService(this);
     }
@@ -72,12 +79,14 @@ public final class ServiceBuilder {
         private final Map<String, Operation<?, ?>> byName;
         private final List<Operation<?, ?>> all;
         private final Set<ShapeId> protocols;
+        private final List<ModelFeature> modelFeatures;
 
         BuiltService(ServiceBuilder builder) {
             this.schema = builder.schema;
             this.typeRegistry = builder.typeRegistry;
             this.schemaIndex = builder.schemaIndex;
             this.protocols = builder.protocols;
+            this.modelFeatures = List.copyOf(builder.modelFeatures);
             Map<String, Operation<?, ?>> operations = new LinkedHashMap<>();
             for (var entry : builder.bindings.entrySet()) {
                 operations.put(entry.getKey(), entry.getValue().bind(entry.getKey(), this));
@@ -122,6 +131,11 @@ public final class ServiceBuilder {
         @Override
         public Set<ShapeId> protocols() {
             return protocols;
+        }
+
+        @Override
+        public List<ModelFeature> modelFeatures() {
+            return modelFeatures;
         }
 
         @Override

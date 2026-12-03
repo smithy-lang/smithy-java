@@ -35,21 +35,53 @@ class PluginOrderTest {
         return report.order(Point.INTERCEPT_CALL).stream().map(AssemblyReport.Placed::id).toList();
     }
 
+    /** The audit plugin's instance for AddBeer, which the model declared: named by the feature and the shape. */
+    private static final String AUDIT =
+            "example.audit[model:example.features#audit@smithy.example#BeerService:smithy.example#AddBeer]/record";
+
     @Test
-    void timingWrapsAuditAlthoughAuditWasAddedFirst() {
+    void timingWrapsTheAuditThatTheModelDeclares() {
         AssemblyReport report = BasicServerExample.server().resolve().report();
 
-        // The application's own wrapper is in the EARLY band, so it is outside both plugins.
-        assertEquals(
-                List.of("app/slow-call-warning", "example.timing/measure", "example.audit/record"),
-                callWrappers(report));
+        // The application's own wrapper is in the EARLY band, so it is outside both plugins. The audit is
+        // placed where its service was added, before the timing plugin, and the timing plugin's rule still
+        // puts timing outside it.
+        assertEquals(List.of("app/slow-call-warning", "example.timing/measure", AUDIT), callWrappers(report));
         // The report says what decided it, and tells a rule from a tie-break.
-        String why = report.whyBefore("example.timing/measure", "example.audit/record", Point.INTERCEPT_CALL);
+        String why = report.whyBefore("example.timing/measure", AUDIT, Point.INTERCEPT_CALL);
         assertTrue(why.startsWith("rule"), why);
     }
 
     @Test
+    void theAuditIsBoundBecauseTheModelDeclaresItAndOnlyForTheOperationThatCarriesTheTrait() {
+        AssemblyReport report = BasicServerExample.server().resolve().report();
+
+        AssemblyReport.ModelFeatureReport declared = report.modelFeatures().get(0);
+        assertEquals("example.features#audit", declared.feature());
+        assertEquals("@smithy.example#audited on operation smithy.example#AddBeer of service smithy.example#BeerService",
+                declared.declaration());
+        assertEquals(AssemblyReport.ModelFeatureOutcome.BOUND, declared.outcome());
+        // The trait's value became the plugin's settings.
+        assertEquals("Settings[subject=fridge]", declared.settings());
+        // GetBeer does not meet the audit at all.
+        assertEquals(1, report.participation(AUDIT).operations().size());
+    }
+
+    @Test
+    void theApplicationCanTurnOffWhatTheModelDeclares() {
+        AssemblyReport report = BasicServerExample.server()
+                .disableModelFeature(AuditPlugin.AUDIT)
+                .resolve()
+                .report();
+
+        assertEquals(List.of("app/slow-call-warning", "example.timing/measure"), callWrappers(report));
+        assertEquals(AssemblyReport.ModelFeatureOutcome.OPTED_OUT, report.modelFeatures().get(0).outcome());
+    }
+
+    @Test
     void theOrderDoesNotDependOnWhichPluginIsAddedFirst() {
+        // Added to the builder, the audit plugin is for the whole server, and the model's declaration is
+        // superseded.
         AssemblyReport swapped = Server.builder()
                 .endpoints(URI.create("http://localhost:8080"))
                 .addService(BasicServerExample.implementedAsOneClass())
@@ -59,6 +91,7 @@ class PluginOrderTest {
                 .report();
 
         assertEquals(List.of("example.timing/measure", "example.audit/record"), callWrappers(swapped));
+        assertEquals(AssemblyReport.ModelFeatureOutcome.SUPERSEDED, swapped.modelFeatures().get(0).outcome());
     }
 
     @Test

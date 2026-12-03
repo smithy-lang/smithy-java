@@ -30,8 +30,8 @@ import software.amazon.smithy.java.server.plugins.Point;
 import software.amazon.smithy.java.server.plugins.ResolvedServer;
 
 /**
- * A small service, start to finish: the two ways to implement it, an interceptor, two plugins, a feature, and
- * metrics.
+ * A small service, start to finish: the two ways to implement it, an interceptor, a plugin, a feature enabled on
+ * the builder, a feature the model declares, and metrics.
  *
  * <p>Run it with {@code ./gradlew :examples:basic-server:run} and call it:
  *
@@ -71,9 +71,9 @@ public final class BasicServerExample {
                 .addInterceptor("slow-call-warning",
                         new SlowCallWarning(),
                         placement -> placement.at(Point.INTERCEPT_CALL, Band.EARLY))
-                // Plugins: each contributes interceptors and says where they go. Audit is added first, but the
-                // timing plugin has a rule that puts it outside the audit, whichever is added first.
-                .addPlugin(new AuditPlugin())
+                // A plugin added by hand: it contributes interceptors and says where they go. Its rule puts it
+                // outside the audit, which is not on this builder at all: the model declares it, with the
+                // @audited trait on AddBeer, and its plugin is found on the classpath (see AuditPlugin).
                 .addPlugin(new TimingPlugin())
                 // A feature: the application names what it wants and gives its settings, and the plugin that
                 // provides it is found on the classpath (see AccessLogPlugin). Every request is one record of

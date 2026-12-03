@@ -39,6 +39,7 @@ final class Report implements AssemblyReport {
     /** How many plugins an explicit environment made available, or -1 if plugins were discovered. */
     private final int explicitEnvironment;
     private final List<FeatureReport> features;
+    private final List<ModelFeatureReport> modelFeatures;
     private final List<SettingReport> settings;
     private final EngineReport engine;
     private final List<SlotReport> slots;
@@ -59,6 +60,7 @@ final class Report implements AssemblyReport {
         var instances = active.all;
         this.explicitEnvironment = active.explicit ? active.catalog.size() : -1;
         this.features = List.copyOf(active.reports);
+        this.modelFeatures = List.copyOf(active.modelReports);
         this.settings = List.copyOf(settings.reports);
         this.engine = engine.report();
         this.slots = List.copyOf(slots.reports);
@@ -125,6 +127,11 @@ final class Report implements AssemblyReport {
     @Override
     public List<FeatureReport> features() {
         return features;
+    }
+
+    @Override
+    public List<ModelFeatureReport> modelFeatures() {
+        return modelFeatures;
     }
 
     @Override
@@ -396,6 +403,28 @@ final class Report implements AssemblyReport {
                         .append(")\n");
                 for (var instance : feature.instances()) {
                     text.append("      ").append(instance).append('\n');
+                }
+            }
+        }
+        if (!modelFeatures.isEmpty()) {
+            text.append("Model-declared features\n");
+            for (var declared : modelFeatures) {
+                text.append("  ")
+                        .append(declared.feature())
+                        .append("   ")
+                        .append(declared.declaration())
+                        .append('\n')
+                        .append("        ")
+                        .append(switch (declared.outcome()) {
+                            case BOUND -> "bound: ";
+                            case SUPERSEDED -> "superseded by ";
+                            case OPTED_OUT -> "opted out by ";
+                            case INEFFECTIVE -> "ineffective: ";
+                        })
+                        .append(declared.detail())
+                        .append('\n');
+                if (declared.settings() != null) {
+                    text.append("        settings from the trait: ").append(declared.settings()).append('\n');
                 }
             }
         }

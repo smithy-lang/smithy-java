@@ -6,9 +6,11 @@
 package software.amazon.smithy.java.codegen;
 
 import java.util.List;
+import java.util.Map;
 import software.amazon.smithy.codegen.core.CodegenContext;
 import software.amazon.smithy.codegen.core.SmithyIntegration;
 import software.amazon.smithy.java.codegen.writer.JavaWriter;
+import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.traits.Trait;
 
 /**
@@ -45,4 +47,17 @@ public interface JavaCodegenIntegration
      * @param context code generation context whose settings may be customized.
      */
     default void customizeSettings(CodeGenerationContext context) {}
+
+    /**
+     * Traits that declare server features, by trait id, each with the id of its feature. A generated server
+     * service carries a declaration of the feature wherever its model applies one of these traits to the service,
+     * to a resource or to an operation. This is how a distribution ships the mappings of its own traits without
+     * every service repeating a setting.
+     *
+     * <p>The same trait mapped to the same feature by several sources is one mapping; one trait mapped to two
+     * features fails code generation. Nothing is taken from the order integrations are found in.
+     */
+    default Map<ShapeId, String> serverFeatureTraits() {
+        return Map.of();
+    }
 }

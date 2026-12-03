@@ -2,6 +2,28 @@ $version: "2.0"
 
 namespace smithy.java.codegen.server.only.test
 
+/// A trait of the test's own that declares a server feature.
+@trait(selector: ":is(service, resource, operation)")
+@smithy.java.server#feature(id: "smithy.java.codegen.test#rateLimit")
+structure rateLimit {
+    @required
+    requestsPerSecond: Integer
+
+    burst: Integer
+
+    tags: TagList
+}
+
+list TagList {
+    member: String
+}
+
+/// A trait that the featureTraits setting maps to a feature.
+@trait(selector: ":is(service, resource, operation)")
+structure audited {}
+
+@rateLimit(requestsPerSecond: 200)
+@audited
 service TestService {
     version: "today"
     operations: [
@@ -47,6 +69,7 @@ operation GetBeer {
     output: GetBeerOutput
 }
 
+@rateLimit(requestsPerSecond: 20, burst: 5, tags: ["a\"b", "c"])
 operation Echo {
     input: EchoInput
     output: EchoOutput

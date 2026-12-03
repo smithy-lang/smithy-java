@@ -7,22 +7,30 @@ package software.amazon.smithy.java.server;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import software.amazon.smithy.java.server.Assembler.Contribution;
 import software.amazon.smithy.java.server.Assembler.Instance;
 import software.amazon.smithy.java.server.Assembler.PluginDecl;
+import software.amazon.smithy.java.server.Declarations.Disable;
 import software.amazon.smithy.java.server.Declarations.Enable;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.FeatureReport;
+import software.amazon.smithy.java.server.plugins.AssemblyReport.ModelFeatureOutcome;
+import software.amazon.smithy.java.server.plugins.AssemblyReport.ModelFeatureReport;
 import software.amazon.smithy.java.server.plugins.Feature;
 import software.amazon.smithy.java.server.plugins.PluginDescriptor;
 import software.amazon.smithy.java.server.plugins.PluginEnvironment;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
+import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
  * Which plugins are available, which plugin provides each feature, and which instances of which plugins are
@@ -86,7 +94,9 @@ final class Instances {
             all.add(instance);
         }
         start();
+        model();
         close();
+        supersededByARequirement();
         for (var instance : active.values()) {
             instance.place();
         }
@@ -94,6 +104,7 @@ final class Instances {
         all.addAll(active.values());
         all.sort(Comparator.comparing(instance -> instance.key));
         report();
+        modelReport();
     }
 
     // ---- the catalog
@@ -382,6 +393,341 @@ final class Instances {
         instance.declared.put(feature.id(), feature);
         if (settings != null) {
             instance.featureSettings.put(feature.id(), settings);
+        }
+    }
+
+    // ---- features declared by the models of the hosted services
+
+    /** A declaration of a hosted service's model, and what becomes of it. */
+    private static final class ModelDeclaration {
+        final Service service;
+        final String serviceId;
+        final int position;
+        final ModelFeature feature;
+        /** The operations it applies to that the service hosts. */
+        final Set<ShapeId> operations = new LinkedHashSet<>();
+        ModelFeatureOutcome outcome;
+        String detail;
+        Object settings;
+        Instance instance;
+        Provider provider;
+
+        ModelDeclaration(Service service, int position, ModelFeature feature) {
+            this.service = service;
+            this.serviceId = service.schema() == null ? "a service without a schema" : service.schema().id().toString();
+            this.position = position;
+            this.feature = feature;
+            Set<ShapeId> hosted = new HashSet<>();
+            for (var operation : service.getAllOperations()) {
+                hosted.add(operation.getApiOperation().schema().id());
+            }
+            for (var operation : feature.operations()) {
+                if (hosted.contains(operation)) {
+                    operations.add(operation);
+                }
+            }
+        }
+
+        boolean onService() {
+            return feature.shape().toString().equals(serviceId);
+        }
+
+        String describe() {
+            if (onService()) {
+                return "@" + feature.trait() + " on service " + serviceId;
+            }
+            return "@" + feature.trait() + " on " + (feature.operations().contains(feature.shape()) ? "operation "
+                    : "resource ") + feature.shape() + " of service " + serviceId;
+        }
+    }
+
+    private final List<ModelDeclaration> modelDeclarations = new ArrayList<>();
+    final List<ModelFeatureReport> modelReports = new ArrayList<>();
+
+    /**
+     * What the models declare, before the set of instances is closed. Whether a declaration is opted out, applies
+     * to nothing, or is superseded by the builder is read from the builder and the declaration alone; every other
+     * declaration is live and is a starting point of the closure like the builder's own.
+     */
+    private void model() {
+        var disables = new ArrayList<>(declarations.disables);
+        disables.sort(Comparator.comparingInt(Disable::position));
+        Set<Disable> used = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<Service> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int i = 0; i < declarations.services.size(); i++) {
+            var service = declarations.services.get(i);
+            if (!seen.add(service)) {
+                continue;
+            }
+            int position = i < declarations.servicePositions.size() ? declarations.servicePositions.get(i) : i + 1;
+            for (var feature : service.modelFeatures()) {
+                var declaration = new ModelDeclaration(service, position, feature);
+                modelDeclarations.add(declaration);
+                for (var disable : disables) {
+                    if (disable.featureId().equals(feature.feature())
+                            && (disable.service() == null
+                                    || disable.service().toString().equals(declaration.serviceId))) {
+                        used.add(disable);
+                        if (declaration.outcome == null) {
+                            declaration.outcome = ModelFeatureOutcome.OPTED_OUT;
+                            declaration.detail = disable.describe();
+                        }
+                    }
+                }
+                if (declaration.outcome != null) {
+                    continue;
+                }
+                if (declaration.operations.isEmpty()) {
+                    declaration.outcome = ModelFeatureOutcome.INEFFECTIVE;
+                    declaration.detail = "it applies to no operation the service hosts";
+                    continue;
+                }
+                String builder = enabledOnTheBuilder(feature.feature());
+                if (builder != null) {
+                    // The builder is the more specific word of the same owner. The declaration is still checked
+                    // against its feature, because the report shows its settings.
+                    var contract = contract(declaration);
+                    declaration.provider = provider(contract, "declared by the model: " + declaration.describe());
+                    declaration.settings = settings(contract, declaration);
+                    var instance = active.get(declaration.provider.plugin().id + '\0');
+                    Object own = instance.featureSettings.containsKey(contract.id())
+                            ? instance.featureSettings.get(contract.id())
+                            : contract.defaults();
+                    declaration.outcome = ModelFeatureOutcome.SUPERSEDED;
+                    declaration.detail = builder + (own.equals(declaration.settings)
+                            ? "; the settings are equal"
+                            : "; the builder's settings are " + own);
+                }
+            }
+        }
+        for (var disable : disables) {
+            if (!used.contains(disable)) {
+                throw new ServerAssemblyException(
+                        "Cannot build server: an opt-out matches no declaration of a model\n  "
+                                + disable.describe() + "\n  " + declared()
+                                + "\n  Remove the call: an opt-out that turns nothing off would hide a mistake.");
+            }
+        }
+
+        // Live declarations, feature by feature in the order of their ids.
+        Map<String, List<ModelDeclaration>> forTheServer = new TreeMap<>();
+        for (var declaration : modelDeclarations) {
+            if (declaration.outcome != null) {
+                continue;
+            }
+            var contract = contract(declaration);
+            declaration.provider = provider(contract, "declared by the model: " + declaration.describe());
+            declaration.settings = settings(contract, declaration);
+            if (contract.isModelServerWide()) {
+                if (!declaration.onService()) {
+                    throw new ServerAssemblyException("Cannot build server: feature " + contract.id()
+                            + " is for the whole server, and a model declares it on a shape inside a service\n  "
+                            + declaration.describe() + "\n  Its trait belongs on services only. Move the trait to "
+                            + "the service, or opt the declaration out.");
+                }
+                forTheServer.computeIfAbsent(contract.id(), id -> new ArrayList<>()).add(declaration);
+                continue;
+            }
+            var plugin = declaration.provider.plugin();
+            String name = "model:" + contract.id() + "@" + declaration.serviceId
+                    + (declaration.onService() ? "" : ":" + declaration.feature.shape());
+            String key = plugin.id + '\0' + name;
+            if (active.containsKey(key)) {
+                throw new ServerAssemblyException("Cannot build server: 2 hosted services have the id "
+                        + declaration.serviceId + " and both declare feature " + contract.id() + "\n  "
+                        + declaration.describe() + "\n  A model's declaration is named by its service. Host the "
+                        + "services in two servers, or opt the feature out and enable it on the builder.");
+            }
+            var instance = new Instance(plugin.id, name, plugin.plugin, plugin.descriptor, plugin.implementation);
+            var service = declaration.service;
+            var operations = declaration.operations;
+            instance.scope = (hosted, operation) -> hosted == service && operations.contains(operation.schema().id());
+            instance.activate(0, declaration.position, "declared by the model: " + declaration.describe());
+            active.put(key, instance);
+            work.add(instance);
+            declare(instance, contract, declaration.settings);
+            declaration.instance = instance;
+            declaration.outcome = ModelFeatureOutcome.BOUND;
+        }
+        for (var live : forTheServer.entrySet()) {
+            forTheServer(live.getKey(), live.getValue());
+        }
+    }
+
+    /**
+     * A feature for the whole server that models declare: every hosted service that has operations must carry it,
+     * with equal settings, or it would be applied to a service whose model did not ask for it.
+     */
+    private void forTheServer(String featureId, List<ModelDeclaration> live) {
+        var first = live.get(0);
+        for (var declaration : modelDeclarations) {
+            if (declaration.feature.feature().equals(featureId)
+                    && declaration.outcome == ModelFeatureOutcome.OPTED_OUT) {
+                throw new ServerAssemblyException("Cannot build server: feature " + featureId
+                        + " is for the whole server, and is opted out for one service while another declares it\n  "
+                        + "opted out:  " + declaration.describe() + "   (" + declaration.detail + ")\n  declared:   "
+                        + first.describe() + "\n  It would still act on the service that opted out. Opt it out for "
+                        + "every service with\n  ServerBuilder.disableModelFeature(\"" + featureId
+                        + "\"), or enable it "
+                        + "on the builder.");
+            }
+        }
+        Set<Service> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (var service : declarations.services) {
+            if (!seen.add(service) || service.getAllOperations().isEmpty()) {
+                continue;
+            }
+            ModelDeclaration own = null;
+            for (var declaration : live) {
+                if (declaration.service == service) {
+                    own = declaration;
+                }
+            }
+            if (own == null) {
+                String id = service.schema() == null ? "a service without a schema" : service.schema().id().toString();
+                throw new ServerAssemblyException("Cannot build server: feature " + featureId
+                        + " is for the whole server, and a hosted service does not declare it\n  declared:      "
+                        + first.describe() + "\n  not declared:  service " + id + "\n  It would be applied to a "
+                        + "service whose model did not ask for it. Enable the feature on the builder to\n  decide for "
+                        + "the server, or opt it out.");
+            }
+            if (!own.settings.equals(first.settings)) {
+                throw new ServerAssemblyException("Cannot build server: feature " + featureId
+                        + " is for the whole server, and hosted services declare it with different settings\n  "
+                        + first.describe() + "   " + first.settings + "\n  " + own.describe() + "   " + own.settings
+                        + "\n  Enable the feature on the builder to decide for the server, or opt it out.");
+            }
+        }
+        var plugin = first.provider.plugin();
+        Instance instance = null;
+        for (var declaration : live) {
+            instance = serverWide(plugin, 0, declaration.position, "declared by the model: " + declaration.describe());
+            declaration.instance = instance;
+            declaration.outcome = ModelFeatureOutcome.BOUND;
+        }
+        declare(instance, features.get(featureId), first.settings);
+    }
+
+    /**
+     * After the closure, on the final set: a live declaration for some operations of a feature that something
+     * other than the application also declared for the whole server. Equal settings: the declaration is
+     * superseded. Other settings: the model and the requirement contradict each other, and the application
+     * decides. Removing the named instance changes nothing else: the same plugin's instance for the whole server
+     * keeps every requirement of its descriptor in effect.
+     */
+    private void supersededByARequirement() {
+        for (var declaration : modelDeclarations) {
+            var named = declaration.instance;
+            if (declaration.outcome != ModelFeatureOutcome.BOUND || !named.named()) {
+                continue;
+            }
+            String featureId = declaration.feature.feature();
+            var whole = active.get(named.pluginId + '\0');
+            if (whole == null || !whole.declared.containsKey(featureId)) {
+                continue;
+            }
+            var contract = features.get(featureId);
+            Object settings = whole.featureSettings.containsKey(featureId)
+                    ? whole.featureSettings.get(featureId)
+                    : contract.defaults();
+            whole.place();
+            if (!settings.equals(declaration.settings)) {
+                throw new ServerAssemblyException("Cannot build server: the model and a requirement disagree about "
+                        + "the settings of feature " + featureId + "\n  declared by the model: "
+                        + declaration.describe() + "   settings: " + declaration.settings
+                        + "\n  for the whole server:  " + whole.label() + "   "
+                        + String.join("; ", whole.originTexts()) + "   settings: " + settings
+                        + "\n  Enable the feature on the builder to decide, or opt the model's declaration out "
+                        + "with\n  ServerBuilder.disableModelFeature(\"" + featureId + "\").");
+            }
+            active.remove(named.pluginId + '\0' + named.name);
+            declaration.instance = whole;
+            declaration.outcome = ModelFeatureOutcome.SUPERSEDED;
+            declaration.detail = whole.label() + " for the whole server (" + String.join("; ", whole.originTexts())
+                    + "); the settings are equal";
+        }
+    }
+
+    /** The builder call that declares a feature for the whole server, or null. */
+    private String enabledOnTheBuilder(String featureId) {
+        var enables = new ArrayList<>(declarations.enables);
+        enables.sort(Comparator.comparingInt(Enable::position));
+        for (var enable : enables) {
+            if (enable.name() == null && enable.feature().id().equals(featureId)) {
+                return enable.describe();
+            }
+        }
+        var added = new ArrayList<>(declarations.plugins);
+        added.sort(Comparator.comparingInt(PluginDecl::position));
+        for (var plugin : added) {
+            for (var provided : plugin.plugin().descriptor().providedFeatures()) {
+                if (provided.id().equals(featureId)) {
+                    return origin(plugin);
+                }
+            }
+        }
+        return null;
+    }
+
+    /** The feature a model's declaration is of, checked against the trait that declared it. */
+    private Feature<?> contract(ModelDeclaration declaration) {
+        String featureId = declaration.feature.feature();
+        var contract = features.get(featureId);
+        if (contract == null) {
+            throw new ServerAssemblyException("Cannot build server: no plugin provides feature " + featureId
+                    + "\n  declared by the model: " + declaration.describe() + "\n  " + available()
+                    + "\n  Add a dependency on a plugin that provides the feature, or opt this declaration out "
+                    + "with\n  ServerBuilder.disableModelFeature(\"" + featureId + "\").");
+        }
+        if (!declaration.feature.trait().equals(contract.modelTrait())) {
+            throw new ServerAssemblyException("Cannot build server: the generated service maps "
+                    + declaration.feature.trait() + " to " + featureId + ", but that feature "
+                    + (contract.modelTrait() == null ? "cannot be declared by a model"
+                            : "is declared by " + contract.modelTrait())
+                    + "\n  declared by the model: " + declaration.describe() + "\n  What code generation was told "
+                    + "and the feature's contract disagree. Correct the mapping given to code\n  generation, or opt "
+                    + "this declaration out.");
+        }
+        return contract;
+    }
+
+    private static Object settings(Feature<?> contract, ModelDeclaration declaration) {
+        try {
+            return contract.settingsFromTrait(declaration.feature.value());
+        } catch (RuntimeException e) {
+            throw new ServerAssemblyException("Cannot build server: the model's settings for " + contract.id()
+                    + " are refused\n  " + declaration.describe() + ": " + e.getMessage());
+        }
+    }
+
+    /** What the models declare, for a message. */
+    private String declared() {
+        if (modelDeclarations.isEmpty()) {
+            return "The models of the hosted services declare no feature.";
+        }
+        var text = new StringBuilder("declared by the models:");
+        for (var declaration : modelDeclarations) {
+            text.append("\n    ").append(declaration.feature.feature()).append("   ").append(declaration.describe());
+        }
+        return text.toString();
+    }
+
+    private void modelReport() {
+        for (var declaration : modelDeclarations) {
+            String detail = declaration.detail;
+            if (declaration.outcome == ModelFeatureOutcome.BOUND) {
+                var operations = new ArrayList<String>();
+                for (var operation : declaration.operations) {
+                    operations.add(operation.getName());
+                }
+                detail = declaration.instance.label()
+                        + (declaration.instance.named() ? "   operations: " + String.join(", ", operations) : "");
+            }
+            modelReports.add(new ModelFeatureReport(declaration.feature.feature(),
+                    declaration.describe(),
+                    declaration.outcome,
+                    detail,
+                    declaration.settings == null ? null : declaration.settings.toString()));
         }
     }
 

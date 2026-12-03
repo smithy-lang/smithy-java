@@ -71,9 +71,25 @@ final class Declarations {
         }
     }
 
+    /**
+     * The application's opting out of what a model declares.
+     *
+     * @param position where the call is among the builder's declarations, from 1
+     * @param service the service it is for, or null for every hosted service
+     */
+    record Disable(int position, String featureId, ShapeId service) {
+        String describe() {
+            return "ServerBuilder.disableModelFeature(" + featureId + (service == null ? "" : ", " + service)
+                    + ") (declaration " + position + ")";
+        }
+    }
+
     /** How many declarations were taken: the position of the last one, from 1. */
     int count;
     final List<Service> services = new ArrayList<>();
+    /** For each service, the position of its addService call. */
+    final List<Integer> servicePositions = new ArrayList<>();
+    final List<Disable> disables = new ArrayList<>();
     final List<Hand> hands = new ArrayList<>();
     final List<PluginDecl> plugins = new ArrayList<>();
     final List<Enable> enables = new ArrayList<>();
@@ -97,6 +113,8 @@ final class Declarations {
         var copy = new Declarations();
         copy.count = count;
         copy.services.addAll(services);
+        copy.servicePositions.addAll(servicePositions);
+        copy.disables.addAll(disables);
         copy.hands.addAll(hands);
         copy.plugins.addAll(plugins);
         copy.enables.addAll(enables);

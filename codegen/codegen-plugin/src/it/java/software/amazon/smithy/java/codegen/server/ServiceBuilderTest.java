@@ -28,6 +28,7 @@ import smithy.java.codegen.server.only.test.service.TestService;
 import software.amazon.smithy.java.server.Operation;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.Service;
+import software.amazon.smithy.model.shapes.ShapeId;
 
 public class ServiceBuilderTest {
 
@@ -98,6 +99,39 @@ public class ServiceBuilderTest {
         Operation<UnimplementedInput, UnimplementedOutput> unimplemented = service.getOperation("Unimplemented");
         assertThat(unimplemented.handler().handle(UnimplementedInput.builder().build(), null).getValue().getString())
                 .isEqualTo("unimplemented");
+    }
+
+    @Test
+    void theGeneratedServiceCarriesTheFeaturesItsModelDeclares() {
+        var service = TestService.create(new TestServiceImpl());
+        String namespace = "smithy.java.codegen.server.only.test#";
+        var features = service.modelFeatures();
+        // Sorted by feature and then by the shape that carries the trait.
+        assertThat(features).extracting(f -> f.feature() + " " + f.shape().getName())
+                .containsExactly(
+                        "smithy.java.codegen.test#audit TestService",
+                        "smithy.java.codegen.test#rateLimit Echo",
+                        "smithy.java.codegen.test#rateLimit TestService");
+
+        // Mapped by the featureTraits setting; an annotation trait's value is an empty document.
+        var audit = features.get(0);
+        assertThat(audit.trait()).isEqualTo(ShapeId.from(namespace + "audited"));
+        assertThat(audit.operations()).hasSize(6);
+        assertThat(audit.value().asStringMap()).isEmpty();
+
+        // Mapped by the meta-trait on the trait's definition. The closest declaration wins: Echo carries its own.
+        var onEcho = features.get(1);
+        assertThat(onEcho.operations()).extracting(ShapeId::getName)
+                .containsExactly("Echo");
+        assertThat(onEcho.value().getMember("requestsPerSecond").asInteger()).isEqualTo(20);
+        assertThat(onEcho.value().getMember("burst").asInteger()).isEqualTo(5);
+        assertThat(onEcho.value().getMember("tags").asList()).extracting(d -> d.asString())
+                .containsExactly("a\"b", "c");
+        var onService = features.get(2);
+        assertThat(onService.operations()).extracting(ShapeId::getName)
+                .containsExactly("EchoHandler", "GetBeer", "GetError", "Missing", "Unimplemented");
+        assertThat(onService.value().getMember("requestsPerSecond").asInteger()).isEqualTo(200);
+        assertThat(onService.value().getMember("burst")).isNull();
     }
 
     @Test

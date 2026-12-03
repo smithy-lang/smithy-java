@@ -377,6 +377,68 @@ Server.builder()
 - Where the tie key decides, what the application declared comes first, in its order; plugins that are active only
   because another requires them come after, by plugin id.
 
+### Features declared by the model
+
+A feature can also be declared where the service is described: by a trait on the service, on a resource or on an
+operation. `Server.builder().addService(shop).build()` is then enough.
+
+The trait's definition says which feature it declares, and the feature's contract names the trait and turns its
+value into settings:
+
+```smithy
+@trait(selector: ":is(service, resource, operation)")
+@smithy.java.server#feature(id: "example.features#rateLimit")
+structure rateLimit { @required requestsPerSecond: Integer, burst: Integer }
+
+@rateLimit(requestsPerSecond: 200)
+service CoffeeShop { operations: [GetMenu, CreateOrder] }
+
+@rateLimit(requestsPerSecond: 20, burst: 5)
+operation CreateOrder {}
+```
+
+```java
+public static final Feature<RateLimitSettings> RATE_LIMIT = Feature
+        .builder("example.features#rateLimit", RateLimitSettings.class, new RateLimitSettings(100, 100))
+        .modelTrait(ShapeId.from("example#rateLimit"), RateLimitSettings::fromTrait)   // from a Document
+        .build();
+```
+
+Code generation writes the declarations into the generated service (`Service.modelFeatures()`), with each trait's
+value and the operations it applies to, so what the model asks for does not depend on what is on the classpath
+when the server runs. Only the plugin that provides the feature is looked up there, and **a missing one fails the
+build**; it is not skipped. A trait is tied to a feature at code generation in one of three ways: the meta-trait
+`smithy.java.server#feature` on the trait's definition (its Smithy definition ships with `server-api`); the code
+generator's setting `"featureTraits": {"other.ns#audited": "example.features#audit"}` for a trait whose
+definition is somebody else's; or a code generation integration (`JavaCodegenIntegration.serverFeatureTraits()`).
+One trait mapped to two features fails code generation. `smithy.api#cors` is not a feature: CORS is built into
+the pipeline.
+
+- **The closest declaration wins** for each operation: the trait on the operation, else on the resource it is
+  bound to and that resource's parents, else on the service. Each shape that carries the trait becomes one named
+  instance of the provider, scoped to its operations, with the trait's value as settings:
+  `example.rate-limit[model:example.features#rateLimit@example#CoffeeShop:example#CreateOrder]`. A service that
+  does not carry the trait, and requests that are never routed, do not meet it.
+- **The builder supersedes the model.** `enable(RATE_LIMIT, settings)` for the whole server, or `addPlugin` of the
+  provider, replaces every declaration of that feature by the models, and the report lists what was replaced. A
+  named instance on the builder runs beside the model's.
+- **Opting out.** `disableModelFeature(RATE_LIMIT)`, or with a service id for one service, or with the feature's
+  id as a string when no plugin that knows the feature is present. An opt-out that matches nothing fails the
+  build.
+- A plugin's requirement of the same feature for the whole server supersedes a declaration with equal settings,
+  and fails the build for one with other settings: the application then decides on the builder.
+- A feature whose plugin must act on the whole server (it contributes the authorizer, say) says
+  `modelServerWide()` in its contract: the trait then belongs on services only, every hosted service must carry
+  it with equal settings, and it is declared for the provider's instance for the whole server.
+- The settings are made by the feature's function and the settings type's constructor; a value they refuse fails
+  the build with the shape and the trait. A whole number that fits an `int` arrives as an integer document.
+- A model's declaration is placed, where the tie key decides, at the position of its service's `addService`.
+- A `Service` that wraps another passes `modelFeatures()` on, keeping the operations it keeps (`FilteredService`
+  does). A service assembled by hand declares the same with `ServiceBuilder.modelFeature(...)`.
+
+`report.modelFeatures()` says for each declaration whether it is bound and to which instance, superseded and by
+what, opted out and by which call, or ineffective because it applies to no operation.
+
 A test supplies the plugins instead of discovering them: `builder.resolve(PluginEnvironment.isolated(plugins))`.
 The report then says the environment was explicit.
 

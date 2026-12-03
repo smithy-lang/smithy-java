@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.server.core;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -18,6 +19,7 @@ import software.amazon.smithy.java.core.schema.SchemaIndex;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.framework.model.UnknownOperationException;
+import software.amazon.smithy.java.server.ModelFeature;
 import software.amazon.smithy.java.server.Operation;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.model.shapes.ShapeId;
@@ -109,5 +111,32 @@ public final class FilteredService implements Service {
     @Override
     public Set<ShapeId> protocols() {
         return delegate.protocols();
+    }
+
+    /**
+     * The features the delegate's model declares, each for the operations this service keeps. A declaration whose
+     * operations are all filtered out is passed on without any, and creates nothing.
+     */
+    @Override
+    public List<ModelFeature> modelFeatures() {
+        var kept = new HashSet<ShapeId>();
+        for (var operation : operationList) {
+            kept.add(operation.getApiOperation().schema().id());
+        }
+        var features = new ArrayList<ModelFeature>();
+        for (var feature : delegate.modelFeatures()) {
+            var operations = new ArrayList<ShapeId>();
+            for (var operation : feature.operations()) {
+                if (kept.contains(operation)) {
+                    operations.add(operation);
+                }
+            }
+            features.add(new ModelFeature(feature.feature(),
+                    feature.trait(),
+                    feature.shape(),
+                    feature.value(),
+                    operations));
+        }
+        return features;
     }
 }

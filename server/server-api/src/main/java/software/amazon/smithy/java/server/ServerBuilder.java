@@ -55,7 +55,7 @@ public final class ServerBuilder {
 
     public ServerBuilder addService(Service service) {
         declared.services.add(Objects.requireNonNull(service, "service"));
-        declared.count++;
+        declared.servicePositions.add(++declared.count);
         return this;
     }
 
@@ -148,6 +148,36 @@ public final class ServerBuilder {
                 Objects.requireNonNull(feature, "feature"),
                 feature.settingsType().cast(Objects.requireNonNull(settings, "settings")),
                 Objects.requireNonNull(scope, "scope")));
+        return this;
+    }
+
+    /**
+     * Turns off a feature that the models of the hosted services declare: their declarations of it create
+     * nothing. An opt-out that matches no declaration fails when the server is built, so that a stale one does
+     * not linger. It removes the models' declarations and nothing else.
+     */
+    public ServerBuilder disableModelFeature(Feature<?> feature) {
+        return disableModelFeature(feature.id());
+    }
+
+    /** As {@link #disableModelFeature(Feature)}, by the feature's id, for when no plugin that knows it is present. */
+    public ServerBuilder disableModelFeature(String featureId) {
+        declared.disables.add(new Declarations.Disable(++declared.count,
+                Objects.requireNonNull(featureId, "featureId"),
+                null));
+        return this;
+    }
+
+    /** As {@link #disableModelFeature(Feature)}, for the declarations of one hosted service. */
+    public ServerBuilder disableModelFeature(Feature<?> feature, ShapeId service) {
+        return disableModelFeature(feature.id(), service);
+    }
+
+    /** As {@link #disableModelFeature(String)}, for the declarations of one hosted service. */
+    public ServerBuilder disableModelFeature(String featureId, ShapeId service) {
+        declared.disables.add(new Declarations.Disable(++declared.count,
+                Objects.requireNonNull(featureId, "featureId"),
+                Objects.requireNonNull(service, "service")));
         return this;
     }
 

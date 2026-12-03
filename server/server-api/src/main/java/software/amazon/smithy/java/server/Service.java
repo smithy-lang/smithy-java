@@ -46,6 +46,14 @@ public interface Service {
     }
 
     /**
+     * The features this service's model declares. Generated; empty for a service without any. A service that
+     * wraps another passes them on, keeping for each only the operations it keeps.
+     */
+    default List<ModelFeature> modelFeatures() {
+        return List.of();
+    }
+
+    /**
      * Creates a builder for a service with the given model.
      *
      * @param schema service schema, carrying the service's traits

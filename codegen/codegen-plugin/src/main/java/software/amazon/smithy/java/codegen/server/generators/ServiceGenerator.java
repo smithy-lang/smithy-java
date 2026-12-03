@@ -67,6 +67,8 @@ public final class ServiceGenerator implements
                 serverSymbol.expectProperty(ServerSymbolProperties.TYPES_NAMESPACE) + ".GeneratedSchemaIndex";
         var protocols = new ArrayList<>(ServiceIndex.of(directive.model()).getProtocols(shape).keySet());
         protocols.sort(null);
+        var modelFeatures =
+                ModelFeatures.of(directive.model(), shape, ModelFeatures.mappings(directive.context()));
         directive.context()
                 .writerDelegator()
                 .useFileWriter(
@@ -127,7 +129,8 @@ public final class ServiceGenerator implements
                                             operations,
                                             errorSymbols,
                                             generatedSchemaIndex,
-                                            protocols));
+                                            protocols,
+                                            modelFeatures));
                             writer.write(template);
                             writer.popState();
                         });
@@ -153,7 +156,8 @@ public final class ServiceGenerator implements
             List<OperationInfo> operations,
             List<Symbol> errorSymbols,
             String generatedSchemaIndex,
-            List<ShapeId> protocols) implements Runnable {
+            List<ShapeId> protocols,
+            List<ModelFeatures.Declaration> modelFeatures) implements Runnable {
 
         @Override
         public void run() {
@@ -197,6 +201,7 @@ public final class ServiceGenerator implements
                                     }
                                     return ${serviceType:T}.builder($$SCHEMA, TYPE_REGISTRY, SCHEMA_INDEX)
                                         .protocols(${#protocols}${shapeId:T}.from(${value:S})${^key.last}, ${/key.last}${/protocols})
+                                        ${modelFeatures:C|}
                                         ${bind:C|}
                                         .build();
                                 }
@@ -226,6 +231,28 @@ public final class ServiceGenerator implements
             writer.putContext("serializableStruct",
                     software.amazon.smithy.java.core.schema.SerializableStruct.class);
             writer.putContext("protocols", protocols.stream().map(ShapeId::toString).toList());
+            // The features the model declares, with each trait's value: compiled in, so that what the model
+            // asks for does not depend on what is on the classpath when the server runs.
+            writer.putContext("modelFeatures", writer.consumer(w -> {
+                for (var feature : modelFeatures) {
+                    var operations = new StringBuilder();
+                    for (var operation : feature.operations()) {
+                        operations.append(operations.isEmpty() ? "" : ", ")
+                                .append(w.format("$T.from($S)", ShapeId.class, operation.toString()));
+                    }
+                    w.write(".modelFeature(new $T($S, $T.from($S), $T.from($S), $L, $T.<$T>of($L)))",
+                            software.amazon.smithy.java.server.ModelFeature.class,
+                            feature.feature(),
+                            ShapeId.class,
+                            feature.trait().toString(),
+                            ShapeId.class,
+                            feature.shape().toString(),
+                            ModelFeatures.document(feature.value()),
+                            List.class,
+                            ShapeId.class,
+                            operations);
+                }
+            }));
             writer.putContext("fields", writer.consumer(w -> {
                 for (var operation : operations) {
                     w.write("private $T<$T, $T> $L;",
