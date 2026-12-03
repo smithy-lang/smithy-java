@@ -304,6 +304,35 @@ class ManagedServerTest {
     }
 
     @Test
+    void anEngineThatThrowsTheSameExceptionFromItsStartAndItsShutdownIsStillUndone() {
+        var broken = new IllegalStateException("engine broke");
+        Server engine = new Server() {
+            @Override
+            public void start() {
+                throw broken;
+            }
+
+            @Override
+            public List<InetSocketAddress> localAddresses() {
+                return List.of();
+            }
+
+            @Override
+            public CompletableFuture<Void> shutdown() {
+                throw broken;
+            }
+        };
+        var owner = ServerOwner.claim(config(new Recording("a", false, false)),
+                "a server",
+                PipelineFixtures.twoProtocols());
+        var server = ManagedServer.of(owner, engine);
+        // The caller gets the engine's failure, and the lifecycle is stopped all the same.
+        assertThatThrownBy(server::start).isSameAs(broken);
+        assertThat(broken.getSuppressed()).isEmpty();
+        assertThat(events).containsExactly("start a", "stop a");
+    }
+
+    @Test
     void everyStopIsAttemptedAndTheFailuresAreReportedAfterAllOfThem() {
         var engine = new Engine();
         var server = managed(config(new Recording("a", false, true), new Recording("b", false, true)), engine);

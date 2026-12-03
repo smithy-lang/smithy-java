@@ -124,7 +124,12 @@ public final class ManagedServer implements Server {
      * were any. Whatever path a start ends on, a shutdown future that was handed out is settled.
      */
     private void settle(List<Throwable> cleanup, Throwable primary) {
-        cleanup.forEach(primary::addSuppressed);
+        for (var failure : cleanup) {
+            // An engine may throw from its shutdown the very exception it threw from its start.
+            if (failure != primary) {
+                primary.addSuppressed(failure);
+            }
+        }
         if (requestedWhileStarting == null) {
             return;
         }
