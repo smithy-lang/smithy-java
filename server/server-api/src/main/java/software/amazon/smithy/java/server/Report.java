@@ -15,6 +15,8 @@ import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import software.amazon.smithy.java.metrics.CountKey;
+import software.amazon.smithy.java.metrics.LevelKey;
 import software.amazon.smithy.java.server.Assembler.Contribution;
 import software.amazon.smithy.java.server.Assembler.Edge;
 import software.amazon.smithy.java.server.Assembler.RuleState;
@@ -116,7 +118,11 @@ final class Report implements AssemblyReport {
         this.metricsSinks = List.copyOf(slots.sinkLines);
         var keyNames = new ArrayList<String>();
         for (var key : slots.metricKeys) {
-            keyNames.add(key.name());
+            // A key is its kind, its name and its unit: a count and a property of one name are two keys.
+            String kind = key.getClass().getSimpleName().replace("Key", "").toLowerCase(java.util.Locale.ROOT);
+            String unit = key instanceof CountKey count ? " in " + count.unit()
+                    : key instanceof LevelKey level ? " in " + level.unit() : "";
+            keyNames.add(kind + " " + key.name() + unit);
         }
         this.metricKeys = List.copyOf(keyNames);
         var protocolIds = new ArrayList<String>();
@@ -210,7 +216,7 @@ final class Report implements AssemblyReport {
             }
         }
         this.ineffective = List.copyOf(takesPartNowhere);
-        this.digest = digest(body(), contributions, names);
+        this.digest = digest(body(), contributions, names, this.settings);
     }
 
     @Override
@@ -715,10 +721,21 @@ final class Report implements AssemblyReport {
     }
 
     /** Of the text, and of what the text abbreviates: every operation each scope selected, service by service. */
-    private static String digest(String body, List<Contribution> contributions, Names names) {
+    private static String digest(
+            String body,
+            List<Contribution> contributions,
+            Names names,
+            List<SettingReport> settings
+    ) {
         try {
             var sha = MessageDigest.getInstance("SHA-256");
             sha.update(body.getBytes(StandardCharsets.UTF_8));
+            // The text leaves out the settings that have the server's defaults. Their values are decisions too:
+            // a default that changes from one release to the next changes the digest.
+            for (var setting : settings) {
+                sha.update((byte) 2);
+                sha.update((setting.name() + "=" + setting.value()).getBytes(StandardCharsets.UTF_8));
+            }
             for (var contribution : contributions) {
                 sha.update((byte) 0);
                 sha.update(contribution.id.getBytes(StandardCharsets.UTF_8));

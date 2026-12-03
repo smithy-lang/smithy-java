@@ -10,10 +10,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -32,7 +32,7 @@ import software.amazon.smithy.java.server.plugins.ServerPlugin;
 class ManagedServerTest {
 
     /** Everything that happened, in order. */
-    private final List<String> events = new ArrayList<>();
+    private final List<String> events = new CopyOnWriteArrayList<>();
 
     /** A lifecycle that records, and fails where it is told to. */
     private final class Recording implements ServerLifecycle {
@@ -69,6 +69,7 @@ class ManagedServerTest {
         boolean failStart;
         CompletableFuture<Void> done = CompletableFuture.completedFuture(null);
         private CompletableFuture<Void> shutdown;
+        final CountDownLatch shuttingDown = new CountDownLatch(1);
 
         @Override
         public void start() {
@@ -89,6 +90,7 @@ class ManagedServerTest {
             if (shutdown == null) {
                 events.add("engine shutdown");
                 shutdown = done.whenComplete((v, t) -> events.add("engine shut down"));
+                shuttingDown.countDown();
             }
             return shutdown;
         }
@@ -177,13 +179,14 @@ class ManagedServerTest {
         engine.done = new CompletableFuture<>();
         var server = managed(config(new Recording("a", false, false), new Recording("b", true, false)), engine);
         var starting = CompletableFuture.runAsync(server::start);
-        // The engine's shutdown is pending: nothing of the plugins is stopped while it is.
-        for (int i = 0; i < 200 && !events.contains("engine shutdown"); i++) {
-            Thread.sleep(10);
+        try {
+            // The engine's shutdown is pending: nothing of the plugins is stopped while it is.
+            assertThat(engine.shuttingDown.await(30, TimeUnit.SECONDS)).isTrue();
+            Thread.sleep(50);
+            assertThat(events).containsExactly("start a", "start b fails", "engine shutdown");
+        } finally {
+            engine.done.complete(null);
         }
-        Thread.sleep(50);
-        assertThat(events).containsExactly("start a", "start b fails", "engine shutdown");
-        engine.done.complete(null);
         assertThatThrownBy(starting::join).hasRootCauseMessage("cannot start b");
         assertThat(events).containsExactly("start a", "start b fails", "engine shutdown", "engine shut down", "stop a");
     }
@@ -221,6 +224,64 @@ class ManagedServerTest {
         assertThat(server.get().shutdown()).isSameAs(shutdown.get());
         assertThatThrownBy(() -> server.get().start()).isInstanceOf(IllegalStateException.class)
                 .hasMessage("A server starts once, and this one is stopped");
+    }
+
+    @Test
+    void aShutdownAskedForFromInsideAStartIsSettledWhateverBecomesOfTheStart() {
+        // The lifecycle asks for a shutdown and then fails; an earlier one fails to stop.
+        var server = new AtomicReference<Server>();
+        var shutdown = new AtomicReference<CompletableFuture<Void>>();
+        ServerLifecycle asksAndFails = new ServerLifecycle() {
+            @Override
+            public void start() throws Exception {
+                shutdown.set(server.get().shutdown());
+                throw new IOException("initialization failed");
+            }
+
+            @Override
+            public void stop() {
+                events.add("stop asks");
+            }
+        };
+        server.set(managed(config(new Recording("a", false, false), asksAndFails), new Engine()));
+        assertThatThrownBy(() -> server.get().start()).isInstanceOf(IllegalStateException.class)
+                .hasRootCauseMessage("initialization failed");
+        // Undone and settled: the future that was handed out is complete, and stays the server's shutdown.
+        assertThat(shutdown.get()).isCompleted();
+        assertThat(server.get().shutdown()).isSameAs(shutdown.get());
+        assertThat(events).containsExactly("start a", "engine shutdown", "engine shut down", "stop a");
+
+        events.clear();
+        ServerLifecycle asks = new ServerLifecycle() {
+            @Override
+            public void start() {
+                shutdown.set(server.get().shutdown());
+            }
+
+            @Override
+            public void stop() {
+                events.add("stop asks");
+            }
+        };
+        server.set(managed(config(new Recording("a", false, true), asks), new Engine()));
+        assertThatThrownBy(() -> server.get().start()).isInstanceOf(IllegalStateException.class)
+                .hasMessage("The server was shut down while it was starting")
+                .satisfies(e -> assertThat(e.getSuppressed()).hasSize(1));
+        // What failed while undoing reaches whoever holds the shutdown's future.
+        assertThat(shutdown.get()).isCompletedExceptionally();
+        assertThatThrownBy(() -> shutdown.get().join()).hasStackTraceContaining("cannot stop a");
+        assertThat(events).containsExactly("start a", "engine shutdown", "engine shut down", "stop asks", "stop a");
+        server.get().shutdown();
+        assertThat(events).hasSize(5);
+
+        // The engine's shutdown fails after a shutdown was asked for from inside the start.
+        events.clear();
+        var engine = new Engine();
+        engine.done = CompletableFuture.failedFuture(new IllegalStateException("engine broke"));
+        server.set(managed(config(asks), engine));
+        assertThatThrownBy(() -> server.get().start()).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> shutdown.get().join()).hasStackTraceContaining("engine broke");
+        assertThat(events).containsExactly("engine shutdown", "engine shut down", "stop asks");
     }
 
     @Test

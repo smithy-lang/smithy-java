@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.server.core;
 
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -83,7 +84,7 @@ public final class ManagedServer implements Server {
                 }
             } catch (RuntimeException | Error e) {
                 state = State.FAILED;
-                undoStart(e);
+                settle(undoStart(), e);
                 throw e;
             }
             if (shutdown != null) {
@@ -91,8 +92,7 @@ public final class ManagedServer implements Server {
                 // to serve: what did start is undone, and the shutdown that was asked for is then complete.
                 var failure = new IllegalStateException("The server was shut down while it was starting");
                 state = State.STOPPED;
-                undoStart(failure);
-                requestedWhileStarting.complete(null);
+                settle(undoStart(), failure);
                 throw failure;
             }
             state = State.RUNNING;
@@ -104,15 +104,36 @@ public final class ManagedServer implements Server {
      * Undoes a start that did not finish. First the engine, which was constructed and may hold threads and
      * sockets even if it never bound: its shutdown completes before any plugin resource goes away, so that no
      * listener accepts requests over stopped plugins. Then the lifecycles that had started, in reverse.
+     *
+     * @return what failed while undoing
      */
-    private void undoStart(Throwable primary) {
+    private List<Throwable> undoStart() {
+        var failures = new ArrayList<Throwable>();
         try {
             engine.shutdown().join();
         } catch (Throwable t) {
-            primary.addSuppressed(t);
+            failures.add(t);
         }
-        for (var failure : owner.stopLifecycles()) {
-            primary.addSuppressed(failure);
+        failures.addAll(owner.stopLifecycles());
+        return failures;
+    }
+
+    /**
+     * Ends a start that was undone: what failed while undoing is attached to the failure the caller of start
+     * gets, and a shutdown that was asked for from inside the start is completed, with those failures if there
+     * were any. Whatever path a start ends on, a shutdown future that was handed out is settled.
+     */
+    private void settle(List<Throwable> cleanup, Throwable primary) {
+        cleanup.forEach(primary::addSuppressed);
+        if (requestedWhileStarting == null) {
+            return;
+        }
+        if (cleanup.isEmpty()) {
+            requestedWhileStarting.complete(null);
+        } else {
+            var failure = new IllegalStateException(cleanup.size() + " failures while the server shut down");
+            cleanup.forEach(failure::addSuppressed);
+            requestedWhileStarting.completeExceptionally(failure);
         }
     }
 

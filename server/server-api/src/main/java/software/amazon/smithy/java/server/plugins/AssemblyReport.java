@@ -204,7 +204,10 @@ public interface AssemblyReport {
     /** The metrics sinks in the order they are handed a record, each as its id and where it came from. */
     List<String> metricsSinks();
 
-    /** The names of the metric keys that have a fixed place in every request's record. */
+    /**
+     * The metric keys that have a fixed place in every request's record, each as its kind, its name and, for a
+     * count or a level, its unit: {@code count ItemsOrdered in ONE}.
+     */
     List<String> metricKeys();
 
     /** The protocols enabled on every service besides those its model names. */

@@ -18,6 +18,7 @@ import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.metrics.MetricsWriterFactory;
+import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.server.AssemblerTest.AfterAuthentication;
 import software.amazon.smithy.java.server.AssemblerTest.Edges;
 import software.amazon.smithy.java.server.auth.AuthenticationRequest;
@@ -371,7 +372,17 @@ class WiringTest {
         var key = CountKey.of("WiringTestAccounted");
         var withKey = builder().addMetricsSink(sink).addMetricKeys(key).resolve().report();
         assertThat(withKey.digest()).isNotEqualTo(withSink.digest());
-        assertThat(withKey.metricKeys()).containsExactly("WiringTestAccounted");
+        assertThat(withKey.metricKeys()).containsExactly("count WiringTestAccounted in ONE");
+        // A key of another kind with the same name is another key.
+        var property = PropertyKey.of("WiringTestAccounted");
+        var withProperty = builder().addMetricsSink(sink).addMetricKeys(property).resolve().report();
+        assertThat(withProperty.metricKeys()).containsExactly("property WiringTestAccounted");
+        assertThat(withProperty.digest()).isNotEqualTo(withKey.digest());
+        // Every setting's value is in the digest, the ones the text leaves out too.
+        assertThat(plain.settings()).hasSize(ServerSetting.all().size());
+        assertThat(builder().maxConnections(ServerSetting.MAX_CONNECTIONS.defaultValue()).resolve().report().settings())
+                .extracting(AssemblyReport.SettingReport::value)
+                .containsExactlyElementsOf(plain.settings().stream().map(AssemblyReport.SettingReport::value).toList());
         var withProtocol = builder().additionalProtocols(ShapeId.from("example#protocol")).resolve().report();
         assertThat(withProtocol.digest()).isNotEqualTo(plain.digest());
         assertThat(withProtocol.additionalProtocols()).containsExactly("example#protocol");
