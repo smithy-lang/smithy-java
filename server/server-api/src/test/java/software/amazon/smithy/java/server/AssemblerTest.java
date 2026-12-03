@@ -764,6 +764,21 @@ class AssemblerTest {
         assertThat(made).hasSize(3);
     }
 
+    /** Resolves declarations given as lists, which may be in any order. */
+    private static Assembler.Assembly resolve(
+            Service service,
+            List<Assembler.Hand> hands,
+            List<Assembler.PluginDecl> plugins,
+            List<Assembler.Waiver> waivers
+    ) {
+        var declarations = new Declarations();
+        declarations.services.add(service);
+        declarations.hands.addAll(hands);
+        declarations.plugins.addAll(plugins);
+        declarations.waivers.addAll(waivers);
+        return Assembler.resolve(declarations, List.of());
+    }
+
     /** A server with bands, rules for one point and for all, scopes, a waiver, a dropped and an implied rule. */
     private static List<Object> declarations(Service service) {
         var hands = new ArrayList<Assembler.Hand>();
@@ -820,7 +835,7 @@ class AssemblerTest {
         var hands = new ArrayList<>((List<Assembler.Hand>) declarations.get(0));
         var plugins = new ArrayList<>((List<Assembler.PluginDecl>) declarations.get(1));
         var waivers = new ArrayList<>((List<Assembler.Waiver>) declarations.get(2));
-        var expected = Assembler.resolve(List.of(service), hands, plugins, waivers).report();
+        var expected = resolve(service, hands, plugins, waivers).report();
         // Something of everything is in play.
         assertThat(expected.rules()).extracting(AssemblyReport.RuleReport::outcome)
                 .contains(RuleOutcome.APPLIED, RuleOutcome.DROPPED, RuleOutcome.WAIVED);
@@ -833,7 +848,7 @@ class AssemblerTest {
             Collections.shuffle(hands, random);
             Collections.shuffle(plugins, random);
             Collections.shuffle(waivers, random);
-            var report = Assembler.resolve(List.of(service), hands, plugins, waivers).report();
+            var report = resolve(service, hands, plugins, waivers).report();
             digests.add(report.digest());
             texts.add(report.toString());
         }
@@ -864,7 +879,7 @@ class AssemblerTest {
         for (int i = 0; i < 500; i++) {
             Collections.shuffle(plugins, random);
             try {
-                Assembler.resolve(List.of(service), List.of(), plugins, List.of());
+                resolve(service, List.of(), plugins, List.of());
             } catch (ServerAssemblyException e) {
                 messages.add(e.getMessage());
             }
@@ -1002,6 +1017,7 @@ class AssemblerTest {
                               example.trace/scope   %3$s   (every request)
                           example.rate-limit   ServerBuilder.addPlugin (declaration 4), %4$s
                               example.rate-limit/limit   %5$s   (routed: 2 operations (mock#GetMenu, mock#CreateOrder); not before routing; not unrouted)
+                        Engine: test, software.amazon.smithy.java.server.TestEngine; the highest priority found
                         READ_BEFORE_EXECUTION
                           1 example.trace/scope   EARLY   ServerBuilder.addPlugin (declaration 3)
                         READ_AFTER_AUTHENTICATION

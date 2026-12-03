@@ -64,4 +64,13 @@ public interface InterceptorBinding {
 
     /** As {@link #after(Target)}, and no rule, reported as dropped, if there is no such point. */
     InterceptorBinding afterIfPresent(Target target);
+
+    /**
+     * Coverage: wherever this interceptor runs at the point, some contribution of the target must run at that
+     * point too. A rule orders two interceptors and says nothing about which requests the other runs for; this
+     * says that, for an interceptor that reads what another one stored. It is a check of scopes made when the
+     * server is built: it orders nothing and activates nothing, and if the target runs for fewer requests the
+     * build fails and lists the ones that are not covered.
+     */
+    InterceptorBinding requiresWherever(Target target, Point point);
 }

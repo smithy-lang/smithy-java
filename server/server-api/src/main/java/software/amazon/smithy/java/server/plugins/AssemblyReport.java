@@ -16,18 +16,50 @@ import java.util.List;
 public interface AssemblyReport {
 
     /**
-     * A plugin that was added, or one registration made by hand (plugin {@code app}).
+     * An active plugin, or one registration made by hand (plugin {@code app}).
      *
      * @param id the plugin's id
-     * @param origin the builder call, with its position among the declarations
+     * @param origins everything that activated it: builder calls with their positions, and plugins that require it
      * @param implementation the class of the plugin, or of the interceptor registered by hand
      * @param contributions the full ids of what it contributed, in the order it declared them
      */
-    record PluginReport(String id, String origin, String implementation, List<String> contributions) {
+    record PluginReport(String id, List<String> origins, String implementation, List<String> contributions) {
         public PluginReport {
+            origins = List.copyOf(origins);
             contributions = List.copyOf(contributions);
         }
     }
+
+    /**
+     * Who owns a slot.
+     *
+     * @param slot the slot, as it is written in code
+     * @param owner the id of the owning contribution, or null if nobody offered
+     * @param why why it is the owner
+     * @param dropped the optional offers that lost
+     */
+    record SlotReport(String slot, String owner, String why, List<String> dropped) {
+        public SlotReport {
+            dropped = List.copyOf(dropped);
+        }
+    }
+
+    /**
+     * The value of a setting.
+     *
+     * @param value the value as text
+     * @param why where it came from: the application, a plugin's default, or the server's default
+     */
+    record SettingReport(String name, String value, String why) {}
+
+    /**
+     * The engine.
+     *
+     * @param name the engine's name, or null if none was found
+     * @param implementation the provider's class, or null
+     * @param why why this one
+     */
+    record EngineReport(String name, String implementation, String why) {}
 
     /**
      * One interceptor in the order of a point.
@@ -78,8 +110,17 @@ public interface AssemblyReport {
         }
     }
 
-    /** The plugins that were added and the registrations made by hand, in the order that breaks ties. */
+    /** The active plugins and the registrations made by hand, in the order that breaks ties. */
     List<PluginReport> plugins();
+
+    /** Every slot that has an owner or an offer. */
+    List<SlotReport> slots();
+
+    /** Every setting with its value and where the value came from. */
+    List<SettingReport> settings();
+
+    /** The engine that {@code build()} uses. */
+    EngineReport engine();
 
     /** The interceptors at a point in the order they run, for the whole server. */
     List<Placed> order(Point point);

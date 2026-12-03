@@ -37,6 +37,9 @@ final class Report implements AssemblyReport {
     private final List<RuleReport> rules;
     private final List<String> ineffective;
     private final Names names;
+    private final List<SettingReport> settings;
+    private final EngineReport engine;
+    private final List<SlotReport> slots;
     private final String text;
     private final String digest;
 
@@ -46,8 +49,14 @@ final class Report implements AssemblyReport {
             Map<Point, List<Contribution>> ordered,
             Map<Point, Map<Contribution, List<Edge>>> held,
             Map<String, RuleState> rules,
-            Names names
+            Names names,
+            Settings settings,
+            Settings.Engine engine,
+            Slots slots
     ) {
+        this.settings = List.copyOf(settings.reports);
+        this.engine = engine.report();
+        this.slots = List.copyOf(slots.reports);
         this.names = names;
         this.contributions = Assembler.inKeyOrder(contributions);
         this.ordered = ordered;
@@ -58,7 +67,7 @@ final class Report implements AssemblyReport {
             for (var contribution : instance.contributions) {
                 ids.add(contribution.id);
             }
-            pluginReports.add(new PluginReport(instance.pluginId, instance.origin, instance.implementation, ids));
+            pluginReports.add(new PluginReport(instance.pluginId, instance.origins, instance.implementation, ids));
         }
         this.plugins = List.copyOf(pluginReports);
         for (var point : Point.values()) {
@@ -102,6 +111,21 @@ final class Report implements AssemblyReport {
     @Override
     public List<PluginReport> plugins() {
         return plugins;
+    }
+
+    @Override
+    public List<SlotReport> slots() {
+        return slots;
+    }
+
+    @Override
+    public List<SettingReport> settings() {
+        return settings;
+    }
+
+    @Override
+    public EngineReport engine() {
+        return engine;
     }
 
     @Override
@@ -308,7 +332,7 @@ final class Report implements AssemblyReport {
             text.append("  ")
                     .append(plugin.id())
                     .append("   ")
-                    .append(plugin.origin())
+                    .append(String.join("; ", plugin.origins()))
                     .append(", ")
                     .append(plugin.implementation())
                     .append('\n');
@@ -321,6 +345,40 @@ final class Report implements AssemblyReport {
                         .append("   (")
                         .append(names.requests(contribution.participation))
                         .append(")\n");
+            }
+        }
+        text.append("Engine: ")
+                .append(engine.name() == null ? "" : engine.name() + ", " + engine.implementation() + "; ")
+                .append(engine.why())
+                .append('\n');
+        boolean anySetting = false;
+        for (var setting : settings) {
+            if (setting.why().equals("the server's default")) {
+                continue;
+            }
+            text.append(anySetting ? "" : "Settings (the others have the server's defaults)\n");
+            anySetting = true;
+            text.append("  ")
+                    .append(setting.name())
+                    .append(" = ")
+                    .append(setting.value())
+                    .append("   ")
+                    .append(setting.why())
+                    .append('\n');
+        }
+        if (!slots.isEmpty()) {
+            text.append("Slots\n");
+            for (var slot : slots) {
+                text.append("  ")
+                        .append(slot.slot())
+                        .append("   ")
+                        .append(slot.owner())
+                        .append("   ")
+                        .append(slot.why());
+                if (!slot.dropped().isEmpty()) {
+                    text.append("; dropped: ").append(slot.dropped());
+                }
+                text.append('\n');
             }
         }
         for (var point : Point.values()) {

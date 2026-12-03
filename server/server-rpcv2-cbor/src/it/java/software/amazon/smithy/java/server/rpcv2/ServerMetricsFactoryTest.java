@@ -891,7 +891,7 @@ class ServerMetricsFactoryTest {
                 Server.builder().addService(failing()).addMetricsSink(record -> {}).metricsFactory(new Recording());
         assertThatThrownBy(builder::toConfig)
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("not both");
+                .hasMessageContaining("a metrics sink cannot be combined with a metrics factory");
         // Keys registered for a record's layout mean nothing to a factory, and do no harm.
         var factory = new Recording();
         var pipeline = pipeline(writing(), b -> b.addMetricKeys(ITEMS, TIER).metricsFactory(factory));

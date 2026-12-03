@@ -30,12 +30,16 @@ final class BindingImpl implements InterceptorBinding {
      */
     record PlacedRule(Point point, Rule rule) {}
 
+    /** A requiresWherever. */
+    record Coverage(Target target, Point point) {}
+
     OperationScope scope = OperationScope.ALL;
     boolean alsoBeforeRouting;
     boolean alsoUnrouted;
     Band band = Band.NORMAL;
     final Map<Point, Band> bandAt = new EnumMap<>(Point.class);
     final List<PlacedRule> rules = new ArrayList<>();
+    final List<Coverage> coverage = new ArrayList<>();
     private boolean closed;
 
     @Override
@@ -101,6 +105,13 @@ final class BindingImpl implements InterceptorBinding {
     @Override
     public InterceptorBinding afterIfPresent(Target target) {
         return everywhere(Rule.afterIfPresent(target));
+    }
+
+    @Override
+    public InterceptorBinding requiresWherever(Target target, Point point) {
+        open();
+        coverage.add(new Coverage(Objects.requireNonNull(target, "target"), Objects.requireNonNull(point, "point")));
+        return this;
     }
 
     private InterceptorBinding everywhere(Rule rule) {

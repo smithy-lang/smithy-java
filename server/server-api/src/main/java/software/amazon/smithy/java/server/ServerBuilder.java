@@ -10,13 +10,8 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.ServiceLoader;
-import java.util.Set;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
@@ -33,6 +28,8 @@ import software.amazon.smithy.java.server.plugins.OperationScope;
 import software.amazon.smithy.java.server.plugins.ResolvedServer;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
+import software.amazon.smithy.java.server.plugins.ServerSetting;
+import software.amazon.smithy.java.server.plugins.Slot;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -46,37 +43,17 @@ public final class ServerBuilder {
     private static final Pattern CONTRIBUTION_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
 
     private final List<Service> services = new ArrayList<>();
-    /** How many declarations the builder has taken: the position of the last one, from 1. */
-    private int declarations;
-    private final List<Assembler.Hand> interceptors = new ArrayList<>();
-    private final List<Assembler.PluginDecl> plugins = new ArrayList<>();
-    private final List<Assembler.Waiver> waivers = new ArrayList<>();
-    private final List<MetricsSink> metricsSinks = new ArrayList<>();
-    private final List<Assembler.Offer<MetricsWriterFactory>> metricsFactories = new ArrayList<>();
-    private final List<MetricKey> metricKeys = new ArrayList<>();
-    private final List<Assembler.Offer<Authenticator>> authenticators = new ArrayList<>();
-    private boolean authenticationDisabled;
-    private final List<Assembler.Offer<Authorizer>> authorizers = new ArrayList<>();
-    private final Set<ShapeId> additionalProtocols = new LinkedHashSet<>();
+    /** Everything that was declared, as the resolver reads it. */
+    private final Declarations declared = new Declarations();
     private final List<InetSocketAddress> listeners = new ArrayList<>();
-    private long maxRequestBodyBytes = 8L * 1024 * 1024;
-    private int maxHeaderBytes = 16 * 1024;
-    private Duration idleTimeout = Duration.ofSeconds(60);
-    private Duration headerReadTimeout = Duration.ofSeconds(30);
-    private Duration requestTimeout;
-    private int maxConnections = 100_000;
-    private int maxConcurrentRequests;
-    private Duration shutdownGracePeriod = Duration.ofSeconds(10);
     private SSLContext tls;
     private boolean httpsEndpoint;
-    private String engine;
-    private ServerProvider provider;
 
     ServerBuilder() {}
 
     public ServerBuilder addService(Service service) {
-        services.add(Objects.requireNonNull(service, "service"));
-        declarations++;
+        declared.services.add(Objects.requireNonNull(service, "service"));
+        declared.count++;
         return this;
     }
 
@@ -120,7 +97,20 @@ public final class ServerBuilder {
      * <p>A plugin is added once; two plugins with one id fail when the server is built.
      */
     public ServerBuilder addPlugin(ServerPlugin plugin) {
-        plugins.add(new Assembler.PluginDecl(++declarations, Objects.requireNonNull(plugin, "plugin")));
+        declared.plugins.add(new Assembler.PluginDecl(++declared.count, Objects.requireNonNull(plugin, "plugin")));
+        return this;
+    }
+
+    /**
+     * Chooses the owner of a {@link Slot} among the offers of plugins, by the offer's contribution id, when
+     * several plugins offer and none is the only one: {@code select(Slot.AUTHORIZER, "example.rbac/authorizer")}.
+     * The offers that lose are dropped if they are optional, and fail the build if they are not. A selection that
+     * names no offer for the slot fails the build.
+     */
+    public ServerBuilder select(Slot slot, String contributionId) {
+        declared.selects.add(new Declarations.Select(declared.selects.size() + 1,
+                Objects.requireNonNull(slot, "slot"),
+                Objects.requireNonNull(contributionId, "contributionId")));
         return this;
     }
 
@@ -131,7 +121,7 @@ public final class ServerBuilder {
      * matches no declared rule fails when the server is built. The report shows the waiver with its reason.
      */
     public ServerBuilder waiveRule(String ruleId, String reason) {
-        waivers.add(new Assembler.Waiver(waivers.size() + 1,
+        declared.waivers.add(new Assembler.Waiver(declared.waivers.size() + 1,
                 Objects.requireNonNull(ruleId, "ruleId"),
                 Objects.requireNonNull(reason, "reason")));
         return this;
@@ -170,8 +160,8 @@ public final class ServerBuilder {
 
     private ServerBuilder addInterceptor(String name, ServerInterceptor interceptor, BindingImpl binding) {
         Objects.requireNonNull(interceptor, "interceptor");
-        int position = ++declarations;
-        interceptors.add(new Assembler.Hand(position,
+        int position = ++declared.count;
+        declared.hands.add(new Assembler.Hand(position,
                 name,
                 "ServerBuilder.addInterceptor (declaration " + position + ")",
                 interceptor,
@@ -188,8 +178,8 @@ public final class ServerBuilder {
      * <p>Without a sink, and without a {@link #metricsFactory metrics factory}, nothing is measured or recorded.
      */
     public ServerBuilder addMetricsSink(MetricsSink sink) {
-        metricsSinks.add(Objects.requireNonNull(sink, "sink"));
-        declarations++;
+        Objects.requireNonNull(sink, "sink");
+        declared.metricsSinks.add(new Assembler.Offer<>(++declared.count, "addMetricsSink", sink));
         return this;
     }
 
@@ -211,7 +201,7 @@ public final class ServerBuilder {
      */
     public ServerBuilder addMetricKeys(MetricKey... keys) {
         for (MetricKey key : keys) {
-            metricKeys.add(Objects.requireNonNull(key, "key"));
+            declared.metricKeys.add(Objects.requireNonNull(key, "key"));
         }
         return this;
     }
@@ -247,7 +237,7 @@ public final class ServerBuilder {
      */
     public ServerBuilder metricsFactory(MetricsWriterFactory factory) {
         Objects.requireNonNull(factory, "factory");
-        metricsFactories.add(new Assembler.Offer<>(++declarations, "metricsFactory", factory));
+        declared.metricsFactories.add(new Assembler.Offer<>(++declared.count, "metricsFactory", factory));
         return this;
     }
 
@@ -257,7 +247,7 @@ public final class ServerBuilder {
      */
     public ServerBuilder addAuthenticator(Authenticator authenticator) {
         Objects.requireNonNull(authenticator, "authenticator");
-        authenticators.add(new Assembler.Offer<>(++declarations, "addAuthenticator", authenticator));
+        declared.authenticators.add(new Assembler.Offer<>(++declared.count, "addAuthenticator", authenticator));
         return this;
     }
 
@@ -266,7 +256,7 @@ public final class ServerBuilder {
      * {@link #build} fails if an operation requires a scheme that has no authenticator.
      */
     public ServerBuilder disableAuthentication() {
-        this.authenticationDisabled = true;
+        declared.settings.put(ServerSetting.AUTHENTICATION_DISABLED, true);
         return this;
     }
 
@@ -275,7 +265,7 @@ public final class ServerBuilder {
      * one fails when the server is built. {@code null} means none, and cannot take back one that was given.
      */
     public ServerBuilder authorizer(Authorizer authorizer) {
-        authorizers.add(new Assembler.Offer<>(++declarations, "authorizer", authorizer));
+        declared.authorizers.add(new Assembler.Offer<>(++declared.count, "authorizer", authorizer));
         return this;
     }
 
@@ -284,7 +274,7 @@ public final class ServerBuilder {
      * implementation on the classpath is never enabled just by being there.
      */
     public ServerBuilder additionalProtocols(ShapeId... protocols) {
-        additionalProtocols.addAll(List.of(protocols));
+        declared.additionalProtocols.addAll(List.of(protocols));
         return this;
     }
 
@@ -315,33 +305,40 @@ public final class ServerBuilder {
     }
 
     public ServerBuilder maxRequestBodyBytes(long maxRequestBodyBytes) {
-        this.maxRequestBodyBytes = positive(maxRequestBodyBytes, "maxRequestBodyBytes");
+        declared.settings.put(ServerSetting.MAX_REQUEST_BODY_BYTES,
+                positive(maxRequestBodyBytes, "maxRequestBodyBytes"));
         return this;
     }
 
     public ServerBuilder maxHeaderBytes(int maxHeaderBytes) {
-        this.maxHeaderBytes = (int) positive(maxHeaderBytes, "maxHeaderBytes");
+        declared.settings.put(ServerSetting.MAX_HEADER_BYTES, (int) positive(maxHeaderBytes, "maxHeaderBytes"));
         return this;
     }
 
     public ServerBuilder idleTimeout(Duration idleTimeout) {
-        this.idleTimeout = Objects.requireNonNull(idleTimeout, "idleTimeout");
+        declared.settings.put(ServerSetting.IDLE_TIMEOUT, Objects.requireNonNull(idleTimeout, "idleTimeout"));
         return this;
     }
 
     public ServerBuilder headerReadTimeout(Duration headerReadTimeout) {
-        this.headerReadTimeout = Objects.requireNonNull(headerReadTimeout, "headerReadTimeout");
+        declared.settings.put(ServerSetting.HEADER_READ_TIMEOUT,
+                Objects.requireNonNull(headerReadTimeout, "headerReadTimeout"));
         return this;
     }
 
     /** Gives every request a deadline, visible through {@link RequestContext#remainingTime()}. */
     public ServerBuilder requestTimeout(Duration requestTimeout) {
-        this.requestTimeout = requestTimeout;
+        if (requestTimeout == null) {
+            // No deadline is the server's own default, and not a value the application insists on.
+            declared.settings.remove(ServerSetting.REQUEST_TIMEOUT);
+        } else {
+            declared.settings.put(ServerSetting.REQUEST_TIMEOUT, requestTimeout);
+        }
         return this;
     }
 
     public ServerBuilder maxConnections(int maxConnections) {
-        this.maxConnections = (int) positive(maxConnections, "maxConnections");
+        declared.settings.put(ServerSetting.MAX_CONNECTIONS, (int) positive(maxConnections, "maxConnections"));
         return this;
     }
 
@@ -350,12 +347,13 @@ public final class ServerBuilder {
         if (maxConcurrentRequests < 0) {
             throw new IllegalArgumentException("maxConcurrentRequests must not be negative");
         }
-        this.maxConcurrentRequests = maxConcurrentRequests;
+        declared.settings.put(ServerSetting.MAX_CONCURRENT_REQUESTS, maxConcurrentRequests);
         return this;
     }
 
     public ServerBuilder shutdownGracePeriod(Duration shutdownGracePeriod) {
-        this.shutdownGracePeriod = Objects.requireNonNull(shutdownGracePeriod, "shutdownGracePeriod");
+        declared.settings.put(ServerSetting.SHUTDOWN_GRACE_PERIOD,
+                Objects.requireNonNull(shutdownGracePeriod, "shutdownGracePeriod"));
         return this;
     }
 
@@ -371,13 +369,16 @@ public final class ServerBuilder {
 
     /** Selects the engine by name. By default the highest-priority engine on the classpath is used. */
     public ServerBuilder engine(String name) {
-        this.engine = Objects.requireNonNull(name, "name");
+        declared.settings.put(ServerSetting.ENGINE, Objects.requireNonNull(name, "name"));
+        declared.engineProvider = null;
         return this;
     }
 
     /** Uses the given engine instead of discovering one. */
     public ServerBuilder engine(ServerProvider provider) {
-        this.provider = Objects.requireNonNull(provider, "provider");
+        declared.engineProvider = Objects.requireNonNull(provider, "provider");
+        // A supplied engine counts under its name.
+        declared.settings.put(ServerSetting.ENGINE, provider.name());
         return this;
     }
 
@@ -389,60 +390,47 @@ public final class ServerBuilder {
      * @throws ServerAssemblyException if what was registered cannot be assembled into one server
      */
     public ResolvedServer resolve() {
-        if (services.isEmpty()) {
+        return resolve(true);
+    }
+
+    private ResolvedServer resolve(boolean needsEngine) {
+        if (declared.services.isEmpty()) {
             throw new IllegalStateException("At least one service is required");
         }
         if (httpsEndpoint && tls == null) {
             throw new IllegalStateException("An https endpoint needs a TLS context: call tls(SSLContext)");
         }
-        var metricsFactory = Assembler
-                .single("metrics-factory", "metrics factory", "metrics factories", "", "A server", metricsFactories);
-        if (metricsFactory != null && !metricsSinks.isEmpty()) {
-            throw new IllegalStateException("A server has metrics sinks or a metrics factory, not both: call "
-                    + "addMetricsSink(...) or metricsFactory(...)");
-        }
         var listen = listeners.isEmpty()
                 ? List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 8080))
-                : listeners;
-        var authorizer = Assembler.single("authorizer", "authorizer", "authorizers", "", "A server", authorizers);
-        Map<ShapeId, List<Assembler.Offer<Authenticator>>> byScheme = new LinkedHashMap<>();
-        for (var offer : authenticators) {
-            byScheme.computeIfAbsent(offer.value().schemeId(), scheme -> new ArrayList<>()).add(offer);
-        }
-        var schemeAuthenticators = new ArrayList<Authenticator>();
-        for (var scheme : byScheme.entrySet()) {
-            schemeAuthenticators.add(Assembler.single("authenticator",
-                    "authenticator",
-                    "authenticators",
-                    " for scheme " + scheme.getKey(),
-                    "A scheme",
-                    scheme.getValue()));
-        }
-        var hosted = List.copyOf(services);
-        var assembly = Assembler.resolve(hosted, List.copyOf(interceptors), List.copyOf(plugins), List.copyOf(waivers));
+                : List.copyOf(listeners);
+        // The resolution reads a copy: what is declared afterwards is another resolution's.
+        var assembly = Assembler.resolve(declared.copy());
+        var settings = assembly.settings();
+        var slots = assembly.slots();
         var config = new ServerConfig(
-                hosted,
+                assembly.hosted(),
                 assembly.order(),
-                metricsSinks,
-                metricKeys,
-                metricsFactory,
-                schemeAuthenticators,
-                authenticationDisabled,
-                authorizer,
-                additionalProtocols,
+                slots.sinks,
+                slots.metricKeys,
+                slots.metricsFactory,
+                slots.authenticators,
+                settings.get(ServerSetting.AUTHENTICATION_DISABLED),
+                slots.authorizer,
+                slots.protocols,
                 listen,
-                maxRequestBodyBytes,
-                maxHeaderBytes,
-                idleTimeout,
-                headerReadTimeout,
-                requestTimeout,
-                maxConnections,
-                maxConcurrentRequests,
-                shutdownGracePeriod,
+                settings.get(ServerSetting.MAX_REQUEST_BODY_BYTES),
+                settings.get(ServerSetting.MAX_HEADER_BYTES),
+                settings.get(ServerSetting.IDLE_TIMEOUT),
+                settings.get(ServerSetting.HEADER_READ_TIMEOUT),
+                settings.get(ServerSetting.REQUEST_TIMEOUT),
+                settings.get(ServerSetting.MAX_CONNECTIONS),
+                settings.get(ServerSetting.MAX_CONCURRENT_REQUESTS),
+                settings.get(ServerSetting.SHUTDOWN_GRACE_PERIOD),
                 tls);
-        // What build() uses is what was given when the server was resolved.
-        var engineName = engine;
-        var engineProvider = provider;
+        var engine = assembly.engine();
+        if (needsEngine && engine.provider() == null) {
+            throw new ServerAssemblyException("Cannot build server: " + engine.missing());
+        }
         return new ResolvedServer() {
             @Override
             public AssemblyReport report() {
@@ -456,18 +444,21 @@ public final class ServerBuilder {
 
             @Override
             public Server build() {
-                return (engineProvider != null ? engineProvider : findProvider(engineName)).create(config);
+                // The engine is the one that was resolved and reported: nothing is discovered again.
+                return engine.provider().create(config);
             }
         };
     }
 
     /**
-     * The configuration built so far, for engines that are created without {@link #build}.
+     * The configuration, for an engine or an in-process pipeline that is created without {@link #build}. It is
+     * what {@link #resolve()} gives, except that it does not need an engine on the classpath: nothing made from
+     * it uses one.
      *
      * @throws ServerAssemblyException if what was registered cannot be assembled into one server
      */
     public ServerConfig toConfig() {
-        return resolve().config();
+        return resolve(false).config();
     }
 
     /**
@@ -477,27 +468,6 @@ public final class ServerBuilder {
      */
     public Server build() {
         return resolve().build();
-    }
-
-    private static ServerProvider findProvider(String name) {
-        ServerProvider selected = null;
-        var names = new ArrayList<String>();
-        for (var candidate : ServiceLoader.load(ServerProvider.class, ServerProvider.class.getClassLoader())) {
-            names.add(candidate.name());
-            if (name != null) {
-                if (candidate.name().equals(name)) {
-                    return candidate;
-                }
-            } else if (selected == null || candidate.priority() > selected.priority()) {
-                selected = candidate;
-            }
-        }
-        if (selected == null) {
-            throw new IllegalStateException(name == null
-                    ? "No server engine found on the classpath. Add a dependency such as server-http or server-netty."
-                    : "No server engine named '" + name + "'. Found: " + names);
-        }
-        return selected;
     }
 
     private static long positive(long value, String name) {
