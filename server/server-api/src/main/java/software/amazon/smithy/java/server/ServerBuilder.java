@@ -435,12 +435,9 @@ public final class ServerBuilder {
 
     /** Gives every request a deadline, visible through {@link RequestContext#remainingTime()}. */
     public ServerBuilder requestTimeout(Duration requestTimeout) {
-        if (requestTimeout == null) {
-            // No deadline is the server's own default, and not a value the application insists on.
-            declared.settings.remove(ServerSetting.REQUEST_TIMEOUT);
-        } else {
-            declared.settings.put(ServerSetting.REQUEST_TIMEOUT, requestTimeout);
-        }
+        // Null is the application's explicit choice of no deadline, and stands above a plugin's or a policy's
+        // default like any other value it gives.
+        declared.settings.put(ServerSetting.REQUEST_TIMEOUT, requestTimeout);
         return this;
     }
 

@@ -87,6 +87,8 @@ final class Slots {
     final List<MetricKey> metricKeys = new ArrayList<>();
     final Set<ShapeId> protocols = new LinkedHashSet<>();
     final List<SlotReport> reports = new ArrayList<>();
+    /** The sinks in the order they are handed a record, each as its id and where it came from. */
+    final List<String> sinkLines = new ArrayList<>();
 
     /**
      * @param instances the active plugins, assembled, in tie-key order
@@ -198,6 +200,7 @@ final class Slots {
         }
         for (var sink : allSinks) {
             sinks.add(sink.sink());
+            sinkLines.add(sink.id() + "   " + sink.origin());
         }
         Set<MetricKey> keys = new LinkedHashSet<>(declarations.metricKeys);
         protocols.addAll(declarations.additionalProtocols);

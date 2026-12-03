@@ -12,6 +12,12 @@ structure rateLimit {
     burst: Integer
 
     tags: TagList
+
+    big: BigInteger
+
+    precise: BigDecimal
+
+    extra: Document
 }
 
 list TagList {
@@ -69,7 +75,17 @@ operation GetBeer {
     output: GetBeerOutput
 }
 
-@rateLimit(requestsPerSecond: 20, burst: 5, tags: ["a\"b", "c"])
+@rateLimit(
+    requestsPerSecond: 20
+    burst: 5
+    tags: ["a\"b", "c"]
+    big: 9223372036854775808
+    precise: 0.1234567890123456789012345
+    extra: {
+        items: [null, 1]
+        mode: null
+    }
+)
 operation Echo {
     input: EchoInput
     output: EchoOutput

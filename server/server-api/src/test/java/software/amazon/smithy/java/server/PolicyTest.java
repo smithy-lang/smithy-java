@@ -161,6 +161,26 @@ class PolicyTest {
     }
 
     @Test
+    void twoProvidersOfOneClassWithOneIdAreAnErrorToo() {
+        // Two objects of one class can make different policies: neither is chosen by the order they come in.
+        var requires = standard(p -> p.require("example.trace"));
+        var nothing = standard(p -> p);
+        for (var providers : List.of(List.<ServerPolicyProvider>of(requires, nothing),
+                List.<ServerPolicyProvider>of(nothing, requires),
+                List.<ServerPolicyProvider>of(nothing, nothing))) {
+            var environment = PluginEnvironment.isolated(List.of(), providers);
+            for (var builder : List.of(builder(),
+                    Server.builder().addService(AssemblerTest.shop()),
+                    Server.builder().addService(AssemblerTest.shop()).policy("acme.standard"))) {
+                assertThatThrownBy(() -> builder.resolve(environment)).isInstanceOf(ServerAssemblyException.class)
+                        .hasMessageStartingWith(
+                                "Cannot build server: 2 policy providers have the id example.standard\n");
+            }
+        }
+        assertThat(requires.asked + nothing.asked).isZero();
+    }
+
+    @Test
     void everyIdStatedMustBeTheSameOne() {
         var generated = new ModelService("CoffeeShop", "GetMenu") {
             @Override
@@ -411,6 +431,57 @@ class PolicyTest {
                                   policy example.standard: pinFirst(READ_BEFORE_EXECUTION, example.trace/scoop)
                                   example.trace/scoop: there is no such contribution
                                   A placement names a contribution that takes part at its point, so that a misspelled name cannot pass. The policy has to be corrected.""");
+    }
+
+    @Test
+    void aPinComesBeforeABandOfThePolicyWhicheverIsStatedFirst() {
+        var trace = WiringTest.plugin("example.trace", d -> d, (context, out) -> out.interceptor("x", new Transmit()));
+        var other = WiringTest.plugin("example.other",
+                d -> d,
+                (context, out) -> out.interceptor("x", new Transmit()).band(Band.LATE));
+        for (UnaryOperator<ServerPolicy.Builder> statements : List.<UnaryOperator<ServerPolicy.Builder>>of(
+                p -> p.band(Point.MODIFY_BEFORE_TRANSMIT, "example.trace/x", Band.EARLY)
+                        .pinLast(Point.MODIFY_BEFORE_TRANSMIT, "example.trace/x"),
+                p -> p.pinLast(Point.MODIFY_BEFORE_TRANSMIT, "example.trace/x")
+                        .band(Point.MODIFY_BEFORE_TRANSMIT, "example.trace/x", Band.EARLY))) {
+            var report = builder().addPlugin(trace)
+                    .addPlugin(other)
+                    .resolve(environment(standard(p -> statements.apply(p.require("example.trace")))))
+                    .report();
+            assertThat(AssemblerTest.ids(report, Point.MODIFY_BEFORE_TRANSMIT))
+                    .containsExactly("example.other/x", "example.trace/x");
+            assertThat(report.order(Point.MODIFY_BEFORE_TRANSMIT).get(1).partition()).isEqualTo("suffix");
+        }
+        // First and last at one point is still refused.
+        var both = standard(p -> p.require("example.trace")
+                .pinFirst(Point.MODIFY_BEFORE_TRANSMIT, "example.trace/x")
+                .pinLast(Point.MODIFY_BEFORE_TRANSMIT, "example.trace/x"));
+        assertThatThrownBy(() -> builder().resolve(environment(both, trace)))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessageStartingWith("Cannot build server: the policy pins example.trace/x both first and last "
+                        + "at MODIFY_BEFORE_TRANSMIT\n");
+        // An end of a point is declared once, even with the same list.
+        var twice = standard(p -> p.require("example.trace")
+                .pinFirst(Point.MODIFY_BEFORE_TRANSMIT, "example.trace/x")
+                .pinFirst(Point.MODIFY_BEFORE_TRANSMIT, "example.trace/x"));
+        assertThatThrownBy(() -> builder().resolve(environment(twice, trace)))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessageContaining("states the first at MODIFY_BEFORE_TRANSMIT twice");
+    }
+
+    @Test
+    void noDeadlineIsCheckedAgainstThePolicyLikeAnyValue() {
+        var byDefault = standard(p -> p.settingDefault(ServerSetting.REQUEST_TIMEOUT, Duration.ofSeconds(30)));
+        assertThat(builder().requestTimeout(null).resolve(environment(byDefault)).config().requestTimeout()).isNull();
+        var locked = standard(p -> p.lock(ServerSetting.REQUEST_TIMEOUT, Duration.ofSeconds(30)));
+        assertThatThrownBy(() -> builder().requestTimeout(null).resolve(environment(locked)))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessageContaining("setting requestTimeout is locked by the policy");
+        // A policy can lock "no deadline".
+        var none = standard(p -> p.lock(ServerSetting.REQUEST_TIMEOUT, null));
+        assertThat(builder().resolve(environment(none)).config().requestTimeout()).isNull();
+        assertThatThrownBy(() -> builder().requestTimeout(Duration.ofSeconds(1)).resolve(environment(none)))
+                .isInstanceOf(ServerAssemblyException.class);
     }
 
     @Test

@@ -11,6 +11,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.plugins.ServerLifecycle;
@@ -82,38 +83,32 @@ final class ServerOwner {
     }
 
     /**
-     * Starts the lifecycles in order. If one fails, those that had started are stopped in reverse order, and the
-     * failure is thrown with any failure to stop attached.
+     * Starts the lifecycles in order, until one fails or {@code stop} says to go no further. Those that started
+     * stay started: the caller stops them, after whatever else it has to undo first.
+     *
+     * @throws IllegalStateException if a lifecycle failed to start, naming it
      */
-    synchronized void startLifecycles() {
+    synchronized void startLifecycles(BooleanSupplier stop) {
         for (var entry : config.lifecycles().entries()) {
-            try {
-                synchronized (STARTED) {
-                    if (!STARTED.add(entry.lifecycle())) {
-                        throw new IllegalStateException("Lifecycle " + entry.id() + " is already started by another "
-                                + "server. A lifecycle object belongs to one server: a plugin constructs its "
-                                + "lifecycles in assemble, anew each time.");
-                    }
-                }
-                try {
-                    entry.lifecycle().start();
-                } catch (Throwable t) {
-                    synchronized (STARTED) {
-                        STARTED.remove(entry.lifecycle());
-                    }
-                    throw t;
-                }
-                started.add(entry);
-            } catch (Throwable t) {
-                var failure = t instanceof IllegalStateException known && t.getMessage() != null
-                        && t.getMessage().startsWith("Lifecycle " + entry.id() + " is already started")
-                                ? known
-                                : new IllegalStateException("Lifecycle " + entry.id() + " failed to start", t);
-                for (var stop : stopLifecycles()) {
-                    failure.addSuppressed(stop);
-                }
-                throw failure;
+            if (stop.getAsBoolean()) {
+                return;
             }
+            synchronized (STARTED) {
+                if (!STARTED.add(entry.lifecycle())) {
+                    throw new IllegalStateException("Lifecycle " + entry.id() + " is already started by another "
+                            + "server. A lifecycle object belongs to one server: a plugin constructs its "
+                            + "lifecycles in assemble, anew each time.");
+                }
+            }
+            try {
+                entry.lifecycle().start();
+            } catch (Throwable t) {
+                synchronized (STARTED) {
+                    STARTED.remove(entry.lifecycle());
+                }
+                throw new IllegalStateException("Lifecycle " + entry.id() + " failed to start", t);
+            }
+            started.add(entry);
         }
     }
 

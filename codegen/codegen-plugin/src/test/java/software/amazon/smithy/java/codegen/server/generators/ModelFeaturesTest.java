@@ -7,6 +7,8 @@ package software.amazon.smithy.java.codegen.server.generators;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.model.Model;
@@ -120,10 +122,22 @@ class ModelFeaturesTest {
         assertThat(ModelFeatures.document(Node.from(1.5))).isEqualTo(document + ".of(1.5d)");
         assertThat(ModelFeatures.document(Node.from(true))).isEqualTo(document + ".of(true)");
         assertThat(ModelFeatures.document(Node.from("a\"b"))).isEqualTo(document + ".of(\"a\\\"b\")");
+        String feature = "software.amazon.smithy.java.server.ModelFeature";
         assertThat(ModelFeatures.document(Node.objectNode().withMember("b", 1).withMember("a", Node.fromStrings("x"))))
+                .isEqualTo(feature + ".object(\"a\", " + feature + ".list(" + document + ".of(\"x\")), \"b\", "
+                        + document + ".of(1))");
+        // Nothing of a value is lost: numbers beyond a long or a double, and nulls where they were written.
+        assertThat(ModelFeatures.document(Node.from(new BigInteger("9223372036854775808"))))
+                .isEqualTo(document + ".of(new java.math.BigInteger(\"9223372036854775808\"))");
+        assertThat(ModelFeatures.document(Node.from(new BigDecimal("0.1234567890123456789012345"))))
+                .isEqualTo(document + ".of(new java.math.BigDecimal(\"0.1234567890123456789012345\"))");
+        assertThat(ModelFeatures.document(Node.from(new BigDecimal("1e400"))))
+                .isEqualTo(document + ".of(new java.math.BigInteger(\"1" + "0".repeat(400) + "\"))");
+        assertThat(ModelFeatures.document(Node.objectNode()
+                .withMember("mode", Node.nullNode())
+                .withMember("items", Node.fromNodes(Node.nullNode()))))
                 .isEqualTo(
-                        document + ".of(java.util.Map.<String, " + document + ">ofEntries(java.util.Map.entry(\"a\", "
-                                + document + ".of(java.util.List.<" + document + ">of(" + document
-                                + ".of(\"x\")))), java.util.Map.entry(\"b\", " + document + ".of(1))))");
+                        feature + ".object(\"items\", " + feature + ".list((" + document + ") null), \"mode\", null)");
+        assertThat(ModelFeatures.document(Node.objectNode())).isEqualTo(feature + ".object()");
     }
 }

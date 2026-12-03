@@ -57,10 +57,17 @@ final class Instances {
         final String where;
 
         Available(ServerPlugin plugin, PluginDescriptor descriptor, String where) {
+            this(plugin, descriptor, where, null);
+        }
+
+        /**
+         * @param inPlaceOf what an object the application supplied took the place of, or null
+         */
+        Available(ServerPlugin plugin, PluginDescriptor descriptor, String where, String inPlaceOf) {
             this.id = descriptor.id();
             this.plugin = plugin;
             this.descriptor = descriptor;
-            this.implementation = Assembler.typeName(plugin);
+            this.implementation = Assembler.typeName(plugin) + (inPlaceOf == null ? "" : ", " + inPlaceOf);
             this.where = where;
         }
     }
@@ -163,7 +170,12 @@ final class Instances {
                         + "plugin of its own class, and of no other.");
             }
             // The application supplied the object, with its dependencies: it is the catalog's plugin.
-            catalog.put(descriptor.id(), entry);
+            catalog.put(descriptor.id(),
+                    discovered == null ? entry
+                            : new Available(plugin.plugin(),
+                                    descriptor,
+                                    origin(plugin),
+                                    "in place of the one " + discovered.where));
         }
         for (var entry : catalog.values()) {
             for (var feature : entry.descriptor.providedFeatures()) {
@@ -221,10 +233,7 @@ final class Instances {
      * @param declaredAt what declared the feature, for a message
      */
     Provider provider(Feature<?> feature, String declaredAt) {
-        var known = providers.get(feature.id());
-        if (known != null) {
-            return known;
-        }
+        // Every declaration's feature is checked against the contract, also when the provider is already known.
         var candidates = providing.getOrDefault(feature.id(), List.of());
         var contract = features.get(feature.id());
         if (contract != null && !contract.equals(feature)) {
@@ -233,6 +242,10 @@ final class Instances {
                     + " provides it with settings type " + contract.settingsType().getName() + "\n  " + declaredAt
                     + "\n  A feature's id stands for one contract. The application and the plugin are built "
                     + "against different versions of it.");
+        }
+        var known = providers.get(feature.id());
+        if (known != null) {
+            return known;
         }
         Provider provider;
         var choice = declarations.providers.get(feature.id());

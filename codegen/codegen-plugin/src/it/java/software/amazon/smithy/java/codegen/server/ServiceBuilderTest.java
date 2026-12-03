@@ -8,6 +8,8 @@ package software.amazon.smithy.java.codegen.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import smithy.java.codegen.server.only.test.model.Beer;
@@ -129,6 +131,17 @@ public class ServiceBuilderTest {
         assertThat(onEcho.value().getMember("burst").asInteger()).isEqualTo(5);
         assertThat(onEcho.value().getMember("tags").asList()).extracting(d -> d.asString())
                 .containsExactly("a\"b", "c");
+        // The value arrives as it was written: a number beyond a long, a decimal beyond a double, and nulls.
+        assertThat(onEcho.value().getMember("big").asBigInteger())
+                .isEqualTo(new BigInteger("9223372036854775808"));
+        assertThat(onEcho.value().getMember("precise").asBigDecimal())
+                .isEqualTo(new BigDecimal("0.1234567890123456789012345"));
+        var extra = onEcho.value().getMember("extra");
+        assertThat(extra.asStringMap()).containsKey("mode");
+        assertThat(extra.getMember("mode")).isNull();
+        assertThat(extra.getMember("items").asList()).hasSize(2);
+        assertThat(extra.getMember("items").asList().get(0)).isNull();
+        assertThat(extra.getMember("items").asList().get(1).asInteger()).isEqualTo(1);
         var onService = features.get(2);
         assertThat(onService.operations()).extracting(ShapeId::getName)
                 .containsExactly("EchoHandler", "GetBeer", "GetError", "Missing", "Unimplemented");

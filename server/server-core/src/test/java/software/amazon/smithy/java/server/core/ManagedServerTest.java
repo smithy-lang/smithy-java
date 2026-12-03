@@ -16,6 +16,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerBuilder;
@@ -161,12 +162,65 @@ class ManagedServerTest {
                 .hasMessage("Lifecycle example.p/l1 failed to start")
                 .hasRootCauseMessage("cannot start b");
         // The engine never started, and is shut down all the same: it was constructed and may hold resources.
-        assertThat(events).containsExactly("start a", "start b fails", "stop a", "engine shutdown", "engine shut down");
+        // Its shutdown completes before what the plugins had started is stopped.
+        assertThat(events).containsExactly("start a", "start b fails", "engine shutdown", "engine shut down", "stop a");
         assertThatThrownBy(server::start).isInstanceOf(IllegalStateException.class)
                 .hasMessage("A server starts once, and this one is failed");
         // Shutdown is accepted in any state, and stops nothing twice.
         server.shutdown().join();
         assertThat(events).hasSize(5);
+    }
+
+    @Test
+    void aFailedStartWaitsForTheEngineToShutDownBeforeItStopsALifecycle() throws Exception {
+        var engine = new Engine();
+        engine.done = new CompletableFuture<>();
+        var server = managed(config(new Recording("a", false, false), new Recording("b", true, false)), engine);
+        var starting = CompletableFuture.runAsync(server::start);
+        // The engine's shutdown is pending: nothing of the plugins is stopped while it is.
+        for (int i = 0; i < 200 && !events.contains("engine shutdown"); i++) {
+            Thread.sleep(10);
+        }
+        Thread.sleep(50);
+        assertThat(events).containsExactly("start a", "start b fails", "engine shutdown");
+        engine.done.complete(null);
+        assertThatThrownBy(starting::join).hasRootCauseMessage("cannot start b");
+        assertThat(events).containsExactly("start a", "start b fails", "engine shutdown", "engine shut down", "stop a");
+    }
+
+    @Test
+    void aShutdownAskedForFromInsideAStartUndoesTheStart() {
+        var engine = new Engine();
+        var server = new AtomicReference<Server>();
+        var shutdown = new AtomicReference<CompletableFuture<Void>>();
+        ServerLifecycle decides = new ServerLifecycle() {
+            @Override
+            public void start() {
+                events.add("start decides");
+                // It finds that the server should not run after all.
+                shutdown.set(server.get().shutdown());
+            }
+
+            @Override
+            public void stop() {
+                events.add("stop decides");
+            }
+        };
+        server.set(managed(config(new Recording("a", false, false), decides, new Recording("never", false, false)),
+                engine));
+        assertThatThrownBy(() -> server.get().start()).isInstanceOf(IllegalStateException.class)
+                .hasMessage("The server was shut down while it was starting");
+        // No later lifecycle and no engine start; what did start is stopped, after the engine's shutdown.
+        assertThat(events).containsExactly("start a",
+                "start decides",
+                "engine shutdown",
+                "engine shut down",
+                "stop decides",
+                "stop a");
+        assertThat(shutdown.get()).isCompleted();
+        assertThat(server.get().shutdown()).isSameAs(shutdown.get());
+        assertThatThrownBy(() -> server.get().start()).isInstanceOf(IllegalStateException.class)
+                .hasMessage("A server starts once, and this one is stopped");
     }
 
     @Test

@@ -22,17 +22,20 @@ public interface AssemblyReport {
      * @param instance the instance's name; empty for the plugin's server-wide instance
      * @param origins everything that activated it: builder calls with their positions, and plugins that require it
      * @param implementation the class of the plugin, or of the interceptor registered by hand
-     * @param contributions the full ids of what it contributed, in the order it declared them
+     * @param contributions the full ids of the interceptors it contributed, in the order it declared them
+     * @param others what else it contributed, each as its full id and its kind: offers, sinks, lifecycles
      */
     record PluginReport(
             String id,
             String instance,
             List<String> origins,
             String implementation,
-            List<String> contributions) {
+            List<String> contributions,
+            List<String> others) {
         public PluginReport {
             origins = List.copyOf(origins);
             contributions = List.copyOf(contributions);
+            others = List.copyOf(others);
         }
     }
 
@@ -197,6 +200,15 @@ public interface AssemblyReport {
 
     /** Every slot that has an owner or an offer. */
     List<SlotReport> slots();
+
+    /** The metrics sinks in the order they are handed a record, each as its id and where it came from. */
+    List<String> metricsSinks();
+
+    /** The names of the metric keys that have a fixed place in every request's record. */
+    List<String> metricKeys();
+
+    /** The protocols enabled on every service besides those its model names. */
+    List<String> additionalProtocols();
 
     /** Every setting with its value and where the value came from. */
     List<SettingReport> settings();

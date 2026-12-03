@@ -270,8 +270,10 @@ final class Assembler {
         InterceptorOrder.Entry entry;
         /** The points where it takes part in some request: where it is a node of the order. */
         final Set<Point> nodes = EnumSet.noneOf(Point.class);
-        /** Where the policy put it at a point: its prefix, its suffix, or another band. Empty without a policy. */
-        final Map<Point, Integer> partitions = new EnumMap<>(Point.class);
+        /** The points where the policy pinned it, first (the prefix) or last (the suffix). */
+        final Map<Point, Integer> pins = new EnumMap<>(Point.class);
+        /** The bands the policy gave it at points, in place of its own. */
+        final Map<Point, Band> policyBands = new EnumMap<>(Point.class);
 
         Contribution(String id, Instance instance, ServerInterceptor interceptor, BindingImpl binding) {
             this.id = id;
@@ -291,8 +293,13 @@ final class Assembler {
          * Everything in one runs before everything in the next.
          */
         int partition(Point point) {
-            var pinned = partitions.get(point);
-            return pinned != null ? pinned : binding.bandAt(point).ordinal() + 1;
+            // A pin first; else the band the policy gave; else the binding's own.
+            var pinned = pins.get(point);
+            if (pinned != null) {
+                return pinned;
+            }
+            var band = policyBands.get(point);
+            return (band != null ? band : binding.bandAt(point)).ordinal() + 1;
         }
 
         String describe() {
@@ -789,7 +796,7 @@ final class Assembler {
                         if (contribution == null) {
                             continue;
                         }
-                        var other = contribution.partitions.put(statement.point(), partition);
+                        var other = contribution.pins.put(statement.point(), partition);
                         if (other != null && other != partition) {
                             throw new ServerAssemblyException("Cannot build server: the policy pins " + name
                                     + " both first and last at " + statement.point() + "\n  "
@@ -810,7 +817,7 @@ final class Assembler {
                 case BAND -> {
                     var contribution = placed(policy, statement, statement.subject(), statement.point(), byId, active);
                     if (contribution != null) {
-                        contribution.partitions.putIfAbsent(statement.point(), statement.band().ordinal() + 1);
+                        contribution.policyBands.put(statement.point(), statement.band());
                     }
                 }
                 case RULE -> {

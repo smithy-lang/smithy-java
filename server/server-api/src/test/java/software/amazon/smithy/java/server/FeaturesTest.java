@@ -313,6 +313,29 @@ class FeaturesTest {
     }
 
     @Test
+    void everyDeclarationsFeatureIsCheckedAgainstTheContractInWhateverOrder() {
+        var log = accessLog("example.log");
+        var sameId = Feature.of("example.features#accessLog", TraceSettings.class, new TraceSettings(1));
+        var json = new LogSettings("JSON");
+        // The valid declaration first, then the one with another settings type; and the other way round.
+        assertThatThrownBy(() -> builder().enable("a", ACCESS_LOG, json, OperationScope.ALL)
+                .enable("b", sameId, new TraceSettings(2), OperationScope.ALL)
+                .resolve(PluginEnvironment.isolated(log))).isInstanceOf(ServerAssemblyException.class)
+                .hasMessageStartingWith("Cannot build server: feature example.features#accessLog is declared with "
+                        + "settings type ");
+        assertThatThrownBy(() -> builder().enable("b", sameId, new TraceSettings(2), OperationScope.ALL)
+                .enable("a", ACCESS_LOG, json, OperationScope.ALL)
+                .resolve(PluginEnvironment.isolated(log))).isInstanceOf(ServerAssemblyException.class)
+                .hasMessageStartingWith("Cannot build server: feature example.features#accessLog is declared with "
+                        + "settings type ");
+        // A descriptor's requirement that arrives after a valid declaration is checked too.
+        var needs = plugin("example.needs", d -> d.requires(sameId), (context, out) -> {});
+        assertThatThrownBy(() -> builder().enable(ACCESS_LOG).addPlugin(needs).resolve(PluginEnvironment.isolated(log)))
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessageContaining("is declared with settings type");
+    }
+
+    @Test
     void theCatalogHasOnePluginForEachId() {
         var one = accessLog("example.log");
         var other = new OtherPlugin(PluginDescriptor.builder("example.log").build());
@@ -322,8 +345,13 @@ class FeaturesTest {
         // An object of the same class takes the place of the available one.
         var mine = new ArrayList<String>();
         var supplied = plugin("example.log", d -> d.provides(ACCESS_LOG), (context, out) -> mine.add("supplied"));
-        builder().addPlugin(supplied).resolve(PluginEnvironment.isolated(one));
+        var replaced = builder().addPlugin(supplied).resolve(PluginEnvironment.isolated(one)).report();
         assertThat(mine).containsExactly("supplied");
+        // The report says which plugin provides the feature, and that it took the place of the one found.
+        assertThat(replaced.features().get(0).why()).isEqualTo("the only plugin that provides it");
+        assertThat(replaced.plugins().get(0).implementation())
+                .isEqualTo(WiringTest.PLUGIN + ", in place of the one given to the environment (" + Instances.jar(one)
+                        + ")");
         assertThatThrownBy(() -> builder().addPlugin(other).resolve(PluginEnvironment.isolated(one)))
                 .isInstanceOf(ServerAssemblyException.class)
                 .hasMessageStartingWith("Cannot build server: plugin example.log was added, and another plugin "

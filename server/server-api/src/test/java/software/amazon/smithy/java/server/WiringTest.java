@@ -32,6 +32,7 @@ import software.amazon.smithy.java.server.plugins.PluginDescriptor;
 import software.amazon.smithy.java.server.plugins.Point;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
+import software.amazon.smithy.java.server.plugins.ServerPolicy;
 import software.amazon.smithy.java.server.plugins.ServerSetting;
 import software.amazon.smithy.java.server.plugins.Slot;
 import software.amazon.smithy.java.server.plugins.Target;
@@ -324,6 +325,74 @@ class WiringTest {
                                 Cannot build server: plugin example.strict does not accept the value of setting authenticationDisabled
                                   authenticationDisabled = true   (the application)
                                   example.strict needs authentication: do not call disableAuthentication().""");
+    }
+
+    @Test
+    void noDeadlineIsAValueTheApplicationCanInsistOn() {
+        var limits = plugin("example.limits",
+                d -> d.settingDefault(ServerSetting.REQUEST_TIMEOUT, Duration.ofSeconds(1)),
+                (context, out) -> {});
+        assertThat(builder().addPlugin(limits).resolve().config().requestTimeout()).isEqualTo(Duration.ofSeconds(1));
+        // An explicit null is the application's value, above a plugin's default.
+        var resolved = builder().addPlugin(limits).requestTimeout(null).resolve();
+        assertThat(resolved.config().requestTimeout()).isNull();
+        assertThat(resolved.report().toString()).contains("  requestTimeout = none   the application\n");
+        // A plugin can say "no deadline" too.
+        var none = plugin("example.none", d -> d.settingDefault(ServerSetting.REQUEST_TIMEOUT, null), (c, o) -> {});
+        assertThatThrownBy(() -> builder().addPlugin(limits).addPlugin(none).resolve())
+                .isInstanceOf(ServerAssemblyException.class)
+                .hasMessageContaining("2 plugins have different defaults for setting requestTimeout");
+    }
+
+    @Test
+    void aSettingAcceptsTheSameValuesWhoeverGivesThem() {
+        assertThatThrownBy(() -> PluginDescriptor.builder("example.x")
+                .settingDefault(ServerSetting.MAX_CONCURRENT_REQUESTS, -1)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Setting maxConcurrentRequests must not be negative: -1");
+        assertThatThrownBy(() -> PluginDescriptor.builder("example.x")
+                .settingDefault(ServerSetting.MAX_REQUEST_BODY_BYTES, 0L)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Setting maxRequestBodyBytes must be positive: 0");
+        assertThatThrownBy(() -> PluginDescriptor.builder("example.x").settingDefault(ServerSetting.IDLE_TIMEOUT, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(
+                () -> ServerPolicy.builder("example.standard", "1")
+                        .lock(ServerSetting.MAX_CONNECTIONS, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void theReportAndItsDigestAccountForSinksKeysAndProtocols() {
+        var plain = builder().resolve().report();
+        MetricsSink sink = record -> {};
+        var withSink = builder().addMetricsSink(sink).resolve().report();
+        assertThat(withSink.digest()).isNotEqualTo(plain.digest());
+        assertThat(withSink.metricsSinks())
+                .containsExactly("app/metrics-sink-2   ServerBuilder.addMetricsSink (declaration 2)");
+        var key = CountKey.of("WiringTestAccounted");
+        var withKey = builder().addMetricsSink(sink).addMetricKeys(key).resolve().report();
+        assertThat(withKey.digest()).isNotEqualTo(withSink.digest());
+        assertThat(withKey.metricKeys()).containsExactly("WiringTestAccounted");
+        var withProtocol = builder().additionalProtocols(ShapeId.from("example#protocol")).resolve().report();
+        assertThat(withProtocol.digest()).isNotEqualTo(plain.digest());
+        assertThat(withProtocol.additionalProtocols()).containsExactly("example#protocol");
+        // What a plugin contributes besides interceptors is listed under it.
+        var report = builder().addPlugin(plugin("example.all", (context, out) -> {
+            out.metricsSink("emf", sink);
+            out.authorizer("rbac", new Allow("x")).optional();
+            out.lifecycle("pool", new LifecycleOrderTest.Named("pool"));
+        })).resolve().report();
+        assertThat(report.plugins().get(0).others()).containsExactly(
+                "example.all/rbac   offer for Slot.AUTHORIZER, optional",
+                "example.all/emf   metrics sink",
+                "example.all/pool   lifecycle");
+        assertThat(report.toString()).contains("""
+                      example.all/rbac   offer for Slot.AUTHORIZER, optional
+                      example.all/emf   metrics sink
+                      example.all/pool   lifecycle
+                """).contains("""
+                Metrics sinks, in the order they are handed a record
+                  1 example.all/emf   plugin example.all (ServerBuilder.addPlugin (declaration 2))
+                """);
     }
 
     @Test

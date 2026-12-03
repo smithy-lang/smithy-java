@@ -45,6 +45,8 @@ public final class ManagedServer implements Server {
     private final Object lock = new Object();
     private volatile State state = State.NEW;
     private CompletableFuture<Void> shutdown;
+    /** The future of a shutdown that was asked for from inside start, which start completes. */
+    private CompletableFuture<Void> requestedWhileStarting;
 
     private ManagedServer(ServerOwner owner, Server engine) {
         this.owner = owner;
@@ -75,35 +77,42 @@ public final class ManagedServer implements Server {
             }
             state = State.STARTING;
             try {
-                // Those that had started are stopped again by the owner if one fails.
-                owner.startLifecycles();
+                owner.startLifecycles(() -> shutdown != null);
+                if (shutdown == null) {
+                    engine.start();
+                }
             } catch (RuntimeException | Error e) {
                 state = State.FAILED;
-                // The engine was constructed and may hold threads and native resources, though it never bound.
-                shutDownEngineAfter(e);
+                undoStart(e);
                 throw e;
             }
-            try {
-                engine.start();
-            } catch (RuntimeException | Error e) {
-                state = State.FAILED;
-                // First the engine: every listener it did bind is closed before any plugin resource goes away.
-                shutDownEngineAfter(e);
-                for (var failure : owner.stopLifecycles()) {
-                    e.addSuppressed(failure);
-                }
-                throw e;
+            if (shutdown != null) {
+                // Something this start called, a lifecycle most likely, shut the server down. It does not go on
+                // to serve: what did start is undone, and the shutdown that was asked for is then complete.
+                var failure = new IllegalStateException("The server was shut down while it was starting");
+                state = State.STOPPED;
+                undoStart(failure);
+                requestedWhileStarting.complete(null);
+                throw failure;
             }
             state = State.RUNNING;
         }
         logStarted();
     }
 
-    private void shutDownEngineAfter(Throwable primary) {
+    /**
+     * Undoes a start that did not finish. First the engine, which was constructed and may hold threads and
+     * sockets even if it never bound: its shutdown completes before any plugin resource goes away, so that no
+     * listener accepts requests over stopped plugins. Then the lifecycles that had started, in reverse.
+     */
+    private void undoStart(Throwable primary) {
         try {
             engine.shutdown().join();
         } catch (Throwable t) {
             primary.addSuppressed(t);
+        }
+        for (var failure : owner.stopLifecycles()) {
+            primary.addSuppressed(failure);
         }
     }
 
@@ -147,6 +156,13 @@ public final class ManagedServer implements Server {
         // Waits for a start that is in progress: a shutdown acts on a server that has started or has failed.
         synchronized (lock) {
             if (shutdown != null) {
+                return shutdown;
+            }
+            if (state == State.STARTING) {
+                // Only the thread that is starting gets here: any other waits for the lock. The start sees the
+                // request, goes no further, undoes what it did, and completes this.
+                requestedWhileStarting = new CompletableFuture<>();
+                shutdown = requestedWhileStarting;
                 return shutdown;
             }
             if (state != State.RUNNING) {

@@ -89,7 +89,10 @@ final class PolicySelection {
                     continue;
                 }
                 var first = single.putIfAbsent(subject, statement);
-                if (first != null && !first.text().equals(statement.text())) {
+                // An end of a point is declared once, by one statement, whatever a second one lists. Elsewhere
+                // the same statement made twice is one.
+                boolean end = statement.kind() == Kind.PIN_FIRST || statement.kind() == Kind.PIN_LAST;
+                if (first != null && (end || !first.text().equals(statement.text()))) {
                     throw new ServerAssemblyException("Cannot build server: policy " + id + " states the "
                             + subject + " twice\n  " + first.text() + "\n  " + statement.text() + "\n  Two "
                             + "statements about one thing have no defined merge. The policy has to be corrected.");
@@ -260,7 +263,7 @@ final class PolicySelection {
         Map<String, ServerPolicyProvider> byId = new TreeMap<>();
         for (var provider : providers) {
             var first = byId.putIfAbsent(provider.id(), provider);
-            if (first != null && first.getClass() != provider.getClass()) {
+            if (first != null) {
                 throw new ServerAssemblyException("Cannot build server: 2 policy providers have the id "
                         + provider.id() + "\n  " + describe(first) + "\n  " + describe(provider)
                         + "\n  An id names one policy. Remove one of the two.");

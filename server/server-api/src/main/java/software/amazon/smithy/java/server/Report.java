@@ -86,6 +86,9 @@ final class Report implements AssemblyReport {
     private final List<SettingReport> settings;
     private final EngineReport engine;
     private final List<SlotReport> slots;
+    private final List<String> metricsSinks;
+    private final List<String> metricKeys;
+    private final List<String> additionalProtocols;
     private final String digest;
 
     Report(
@@ -110,17 +113,40 @@ final class Report implements AssemblyReport {
         this.settings = List.copyOf(settings.reports);
         this.engine = engine.report();
         this.slots = List.copyOf(slots.reports);
+        this.metricsSinks = List.copyOf(slots.sinkLines);
+        var keyNames = new ArrayList<String>();
+        for (var key : slots.metricKeys) {
+            keyNames.add(key.name());
+        }
+        this.metricKeys = List.copyOf(keyNames);
+        var protocolIds = new ArrayList<String>();
+        for (var protocol : slots.protocols) {
+            protocolIds.add(protocol.toString());
+        }
+        protocolIds.sort(null);
+        this.additionalProtocols = List.copyOf(protocolIds);
         var pluginReports = new ArrayList<PluginReport>();
         for (var instance : instances) {
             var ids = new ArrayList<String>();
             for (var contribution : instance.contributions) {
                 ids.add(contribution.id);
             }
+            var others = new ArrayList<String>();
+            for (var offer : instance.offers) {
+                others.add(offer.id + "   offer for " + offer.slot + (offer.optional ? ", optional" : ""));
+            }
+            for (var sink : instance.sinks) {
+                others.add(sink.id() + "   metrics sink");
+            }
+            for (var lifecycle : instance.lifecycles) {
+                others.add(lifecycle.id + "   lifecycle");
+            }
             pluginReports.add(new PluginReport(instance.pluginId,
                     instance.name,
                     instance.originTexts(),
                     instance.implementation,
-                    ids));
+                    ids,
+                    others));
         }
         this.plugins = List.copyOf(pluginReports);
         var all = new ArrayList<Node>(contributions.size());
@@ -210,6 +236,21 @@ final class Report implements AssemblyReport {
     @Override
     public List<SlotReport> slots() {
         return slots;
+    }
+
+    @Override
+    public List<String> metricsSinks() {
+        return metricsSinks;
+    }
+
+    @Override
+    public List<String> metricKeys() {
+        return metricKeys;
+    }
+
+    @Override
+    public List<String> additionalProtocols() {
+        return additionalProtocols;
     }
 
     @Override
@@ -522,6 +563,9 @@ final class Report implements AssemblyReport {
                         .append(node.requests())
                         .append(")\n");
             }
+            for (var other : plugin.others()) {
+                text.append("      ").append(other).append('\n');
+            }
         }
         if (!features.isEmpty()) {
             text.append("Features\n");
@@ -593,6 +637,20 @@ final class Report implements AssemblyReport {
                 }
                 text.append('\n');
             }
+        }
+        if (!metricsSinks.isEmpty()) {
+            text.append("Metrics sinks, in the order they are handed a record\n");
+            for (int i = 0; i < metricsSinks.size(); i++) {
+                text.append("  ").append(i + 1).append(' ').append(metricsSinks.get(i)).append('\n');
+            }
+        }
+        if (!metricKeys.isEmpty()) {
+            text.append("Metric keys with a fixed place in a record: ")
+                    .append(String.join(", ", metricKeys))
+                    .append('\n');
+        }
+        if (!additionalProtocols.isEmpty()) {
+            text.append("Additional protocols: ").append(String.join(", ", additionalProtocols)).append('\n');
         }
         for (var point : Point.values()) {
             var entries = order(point);

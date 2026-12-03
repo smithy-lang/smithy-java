@@ -68,7 +68,7 @@ final class Settings {
                         continue;
                     }
                     Object candidate = instance.descriptor.settingDefaults().get(setting);
-                    if (from != null && !chosen.equals(candidate)) {
+                    if (from != null && !Objects.equals(chosen, candidate)) {
                         var two = new ArrayList<>(List.of(from, instance));
                         two.sort(Comparator.comparing(i -> i.pluginId));
                         throw new ServerAssemblyException("Cannot build server: 2 plugins have different defaults "
@@ -87,7 +87,7 @@ final class Settings {
                 why = from != null ? "default of plugin " + from.pluginId : "the server's default";
             }
             values.put(setting, value);
-            reports.add(new SettingReport(setting.name(), String.valueOf(value), why));
+            reports.add(new SettingReport(setting.name(), value == null ? "none" : String.valueOf(value), why));
         }
         for (var instance : instances) {
             if (instance.descriptor == null) {

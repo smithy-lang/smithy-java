@@ -5,7 +5,11 @@
 
 package software.amazon.smithy.java.server;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.model.shapes.ShapeId;
@@ -30,5 +34,22 @@ public record ModelFeature(String feature, ShapeId trait, ShapeId shape, Documen
         Objects.requireNonNull(shape, "shape");
         Objects.requireNonNull(value, "value");
         operations = List.copyOf(operations);
+    }
+
+    /**
+     * A document for an object of a trait's value: member names each followed by the member's value, where a
+     * value may be null, as a member written {@code null} in the model is. For generated code.
+     */
+    public static Document object(Object... namesAndValues) {
+        Map<String, Document> members = new LinkedHashMap<>();
+        for (int i = 0; i < namesAndValues.length; i += 2) {
+            members.put((String) namesAndValues[i], (Document) namesAndValues[i + 1]);
+        }
+        return Document.of(Collections.unmodifiableMap(members));
+    }
+
+    /** A document for a list of a trait's value, whose elements may be null. For generated code. */
+    public static Document list(Document... elements) {
+        return Document.of(Collections.unmodifiableList(Arrays.asList(elements)));
     }
 }

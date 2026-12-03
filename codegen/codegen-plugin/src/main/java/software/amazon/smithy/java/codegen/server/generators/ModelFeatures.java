@@ -5,6 +5,7 @@
 
 package software.amazon.smithy.java.codegen.server.generators;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -182,26 +183,27 @@ final class ModelFeatures {
         return declarations;
     }
 
-    /** A Java expression for a trait's value as a {@code Document}. */
+    /**
+     * A Java expression for a trait's value as a {@code Document}, with nothing of the value lost: a number keeps
+     * its magnitude and its precision, and a null stays where it was written.
+     */
     static String document(Node node) {
         String document = "software.amazon.smithy.java.core.serde.document.Document";
+        String feature = "software.amazon.smithy.java.server.ModelFeature";
         if (node.isObjectNode()) {
-            var entries = new ArrayList<String>();
+            var arguments = new ArrayList<String>();
             for (var member : new TreeMap<>(node.expectObjectNode().getStringMap()).entrySet()) {
-                if (!member.getValue().isNullNode()) {
-                    entries.add("java.util.Map.entry(" + StringUtils.escapeJavaString(member.getKey(), "") + ", "
-                            + document(member.getValue()) + ")");
-                }
+                arguments.add(StringUtils.escapeJavaString(member.getKey(), ""));
+                arguments.add(member.getValue().isNullNode() ? "null" : document(member.getValue()));
             }
-            return document + ".of(java.util.Map.<String, " + document + ">ofEntries(" + String.join(", ", entries)
-                    + "))";
+            return feature + ".object(" + String.join(", ", arguments) + ")";
         }
         if (node.isArrayNode()) {
             var elements = new ArrayList<String>();
             for (var element : node.expectArrayNode().getElements()) {
-                elements.add(document(element));
+                elements.add(element.isNullNode() ? "(" + document + ") null" : document(element));
             }
-            return document + ".of(java.util.List.<" + document + ">of(" + String.join(", ", elements) + "))";
+            return feature + ".list(" + String.join(", ", elements) + ")";
         }
         if (node.isStringNode()) {
             return document + ".of(" + StringUtils.escapeJavaString(node.expectStringNode().getValue(), "") + ")";
@@ -211,14 +213,27 @@ final class ModelFeatures {
         }
         if (node.isNumberNode()) {
             var number = node.expectNumberNode();
-            if (number.isNaturalNumber()) {
-                long value = number.getValue().longValue();
-                // An integer document where it fits, as a model's integer is; a long where it does not.
-                return document + ".of(" + (value == (int) value ? Long.toString(value) : value + "L") + ")";
+            var exact = number.asBigDecimal()
+                    .orElseThrow(() -> new CodegenException(
+                            "A trait's value has a number that is not finite: " + number.getValue()));
+            if (exact.signum() == 0 || exact.stripTrailingZeros().scale() <= 0) {
+                var whole = exact.toBigIntegerExact();
+                if (whole.bitLength() < Integer.SIZE) {
+                    // An integer document where it fits, as a model's integer is; a long where it does not.
+                    return document + ".of(" + whole + ")";
+                }
+                if (whole.bitLength() < Long.SIZE) {
+                    return document + ".of(" + whole + "L)";
+                }
+                return document + ".of(new java.math.BigInteger(\"" + whole + "\"))";
             }
-            return document + ".of(" + number.getValue().doubleValue() + "d)";
+            double approximate = exact.doubleValue();
+            if (!Double.isInfinite(approximate) && new BigDecimal(approximate).compareTo(exact) == 0) {
+                return document + ".of(" + approximate + "d)";
+            }
+            return document + ".of(new java.math.BigDecimal(\"" + exact + "\"))";
         }
-        // An annotation trait, which has no value.
-        return document + ".of(java.util.Map.<String, " + document + ">of())";
+        // A trait's own value is never null: an annotation trait's is an empty object.
+        throw new CodegenException("A trait's value is null");
     }
 }

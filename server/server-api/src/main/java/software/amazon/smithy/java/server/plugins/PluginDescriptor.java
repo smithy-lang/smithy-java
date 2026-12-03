@@ -35,7 +35,7 @@ public final class PluginDescriptor {
 
         /** Whether a value meets the condition. */
         public boolean test(Object value) {
-            return ok.test(setting.type().cast(value));
+            return ok.test(value == null ? null : setting.type().cast(value));
         }
     }
 

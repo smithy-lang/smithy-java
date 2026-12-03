@@ -7,7 +7,7 @@ package software.amazon.smithy.java.server.plugins;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.Objects;
+import java.util.function.Function;
 
 /**
  * A scalar setting of the server, as a typed key. Each has one value when the server is resolved, the first of:
@@ -19,31 +19,38 @@ import java.util.Objects;
  */
 public final class ServerSetting<T> {
 
-    /** The deadline given to each request. No deadline by default. */
+    /** The deadline given to each request. Null, the default, is no deadline. */
     public static final ServerSetting<Duration> REQUEST_TIMEOUT =
-            new ServerSetting<>("requestTimeout", Duration.class, null);
+            new ServerSetting<>("requestTimeout", Duration.class, null, true, null);
     public static final ServerSetting<Long> MAX_REQUEST_BODY_BYTES =
-            new ServerSetting<>("maxRequestBodyBytes", Long.class, 8L * 1024 * 1024);
+            new ServerSetting<>("maxRequestBodyBytes", Long.class, 8L * 1024 * 1024, false, positive());
     public static final ServerSetting<Integer> MAX_HEADER_BYTES =
-            new ServerSetting<>("maxHeaderBytes", Integer.class, 16 * 1024);
+            new ServerSetting<>("maxHeaderBytes", Integer.class, 16 * 1024, false, positive());
     public static final ServerSetting<Duration> IDLE_TIMEOUT =
-            new ServerSetting<>("idleTimeout", Duration.class, Duration.ofSeconds(60));
+            new ServerSetting<>("idleTimeout", Duration.class, Duration.ofSeconds(60), false, null);
     public static final ServerSetting<Duration> HEADER_READ_TIMEOUT =
-            new ServerSetting<>("headerReadTimeout", Duration.class, Duration.ofSeconds(30));
+            new ServerSetting<>("headerReadTimeout", Duration.class, Duration.ofSeconds(30), false, null);
     public static final ServerSetting<Integer> MAX_CONNECTIONS =
-            new ServerSetting<>("maxConnections", Integer.class, 100_000);
+            new ServerSetting<>("maxConnections", Integer.class, 100_000, false, positive());
     /** 0, the default, means no limit. */
-    public static final ServerSetting<Integer> MAX_CONCURRENT_REQUESTS =
-            new ServerSetting<>("maxConcurrentRequests", Integer.class, 0);
+    public static final ServerSetting<Integer> MAX_CONCURRENT_REQUESTS = new ServerSetting<>("maxConcurrentRequests",
+            Integer.class,
+            0,
+            false,
+            value -> value.longValue() < 0 ? "must not be negative" : null);
     public static final ServerSetting<Duration> SHUTDOWN_GRACE_PERIOD =
-            new ServerSetting<>("shutdownGracePeriod", Duration.class, Duration.ofSeconds(10));
+            new ServerSetting<>("shutdownGracePeriod", Duration.class, Duration.ofSeconds(10), false, null);
     public static final ServerSetting<Boolean> AUTHENTICATION_DISABLED =
-            new ServerSetting<>("authenticationDisabled", Boolean.class, false);
+            new ServerSetting<>("authenticationDisabled", Boolean.class, false, false, null);
     /**
      * The engine, by name. Without a value the engine with the highest priority on the classpath is used. Chosen
      * by the application or the policy, never by a plugin.
      */
-    public static final ServerSetting<String> ENGINE = new ServerSetting<>("engine", String.class, null);
+    public static final ServerSetting<String> ENGINE = new ServerSetting<>("engine", String.class, null, false, null);
+
+    private static <N extends Number> Function<N, String> positive() {
+        return value -> value.longValue() <= 0 ? "must be positive" : null;
+    }
 
     private static final List<ServerSetting<?>> ALL = List.of(
             REQUEST_TIMEOUT,
@@ -60,11 +67,16 @@ public final class ServerSetting<T> {
     private final String name;
     private final Class<T> type;
     private final T defaultValue;
+    private final boolean nullable;
+    /** Says what is wrong with a value, or null if nothing is. */
+    private final Function<T, String> check;
 
-    private ServerSetting(String name, Class<T> type, T defaultValue) {
+    private ServerSetting(String name, Class<T> type, T defaultValue, boolean nullable, Function<T, String> check) {
         this.name = name;
         this.type = type;
         this.defaultValue = defaultValue;
+        this.nullable = nullable;
+        this.check = check;
     }
 
     /** Every setting, in a fixed order. */
@@ -85,9 +97,25 @@ public final class ServerSetting<T> {
         return defaultValue;
     }
 
-    /** Checks a value's type. */
+    /**
+     * Checks a value for this setting, whoever gives it: its type, and what the setting accepts. Null is a value
+     * only where it means something, as "no deadline" does for {@link #REQUEST_TIMEOUT}.
+     *
+     * @throws IllegalArgumentException if the setting does not accept the value
+     */
     public T cast(Object value) {
-        return type.cast(Objects.requireNonNull(value, name));
+        if (value == null) {
+            if (!nullable) {
+                throw new IllegalArgumentException("Setting " + name + " has no value null");
+            }
+            return null;
+        }
+        T typed = type.cast(value);
+        String wrong = check == null ? null : check.apply(typed);
+        if (wrong != null) {
+            throw new IllegalArgumentException("Setting " + name + " " + wrong + ": " + value);
+        }
+        return typed;
     }
 
     @Override

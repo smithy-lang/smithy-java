@@ -47,7 +47,15 @@ public final class InProcessServer implements AutoCloseable {
     /** As {@link #start(ServerConfig)}, with the given protocol implementations instead of discovering them. */
     public static InProcessServer start(ServerConfig config, List<ServerProtocolProvider> providers) {
         var owner = ServerOwner.claim(Objects.requireNonNull(config, "config"), "an in-process server", providers);
-        owner.startLifecycles();
+        try {
+            owner.startLifecycles(() -> false);
+        } catch (RuntimeException | Error e) {
+            // There is no engine to undo first: those that had started are stopped at once, in reverse.
+            for (var failure : owner.stopLifecycles()) {
+                e.addSuppressed(failure);
+            }
+            throw e;
+        }
         return new InProcessServer(owner);
     }
 
