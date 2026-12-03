@@ -10,7 +10,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
@@ -19,6 +18,7 @@ import java.util.Map;
 import software.amazon.smithy.java.server.Assembler.Contribution;
 import software.amazon.smithy.java.server.Assembler.Edge;
 import software.amazon.smithy.java.server.Assembler.RuleState;
+import software.amazon.smithy.java.server.Assembler.TieKey;
 import software.amazon.smithy.java.server.PolicySelection.Policy;
 import software.amazon.smithy.java.server.plugins.AssemblyReport;
 import software.amazon.smithy.java.server.plugins.Band;
@@ -26,18 +26,57 @@ import software.amazon.smithy.java.server.plugins.HostedOperations;
 import software.amazon.smithy.java.server.plugins.Participation;
 import software.amazon.smithy.java.server.plugins.Point;
 
-/** The account of one resolution. Immutable once made. */
+/**
+ * The account of one resolution. Immutable once made.
+ *
+ * <p>A configuration carries its report, and a running server holds the configuration, so this keeps what it
+ * needs to answer and nothing of the resolver's working state: no binding, no scope and no plugin object. Each
+ * contribution is a few strings and its tie key; each point is an array of positions. The text is made when it is
+ * asked for; only its digest is kept.
+ */
 final class Report implements AssemblyReport {
 
+    /**
+     * A contribution as the report knows it.
+     *
+     * @param origin the builder call or the requirement that brought its instance
+     * @param instance the instance as it is written, such as {@code example.audit[admin]}
+     * @param type the class of its interceptor
+     * @param requests the requests it takes part in, in a few words
+     */
+    private record Node(
+            String id,
+            TieKey key,
+            String origin,
+            String instance,
+            String type,
+            String requests,
+            Participation participation) {
+
+        boolean sameInstance(Node other) {
+            return key.group() == other.key.group() && key.position() == other.key.position()
+                    && key.plugin().equals(other.key.plugin())
+                    && key.instance().equals(other.key.instance());
+        }
+    }
+
+    private static final Point[] POINTS = Point.values();
+    private static final int[] NONE = new int[0];
+
     private final List<PluginReport> plugins;
-    private final Map<String, Contribution> contributions;
-    private final Map<Point, List<Contribution>> ordered;
-    /** For each point and node, the rule edges inside its band that leave it, in the order they are followed. */
-    private final Map<Point, Map<Contribution, List<Edge>>> held;
-    private final Map<Point, List<Placed>> placed = new EnumMap<>(Point.class);
+    private final List<Node> nodes;
+    private final Map<String, Integer> nodeIndexes = new HashMap<>();
+    /** For each point by ordinal, the nodes in the order they run, and the partition of each. */
+    private final int[][] orderAt = new int[POINTS.length][];
+    private final byte[][] partitionAt = new byte[POINTS.length][];
+    /**
+     * For each point by ordinal, the rule edges inside a partition, as pairs of nodes (from, to), in the order
+     * they are followed, with the rule of each.
+     */
+    private final int[][] edgesAt = new int[POINTS.length][];
+    private final String[][] edgeRulesAt = new String[POINTS.length][];
     private final List<RuleReport> rules;
     private final List<String> ineffective;
-    private final Names names;
     /** How many plugins an explicit environment made available, or -1 if plugins were discovered. */
     private final int explicitEnvironment;
     private final List<String> lifecycleOrder;
@@ -47,7 +86,6 @@ final class Report implements AssemblyReport {
     private final List<SettingReport> settings;
     private final EngineReport engine;
     private final List<SlotReport> slots;
-    private final String text;
     private final String digest;
 
     Report(
@@ -72,10 +110,6 @@ final class Report implements AssemblyReport {
         this.settings = List.copyOf(settings.reports);
         this.engine = engine.report();
         this.slots = List.copyOf(slots.reports);
-        this.names = names;
-        this.contributions = Assembler.inKeyOrder(contributions);
-        this.ordered = ordered;
-        this.held = held;
         var pluginReports = new ArrayList<PluginReport>();
         for (var instance : instances) {
             var ids = new ArrayList<String>();
@@ -89,23 +123,46 @@ final class Report implements AssemblyReport {
                     ids));
         }
         this.plugins = List.copyOf(pluginReports);
-        for (var point : Point.values()) {
+        var all = new ArrayList<Node>(contributions.size());
+        Map<Contribution, Integer> indexes = new IdentityHashMap<>();
+        for (var contribution : contributions) {
+            indexes.put(contribution, all.size());
+            nodeIndexes.put(contribution.id, all.size());
+            all.add(new Node(contribution.id,
+                    contribution.key,
+                    contribution.instance.origin,
+                    contribution.instance.label(),
+                    Assembler.typeName(contribution.interceptor),
+                    names.requests(contribution.participation),
+                    contribution.participation));
+        }
+        this.nodes = List.copyOf(all);
+        for (var point : POINTS) {
             var order = ordered.getOrDefault(point, List.of());
-            var entries = new ArrayList<Placed>(order.size());
-            for (int i = 0; i < order.size(); i++) {
+            int[] positions = new int[order.size()];
+            byte[] partitions = new byte[order.size()];
+            var edges = new ArrayList<Edge>();
+            for (int i = 0; i < positions.length; i++) {
                 var contribution = order.get(i);
-                entries.add(new Placed(contribution.id,
-                        contribution.partitions.containsKey(point) && (contribution.partition(point) == Assembler.PREFIX
-                                || contribution.partition(point) == Assembler.SUFFIX)
-                                        ? null
-                                        : Band
-                                                .values()[contribution.partition(point) - 1],
-                        Assembler.partitionName(contribution.partition(point)),
-                        contribution.instance.origin,
-                        contribution.participation,
-                        i == 0 ? null : why(order.get(i - 1), contribution, point)));
+                positions[i] = indexes.get(contribution);
+                partitions[i] = (byte) contribution.partition(point);
+                edges.addAll(held.get(point).get(contribution));
             }
-            placed.put(point, List.copyOf(entries));
+            orderAt[point.ordinal()] = positions.length == 0 ? NONE : positions;
+            partitionAt[point.ordinal()] = partitions;
+            if (!edges.isEmpty()) {
+                // Kept in the order a node's edges are followed in: by the key of the target, then by rule id.
+                edges.sort(Assembler.EDGE_ORDER);
+                int[] pairs = new int[edges.size() * 2];
+                String[] ruleIds = new String[edges.size()];
+                for (int i = 0; i < ruleIds.length; i++) {
+                    pairs[2 * i] = indexes.get(edges.get(i).from());
+                    pairs[2 * i + 1] = indexes.get(edges.get(i).to());
+                    ruleIds[i] = edges.get(i).ruleId();
+                }
+                edgesAt[point.ordinal()] = pairs;
+                edgeRulesAt[point.ordinal()] = ruleIds;
+            }
         }
         var ruleReports = new ArrayList<RuleReport>();
         for (var state : rules.values()) {
@@ -127,9 +184,7 @@ final class Report implements AssemblyReport {
             }
         }
         this.ineffective = List.copyOf(takesPartNowhere);
-        String body = body();
-        this.digest = digest(body, contributions, names);
-        this.text = body + "Digest " + digest + "\n";
+        this.digest = digest(body(), contributions, names);
     }
 
     @Override
@@ -174,12 +229,26 @@ final class Report implements AssemblyReport {
 
     @Override
     public List<Placed> order(Point point) {
-        return placed.get(point);
+        int[] order = orderAt[point.ordinal()];
+        byte[] partitions = partitionAt[point.ordinal()];
+        var entries = new ArrayList<Placed>(order.length);
+        for (int i = 0; i < order.length; i++) {
+            var node = nodes.get(order[i]);
+            int partition = partitions[i];
+            entries.add(new Placed(node.id(),
+                    partition == Assembler.PREFIX || partition == Assembler.SUFFIX ? null
+                            : Band.values()[partition - 1],
+                    Assembler.partitionName(partition),
+                    node.origin(),
+                    node.participation(),
+                    i == 0 ? null : why(point, i - 1, i)));
+        }
+        return List.copyOf(entries);
     }
 
     @Override
     public Participation participation(String contribution) {
-        return contribution(contribution).participation;
+        return nodes.get(node(contribution)).participation();
     }
 
     @Override
@@ -194,20 +263,17 @@ final class Report implements AssemblyReport {
 
     @Override
     public String whyBefore(String a, String b, Point point) {
-        var order = ordered.getOrDefault(point, List.of());
-        var first = contribution(a);
-        var second = contribution(b);
-        int firstIndex = order.indexOf(first);
-        int secondIndex = order.indexOf(second);
-        if (firstIndex < 0 || secondIndex < 0) {
-            throw new IllegalArgumentException((firstIndex < 0 ? a : b) + " does not take part at " + point);
+        int first = position(point, node(a));
+        int second = position(point, node(b));
+        if (first < 0 || second < 0) {
+            throw new IllegalArgumentException((first < 0 ? a : b) + " does not take part at " + point);
         }
         if (first == second) {
             throw new IllegalArgumentException(a + " is one contribution");
         }
-        return firstIndex < secondIndex
-                ? why(first, second, point)
-                : "no: " + b + " runs before " + a + " at " + point + " (" + why(second, first, point) + ")";
+        return first < second
+                ? why(point, first, second)
+                : "no: " + b + " runs before " + a + " at " + point + " (" + why(point, second, first) + ")";
     }
 
     @Override
@@ -217,75 +283,89 @@ final class Report implements AssemblyReport {
 
     @Override
     public String toString() {
-        return text;
+        return body() + "Digest " + digest + "\n";
     }
 
-    private Contribution contribution(String id) {
-        var contribution = contributions.get(id);
-        if (contribution == null) {
-            throw new IllegalArgumentException("There is no contribution " + id + ". Contributions: "
-                    + contributions.keySet());
+    private int node(String id) {
+        var index = nodeIndexes.get(id);
+        if (index == null) {
+            var ids = new ArrayList<String>();
+            for (var node : nodes) {
+                ids.add(node.id());
+            }
+            throw new IllegalArgumentException("There is no contribution " + id + ". Contributions: " + ids);
         }
-        return contribution;
+        return index;
     }
 
-    /** Why {@code first}, which is before {@code second} in the order of the point, is before it. */
-    private String why(Contribution first, Contribution second, Point point) {
-        int firstBand = first.partition(point);
-        int secondBand = second.partition(point);
-        if (firstBand != secondBand) {
-            return "band: " + first.id + " is in " + Assembler.partitionName(firstBand) + " and " + second.id
-                    + " is in " + Assembler.partitionName(secondBand);
+    /** Where a node is in the order of a point, or -1. */
+    private int position(Point point, int node) {
+        int[] order = orderAt[point.ordinal()];
+        for (int i = 0; i < order.length; i++) {
+            if (order[i] == node) {
+                return i;
+            }
         }
-        var out = held.get(point);
-        var path = path(first, second, out);
+        return -1;
+    }
+
+    /** Why the node at one position of a point's order is before the node at a later position. */
+    private String why(Point point, int firstPosition, int secondPosition) {
+        int[] order = orderAt[point.ordinal()];
+        byte[] partitions = partitionAt[point.ordinal()];
+        var first = nodes.get(order[firstPosition]);
+        var second = nodes.get(order[secondPosition]);
+        if (partitions[firstPosition] != partitions[secondPosition]) {
+            return "band: " + first.id() + " is in " + Assembler.partitionName(partitions[firstPosition]) + " and "
+                    + second.id() + " is in " + Assembler.partitionName(partitions[secondPosition]);
+        }
+        int[] edges = edgesAt[point.ordinal()];
+        String[] ruleIds = edgeRulesAt[point.ordinal()];
+        if (edges == null) {
+            return "tie-break: " + declared(first, second);
+        }
+        var path = path(order[firstPosition], order[secondPosition], edges);
         if (path != null) {
             var ids = new StringBuilder(path.size() == 1 ? "rule " : "rules ");
             for (int i = 0; i < path.size(); i++) {
-                ids.append(i == 0 ? "" : ", then ").append(path.get(i).ruleId());
+                ids.append(i == 0 ? "" : ", then ").append(ruleIds[path.get(i)]);
             }
             return ids.toString();
         }
         String tie = "tie-break: " + declared(first, second);
-        if (first.key.compareTo(second.key) < 0) {
+        if (first.key().compareTo(second.key()) < 0) {
             return tie;
         }
         // The key alone would have put the second first: it was not ready, because a rule made it wait for
         // something that had not run yet. That rule is not a rule between these two.
-        var order = ordered.get(point);
-        int placedAt = order.indexOf(first);
-        Edge blocking = null;
-        for (int i = placedAt + 1; i < order.size() && blocking == null; i++) {
-            for (var edge : out.get(order.get(i))) {
-                if (edge.to() == second) {
-                    blocking = edge;
-                    break;
+        for (int i = firstPosition + 1; i < order.length; i++) {
+            for (int edge = 0; edge < ruleIds.length; edge++) {
+                if (edges[2 * edge] == order[i] && edges[2 * edge + 1] == order[secondPosition]) {
+                    return tie + "; " + second.id() + " was waiting for " + nodes.get(order[i]).id() + " (rule "
+                            + ruleIds[edge] + ")";
                 }
             }
         }
-        return blocking == null
-                ? tie
-                : tie + "; " + second.id + " was waiting for " + blocking.from().id + " (rule " + blocking.ruleId()
-                        + ")";
+        return tie;
     }
 
-    private static String declared(Contribution first, Contribution second) {
-        if (first.instance == second.instance) {
-            return "the " + ordinal(first.key.index() + 1) + " and " + ordinal(second.key.index() + 1)
-                    + " contributions of " + first.instance.label();
+    private static String declared(Node first, Node second) {
+        if (first.sameInstance(second)) {
+            return "the " + ordinal(first.key().index() + 1) + " and " + ordinal(second.key().index() + 1)
+                    + " contributions of " + first.instance();
         }
-        int firstGroup = first.key.group();
-        int secondGroup = second.key.group();
+        int firstGroup = first.key().group();
+        int secondGroup = second.key().group();
         if (firstGroup != secondGroup) {
             return group(firstGroup) + " comes before " + group(secondGroup);
         }
-        if (first.key.position() == second.key.position()) {
+        if (first.key().position() == second.key().position()) {
             return firstGroup == 0
-                    ? "declared together, " + ordinal(first.key.position()) + "; by plugin id and instance name"
+                    ? "declared together, " + ordinal(first.key().position()) + "; by plugin id and instance name"
                     : "neither was declared by the application; by plugin id";
         }
-        return (firstGroup == 0 ? "declared " : "added by the policy ") + ordinal(first.key.position()) + " and "
-                + ordinal(second.key.position());
+        return (firstGroup == 0 ? "declared " : "added by the policy ") + ordinal(first.key().position()) + " and "
+                + ordinal(second.key().position());
     }
 
     private static String group(int group) {
@@ -307,24 +387,30 @@ final class Report implements AssemblyReport {
         return number + suffix;
     }
 
-    /** The shortest path of rule edges from one node to another, or null. */
-    private static List<Edge> path(Contribution from, Contribution to, Map<Contribution, List<Edge>> out) {
-        Map<Contribution, Edge> via = new IdentityHashMap<>();
-        var queue = new ArrayDeque<Contribution>();
+    /**
+     * The shortest path of rule edges from one node to another, as the indexes of its edges, or null.
+     *
+     * @param edges pairs of nodes (from, to)
+     */
+    private static List<Integer> path(int from, int to, int[] edges) {
+        Map<Integer, Integer> via = new HashMap<>();
+        var queue = new ArrayDeque<Integer>();
         queue.add(from);
         while (!queue.isEmpty()) {
-            var at = queue.poll();
-            for (var edge : out.get(at)) {
-                if (edge.to() != from && via.putIfAbsent(edge.to(), edge) == null) {
-                    if (edge.to() == to) {
-                        var path = new ArrayDeque<Edge>();
-                        for (var step = edge; step != null; step = via.get(step.from())) {
-                            path.addFirst(step);
-                        }
-                        return List.copyOf(path);
-                    }
-                    queue.add(edge.to());
+            int at = queue.poll();
+            for (int edge = 0; edge < edges.length / 2; edge++) {
+                int next = edges[2 * edge + 1];
+                if (edges[2 * edge] != at || next == from || via.putIfAbsent(next, edge) != null) {
+                    continue;
                 }
+                if (next == to) {
+                    var path = new ArrayDeque<Integer>();
+                    for (Integer step = edge; step != null; step = via.get(edges[2 * step])) {
+                        path.addFirst(step);
+                    }
+                    return List.copyOf(path);
+                }
+                queue.add(next);
             }
         }
         return null;
@@ -427,13 +513,13 @@ final class Report implements AssemblyReport {
                     .append(plugin.implementation())
                     .append('\n');
             for (var id : plugin.contributions()) {
-                var contribution = contributions.get(id);
+                var node = nodes.get(nodeIndexes.get(id));
                 text.append("      ")
                         .append(id)
                         .append("   ")
-                        .append(Assembler.typeName(contribution.interceptor))
+                        .append(node.type())
                         .append("   (")
-                        .append(names.requests(contribution.participation))
+                        .append(node.requests())
                         .append(")\n");
             }
         }
@@ -509,7 +595,7 @@ final class Report implements AssemblyReport {
             }
         }
         for (var point : Point.values()) {
-            var entries = placed.get(point);
+            var entries = order(point);
             if (entries.isEmpty()) {
                 continue;
             }

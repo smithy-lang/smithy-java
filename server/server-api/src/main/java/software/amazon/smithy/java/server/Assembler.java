@@ -15,7 +15,6 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -346,7 +345,7 @@ final class Assembler {
      */
     record Edge(Contribution from, Contribution to, Contribution target, String ruleId) {}
 
-    private static final Comparator<Edge> EDGE_ORDER = Comparator.comparing((Edge e) -> e.from().key)
+    static final Comparator<Edge> EDGE_ORDER = Comparator.comparing((Edge e) -> e.from().key)
             .thenComparing(e -> e.to().key)
             .thenComparing(Edge::ruleId);
 
@@ -1341,14 +1340,5 @@ final class Assembler {
             }
         }
         return chosen;
-    }
-
-    /** For the report's lists: the contributions in tie-key order by id. */
-    static Map<String, Contribution> inKeyOrder(List<Contribution> contributions) {
-        Map<String, Contribution> byId = new LinkedHashMap<>();
-        for (var contribution : contributions) {
-            byId.put(contribution.id, contribution);
-        }
-        return byId;
     }
 }
