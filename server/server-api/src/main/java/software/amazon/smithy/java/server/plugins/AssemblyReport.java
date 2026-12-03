@@ -19,14 +19,34 @@ public interface AssemblyReport {
      * An active plugin, or one registration made by hand (plugin {@code app}).
      *
      * @param id the plugin's id
+     * @param instance the instance's name; empty for the plugin's server-wide instance
      * @param origins everything that activated it: builder calls with their positions, and plugins that require it
      * @param implementation the class of the plugin, or of the interceptor registered by hand
      * @param contributions the full ids of what it contributed, in the order it declared them
      */
-    record PluginReport(String id, List<String> origins, String implementation, List<String> contributions) {
+    record PluginReport(
+            String id,
+            String instance,
+            List<String> origins,
+            String implementation,
+            List<String> contributions) {
         public PluginReport {
             origins = List.copyOf(origins);
             contributions = List.copyOf(contributions);
+        }
+    }
+
+    /**
+     * A feature that is declared, and the plugin that provides it.
+     *
+     * @param id the feature's id
+     * @param provider the id of the plugin that provides it
+     * @param why why that plugin: the application's choice, or the only one that provides it
+     * @param instances the instances it is declared for, each with its settings
+     */
+    record FeatureReport(String id, String provider, String why, List<String> instances) {
+        public FeatureReport {
+            instances = List.copyOf(instances);
         }
     }
 
@@ -112,6 +132,9 @@ public interface AssemblyReport {
 
     /** The active plugins and the registrations made by hand, in the order that breaks ties. */
     List<PluginReport> plugins();
+
+    /** Every declared feature, by id. */
+    List<FeatureReport> features();
 
     /** Every slot that has an owner or an offer. */
     List<SlotReport> slots();

@@ -262,7 +262,7 @@ class AssemblerTest {
         // Without the target, a tolerant rule is dropped and reported.
         var alone = Server.builder().addService(shop()).addPlugin(integrity).resolve().report();
         assertThat(rule(alone, id).outcome()).isEqualTo(RuleOutcome.DROPPED);
-        assertThat(rule(alone, id).detail()).isEqualTo("Plugin example.compression was not added");
+        assertThat(rule(alone, id).detail()).isEqualTo("Plugin example.compression is not active");
     }
 
     @Test
@@ -277,7 +277,7 @@ class AssemblerTest {
                                 Cannot build server: ordering rule with nothing to order against at MODIFY_BEFORE_TRANSMIT
                                   rule plugin:example.integrity/digest:MODIFY_BEFORE_TRANSMIT:after:example.compression
                                     declared by example.integrity/digest   ServerBuilder.addPlugin (declaration 2), %s
-                                  Plugin example.compression was not added.
+                                  Plugin example.compression is not active.
                                   Add what the rule names, or declare the rule with afterIfPresent if the order only matters when it is there,
                                   or waive the rule by its id with ServerBuilder.waiveRule(id, reason)."""
                                 .formatted(Transmit.class.getName()));
@@ -1026,7 +1026,7 @@ class AssemblerTest {
                           1 app/report   NORMAL   ServerBuilder.addInterceptor (declaration 2)
                           2 example.trace/scope   NORMAL   ServerBuilder.addPlugin (declaration 3)   rule plugin:example.trace/scope:READ_AFTER_EXECUTION:after?:app
                         Rules
-                          plugin:example.rate-limit/limit:*:after?:example.tenant   dropped: Plugin example.tenant was not added
+                          plugin:example.rate-limit/limit:*:after?:example.tenant   dropped: Plugin example.tenant is not active
                           plugin:example.trace/scope:READ_AFTER_EXECUTION:after?:app   applied at READ_AFTER_EXECUTION [app/report]
                         Digest %6$s
                         """

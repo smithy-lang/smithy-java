@@ -23,8 +23,10 @@ import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
 import software.amazon.smithy.java.server.plugins.AssemblyReport;
+import software.amazon.smithy.java.server.plugins.Feature;
 import software.amazon.smithy.java.server.plugins.InterceptorBinding;
 import software.amazon.smithy.java.server.plugins.OperationScope;
+import software.amazon.smithy.java.server.plugins.PluginEnvironment;
 import software.amazon.smithy.java.server.plugins.ResolvedServer;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
 import software.amazon.smithy.java.server.plugins.ServerPlugin;
@@ -98,6 +100,70 @@ public final class ServerBuilder {
      */
     public ServerBuilder addPlugin(ServerPlugin plugin) {
         declared.plugins.add(new Assembler.PluginDecl(++declared.count, Objects.requireNonNull(plugin, "plugin")));
+        return this;
+    }
+
+    /**
+     * Declares a feature for the whole server, with the feature's default settings. The one plugin that provides
+     * the feature is found among the plugins on the classpath and those added to the builder, and is activated;
+     * none, or several with no {@link #provider} to choose, fails when the server is built. A plugin on the
+     * classpath that nothing declares, adds or requires stays inactive.
+     */
+    public ServerBuilder enable(Feature<?> feature) {
+        declared.enables.add(new Declarations.Enable(++declared.count,
+                null,
+                Objects.requireNonNull(feature, "feature"),
+                null,
+                null));
+        return this;
+    }
+
+    /**
+     * Declares a feature for the whole server, with settings. A feature is enabled for the whole server once.
+     */
+    public <S> ServerBuilder enable(Feature<S> feature, S settings) {
+        declared.enables.add(new Declarations.Enable(++declared.count,
+                null,
+                Objects.requireNonNull(feature, "feature"),
+                feature.settingsType().cast(Objects.requireNonNull(settings, "settings")),
+                null));
+        return this;
+    }
+
+    /**
+     * Declares a feature for some operations: a named instance of the plugin that provides it, with its own
+     * settings. Everything the instance contributes is inside the scope. A feature can be declared this way any
+     * number of times, each under a name of its own.
+     *
+     * @param name the instance's name: letters, digits, {@code .}, {@code _}, {@code -}
+     */
+    public <S> ServerBuilder enable(String name, Feature<S> feature, S settings, OperationScope scope) {
+        Objects.requireNonNull(name, "name");
+        if (!CONTRIBUTION_NAME.matcher(name).matches()) {
+            throw new IllegalArgumentException("An instance's name is made of letters, digits, '.', '_' and '-' "
+                    + "and starts with a letter or a digit: '" + name + "'");
+        }
+        declared.enables.add(new Declarations.Enable(++declared.count,
+                name,
+                Objects.requireNonNull(feature, "feature"),
+                feature.settingsType().cast(Objects.requireNonNull(settings, "settings")),
+                Objects.requireNonNull(scope, "scope")));
+        return this;
+    }
+
+    /**
+     * Chooses the plugin that provides a feature, by the plugin's id: needed only when several available plugins
+     * provide it. The plugin must be available and provide the feature.
+     */
+    public ServerBuilder provider(Feature<?> feature, String pluginId) {
+        Objects.requireNonNull(feature, "feature");
+        Objects.requireNonNull(pluginId, "pluginId");
+        var choice = new Declarations.ProviderChoice(++declared.providerCalls, feature.id(), pluginId);
+        var first = declared.providers.putIfAbsent(feature.id(), choice);
+        if (first != null && !first.pluginId().equals(pluginId)) {
+            throw new IllegalArgumentException("Two providers were chosen for feature " + feature.id() + ": "
+                    + first.pluginId() + " and " + pluginId);
+        }
         return this;
     }
 
@@ -390,10 +456,20 @@ public final class ServerBuilder {
      * @throws ServerAssemblyException if what was registered cannot be assembled into one server
      */
     public ResolvedServer resolve() {
-        return resolve(true);
+        return resolve(PluginEnvironment.discovered(), true);
     }
 
-    private ResolvedServer resolve(boolean needsEngine) {
+    /**
+     * As {@link #resolve()}, with the plugins of an explicit environment in place of those discovered on the
+     * classpath: for tests, and for embedders. The report says that the environment was explicit.
+     *
+     * @throws ServerAssemblyException if what was registered cannot be assembled into one server
+     */
+    public ResolvedServer resolve(PluginEnvironment environment) {
+        return resolve(Objects.requireNonNull(environment, "environment"), true);
+    }
+
+    private ResolvedServer resolve(PluginEnvironment environment, boolean needsEngine) {
         if (declared.services.isEmpty()) {
             throw new IllegalStateException("At least one service is required");
         }
@@ -404,7 +480,7 @@ public final class ServerBuilder {
                 ? List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 8080))
                 : List.copyOf(listeners);
         // The resolution reads a copy: what is declared afterwards is another resolution's.
-        var assembly = Assembler.resolve(declared.copy());
+        var assembly = Assembler.resolve(declared.copy(), environment);
         var settings = assembly.settings();
         var slots = assembly.slots();
         var config = new ServerConfig(
@@ -458,7 +534,7 @@ public final class ServerBuilder {
      * @throws ServerAssemblyException if what was registered cannot be assembled into one server
      */
     public ServerConfig toConfig() {
-        return resolve(false).config();
+        return resolve(PluginEnvironment.discovered(), false).config();
     }
 
     /**

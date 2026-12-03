@@ -409,7 +409,8 @@ class WiringTest {
                 .hasMessage("""
                         Cannot build server: plugin example.audit requires plugin example.tenant, which is not available
                           example.audit   ServerBuilder.addPlugin (declaration 2), %s
-                          Add the plugin it requires with ServerBuilder.addPlugin(...).""".formatted(PLUGIN));
+                          plugins found on the classpath: example.audit (provides no feature)
+                          Add a dependency on the plugin it requires.""".formatted(PLUGIN));
         var report = builder().addPlugin(audit).addPlugin(tenant).resolve().report();
         assertThat(active).containsExactly(true, false);
         var tenantReport = report.plugins()

@@ -42,14 +42,18 @@ public final class PluginDescriptor {
     private static final Pattern ID = Pattern.compile("[a-z][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)*");
 
     private final String id;
+    private final List<Feature<?>> providedFeatures;
     private final List<String> requiredPlugins;
+    private final List<Feature<?>> requiredFeatures;
     private final List<String> conflicts;
     private final Map<ServerSetting<?>, Object> settingDefaults;
     private final List<SettingRequirement<?>> settingRequirements;
 
     private PluginDescriptor(BuilderImpl builder) {
         this.id = builder.id;
+        this.providedFeatures = List.copyOf(builder.providedFeatures);
         this.requiredPlugins = List.copyOf(builder.requiredPlugins);
+        this.requiredFeatures = List.copyOf(builder.requiredFeatures);
         this.conflicts = List.copyOf(builder.conflicts);
         this.settingDefaults = Collections.unmodifiableMap(new LinkedHashMap<>(builder.settingDefaults));
         this.settingRequirements = List.copyOf(builder.settingRequirements);
@@ -80,6 +84,15 @@ public final class PluginDescriptor {
     /** Builds a descriptor. */
     public interface Builder {
 
+        /** This plugin implements the feature: declaring the feature activates this plugin. */
+        Builder provides(Feature<?> feature);
+
+        /**
+         * This plugin needs a feature: the feature's provider is activated for the whole server, with the feature
+         * declared for it, whenever this plugin is active.
+         */
+        Builder requires(Feature<?> feature);
+
         /**
          * This plugin needs another: the other plugin is activated for the whole server whenever this one is
          * active. It says nothing about order.
@@ -103,13 +116,36 @@ public final class PluginDescriptor {
 
     private static final class BuilderImpl implements Builder {
         private final String id;
+        private final List<Feature<?>> providedFeatures = new ArrayList<>();
         private final List<String> requiredPlugins = new ArrayList<>();
+        private final List<Feature<?>> requiredFeatures = new ArrayList<>();
         private final List<String> conflicts = new ArrayList<>();
         private final Map<ServerSetting<?>, Object> settingDefaults = new LinkedHashMap<>();
         private final List<SettingRequirement<?>> settingRequirements = new ArrayList<>();
 
         BuilderImpl(String id) {
             this.id = id;
+        }
+
+        @Override
+        public Builder provides(Feature<?> feature) {
+            Objects.requireNonNull(feature, "feature");
+            for (var provided : providedFeatures) {
+                if (provided.id().equals(feature.id()) && !provided.equals(feature)) {
+                    throw new IllegalArgumentException("Feature " + feature.id()
+                            + " is provided twice with different settings types");
+                }
+            }
+            if (!providedFeatures.contains(feature)) {
+                providedFeatures.add(feature);
+            }
+            return this;
+        }
+
+        @Override
+        public Builder requires(Feature<?> feature) {
+            requiredFeatures.add(Objects.requireNonNull(feature, "feature"));
+            return this;
         }
 
         @Override
@@ -147,6 +183,16 @@ public final class PluginDescriptor {
 
     public String id() {
         return id;
+    }
+
+    /** The features this plugin implements. */
+    public List<Feature<?>> providedFeatures() {
+        return providedFeatures;
+    }
+
+    /** The features this plugin requires. */
+    public List<Feature<?>> requiredFeatures() {
+        return requiredFeatures;
     }
 
     /** The ids of the plugins this one requires. */

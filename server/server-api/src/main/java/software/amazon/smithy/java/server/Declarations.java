@@ -20,6 +20,8 @@ import software.amazon.smithy.java.server.Assembler.PluginDecl;
 import software.amazon.smithy.java.server.Assembler.Waiver;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
+import software.amazon.smithy.java.server.plugins.Feature;
+import software.amazon.smithy.java.server.plugins.OperationScope;
 import software.amazon.smithy.java.server.plugins.ServerSetting;
 import software.amazon.smithy.java.server.plugins.Slot;
 import software.amazon.smithy.model.shapes.ShapeId;
@@ -43,11 +45,41 @@ final class Declarations {
         }
     }
 
+    /**
+     * A feature the application enabled.
+     *
+     * @param position where the call is among the builder's declarations, from 1
+     * @param name the name of the instance, or null for the whole server
+     * @param settings the settings the application gave, or null
+     * @param scope the operations a named instance is for, or null
+     */
+    record Enable(int position, String name, Feature<?> feature, Object settings, OperationScope scope) {
+        String describe() {
+            return "ServerBuilder.enable(" + (name == null ? "" : "\"" + name + "\", ") + feature.id()
+                    + ") (declaration " + position + ")";
+        }
+    }
+
+    /**
+     * The application's choice of the plugin that provides a feature.
+     *
+     * @param call which call of provider it was, from 1
+     */
+    record ProviderChoice(int call, String featureId, String pluginId) {
+        String describe() {
+            return "ServerBuilder.provider(" + featureId + ", \"" + pluginId + "\") (call " + call + ")";
+        }
+    }
+
     /** How many declarations were taken: the position of the last one, from 1. */
     int count;
     final List<Service> services = new ArrayList<>();
     final List<Hand> hands = new ArrayList<>();
     final List<PluginDecl> plugins = new ArrayList<>();
+    final List<Enable> enables = new ArrayList<>();
+    /** For each feature id, the provider the application chose. */
+    final Map<String, ProviderChoice> providers = new LinkedHashMap<>();
+    int providerCalls;
     final List<Waiver> waivers = new ArrayList<>();
     final List<Select> selects = new ArrayList<>();
     final List<Offer<Authorizer>> authorizers = new ArrayList<>();
@@ -67,6 +99,9 @@ final class Declarations {
         copy.services.addAll(services);
         copy.hands.addAll(hands);
         copy.plugins.addAll(plugins);
+        copy.enables.addAll(enables);
+        copy.providers.putAll(providers);
+        copy.providerCalls = providerCalls;
         copy.waivers.addAll(waivers);
         copy.selects.addAll(selects);
         copy.authorizers.addAll(authorizers);

@@ -62,6 +62,17 @@ class PluginOrderTest {
     }
 
     @Test
+    void theAccessLogFeatureIsProvidedByThePluginFoundOnTheClasspath() {
+        AssemblyReport report = BasicServerExample.server().resolve().report();
+
+        // Nothing in the builder names AccessLogPlugin: the feature was declared, and its provider was found.
+        AssemblyReport.FeatureReport feature = report.features().get(0);
+        assertEquals("example.features#accessLog", feature.id());
+        assertEquals("example.access-log", feature.provider());
+        assertTrue(report.toString().contains("Settings[beersAdded=true] (the application's)"), report.toString());
+    }
+
+    @Test
     void theSameDeclarationsGiveTheSameDigest() {
         // A test can pin the whole assembly of a server with one string.
         assertEquals(

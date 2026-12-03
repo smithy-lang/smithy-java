@@ -12,11 +12,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.metrics.CountKey;
-import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.RequestContext;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerBuilder;
-import software.amazon.smithy.java.server.ServerMetrics;
 import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.java.server.example.model.AddBeerInput;
 import software.amazon.smithy.java.server.example.model.AddBeerOutput;
@@ -32,7 +30,8 @@ import software.amazon.smithy.java.server.plugins.Point;
 import software.amazon.smithy.java.server.plugins.ResolvedServer;
 
 /**
- * A small service, start to finish: the two ways to implement it, an interceptor, two plugins, and metrics.
+ * A small service, start to finish: the two ways to implement it, an interceptor, two plugins, a feature, and
+ * metrics.
  *
  * <p>Run it with {@code ./gradlew :examples:basic-server:run} and call it:
  *
@@ -44,7 +43,7 @@ import software.amazon.smithy.java.server.plugins.ResolvedServer;
 public final class BasicServerExample {
 
     /** A metric of the application's own, declared once. It lands in the same record as the server's. */
-    private static final CountKey BEERS_ADDED = CountKey.of("BeersAdded");
+    static final CountKey BEERS_ADDED = CountKey.of("BeersAdded");
 
     public static void main(String[] args) throws InterruptedException, ExecutionException {
         // resolve() works out where every interceptor goes without starting anything, and reports it: what is
@@ -76,8 +75,10 @@ public final class BasicServerExample {
                 // timing plugin has a rule that puts it outside the audit, whichever is added first.
                 .addPlugin(new AuditPlugin())
                 .addPlugin(new TimingPlugin())
-                // Every request is one record: what the server measured and what the handler added.
-                .addMetricsSink(accessLog());
+                // A feature: the application names what it wants and gives its settings, and the plugin that
+                // provides it is found on the classpath (see AccessLogPlugin). Every request is one record of
+                // what the server measured and what the handler added, and the access log is a sink for it.
+                .enable(AccessLogPlugin.ACCESS_LOG, new AccessLogPlugin.Settings(true));
     }
 
     // ---------------------------------------------------------------- two ways to implement a service
@@ -145,24 +146,6 @@ public final class BasicServerExample {
                 }
             }
         }
-    }
-
-    // ---------------------------------------------------------------- metrics
-
-    /** An access log is a sink: it is handed each request's record when the request ends. */
-    static MetricsSink accessLog() {
-        return record -> {
-            if (record.parent() != null || record.find(ServerMetrics.TIME) == null) {
-                // A unit of work the application started inside a request, or a request that was given up on.
-                return;
-            }
-            System.out.printf("%s %s %s %d us, beers added: %.0f%n",
-                    record.property(ServerMetrics.OPERATION),
-                    record.property(ServerMetrics.STATUS_CODE),
-                    record.property(ServerMetrics.OUTCOME),
-                    record.timeNanos(ServerMetrics.TIME) / 1_000,
-                    record.count(BEERS_ADDED));
-        };
     }
 
     private BasicServerExample() {}

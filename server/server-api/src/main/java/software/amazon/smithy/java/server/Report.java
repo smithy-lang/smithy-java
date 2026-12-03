@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import software.amazon.smithy.java.server.Assembler.Contribution;
 import software.amazon.smithy.java.server.Assembler.Edge;
-import software.amazon.smithy.java.server.Assembler.Instance;
 import software.amazon.smithy.java.server.Assembler.RuleState;
 import software.amazon.smithy.java.server.plugins.AssemblyReport;
 import software.amazon.smithy.java.server.plugins.HostedOperations;
@@ -37,6 +36,9 @@ final class Report implements AssemblyReport {
     private final List<RuleReport> rules;
     private final List<String> ineffective;
     private final Names names;
+    /** How many plugins an explicit environment made available, or -1 if plugins were discovered. */
+    private final int explicitEnvironment;
+    private final List<FeatureReport> features;
     private final List<SettingReport> settings;
     private final EngineReport engine;
     private final List<SlotReport> slots;
@@ -44,7 +46,7 @@ final class Report implements AssemblyReport {
     private final String digest;
 
     Report(
-            List<Instance> instances,
+            Instances active,
             List<Contribution> contributions,
             Map<Point, List<Contribution>> ordered,
             Map<Point, Map<Contribution, List<Edge>>> held,
@@ -54,6 +56,9 @@ final class Report implements AssemblyReport {
             Settings.Engine engine,
             Slots slots
     ) {
+        var instances = active.all;
+        this.explicitEnvironment = active.explicit ? active.catalog.size() : -1;
+        this.features = List.copyOf(active.reports);
         this.settings = List.copyOf(settings.reports);
         this.engine = engine.report();
         this.slots = List.copyOf(slots.reports);
@@ -67,7 +72,11 @@ final class Report implements AssemblyReport {
             for (var contribution : instance.contributions) {
                 ids.add(contribution.id);
             }
-            pluginReports.add(new PluginReport(instance.pluginId, instance.origins, instance.implementation, ids));
+            pluginReports.add(new PluginReport(instance.pluginId,
+                    instance.name,
+                    instance.originTexts(),
+                    instance.implementation,
+                    ids));
         }
         this.plugins = List.copyOf(pluginReports);
         for (var point : Point.values()) {
@@ -111,6 +120,11 @@ final class Report implements AssemblyReport {
     @Override
     public List<PluginReport> plugins() {
         return plugins;
+    }
+
+    @Override
+    public List<FeatureReport> features() {
+        return features;
     }
 
     @Override
@@ -227,9 +241,28 @@ final class Report implements AssemblyReport {
     private static String declared(Contribution first, Contribution second) {
         if (first.instance == second.instance) {
             return "the " + ordinal(first.key.index() + 1) + " and " + ordinal(second.key.index() + 1)
-                    + " contributions of " + first.instance.pluginId;
+                    + " contributions of " + first.instance.label();
         }
-        return "declared " + ordinal(first.key.position()) + " and " + ordinal(second.key.position());
+        int firstGroup = first.key.group();
+        int secondGroup = second.key.group();
+        if (firstGroup != secondGroup) {
+            return group(firstGroup) + " comes before " + group(secondGroup);
+        }
+        if (first.key.position() == second.key.position()) {
+            return firstGroup == 0
+                    ? "declared together, " + ordinal(first.key.position()) + "; by plugin id and instance name"
+                    : "neither was declared by the application; by plugin id";
+        }
+        return (firstGroup == 0 ? "declared " : "added by the policy ") + ordinal(first.key.position()) + " and "
+                + ordinal(second.key.position());
+    }
+
+    private static String group(int group) {
+        return switch (group) {
+            case 0 -> "what the application declared";
+            case 1 -> "what only the policy added";
+            default -> "what is only required";
+        };
     }
 
     static String ordinal(int number) {
@@ -327,10 +360,14 @@ final class Report implements AssemblyReport {
     }
 
     private String body() {
-        var text = new StringBuilder("Plugins and registrations\n");
+        var text = new StringBuilder();
+        if (explicitEnvironment >= 0) {
+            text.append("Plugin environment: explicit, ").append(explicitEnvironment).append(" available\n");
+        }
+        text.append("Plugins and registrations\n");
         for (var plugin : plugins) {
             text.append("  ")
-                    .append(plugin.id())
+                    .append(plugin.instance().isEmpty() ? plugin.id() : plugin.id() + "[" + plugin.instance() + "]")
                     .append("   ")
                     .append(String.join("; ", plugin.origins()))
                     .append(", ")
@@ -345,6 +382,21 @@ final class Report implements AssemblyReport {
                         .append("   (")
                         .append(names.requests(contribution.participation))
                         .append(")\n");
+            }
+        }
+        if (!features.isEmpty()) {
+            text.append("Features\n");
+            for (var feature : features) {
+                text.append("  ")
+                        .append(feature.id())
+                        .append("   provided by ")
+                        .append(feature.provider())
+                        .append(" (")
+                        .append(feature.why())
+                        .append(")\n");
+                for (var instance : feature.instances()) {
+                    text.append("      ").append(instance).append('\n');
+                }
             }
         }
         text.append("Engine: ")

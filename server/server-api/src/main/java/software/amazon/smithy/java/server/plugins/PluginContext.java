@@ -20,6 +20,20 @@ public interface PluginContext {
     /** The operations the instance is for; {@link OperationScope#ALL} for the server-wide instance. */
     OperationScope scope();
 
+    /**
+     * Whether the feature was declared for this instance. A plugin that provides two features and was activated
+     * by one of them contributes only for what was declared.
+     */
+    boolean declares(Feature<?> feature);
+
+    /**
+     * The settings of a feature this plugin provides, for this instance: what the application gave, else the
+     * feature's defaults. Never null, also for a feature that was not declared for this instance.
+     *
+     * @throws IllegalArgumentException if this plugin does not provide the feature
+     */
+    <S> S settings(Feature<S> feature);
+
     /** The final value of a server setting. */
     <T> T setting(ServerSetting<T> setting);
 
@@ -28,4 +42,7 @@ public interface PluginContext {
 
     /** Whether a plugin is active. For optional integration: this looks, and never activates. */
     boolean isActive(String pluginId);
+
+    /** Whether a feature is declared for some instance. This looks, and never activates. */
+    boolean isActive(Feature<?> feature);
 }

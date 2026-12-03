@@ -224,8 +224,9 @@ Server.builder().addService(service).addPlugin(new AuditPlugin())
 
 A plugin never touches the builder: it declares, and the server orders what all plugins and the application
 declared together. `assemble` runs each time a server is resolved and must construct what it contributes anew, so
-that two servers built from one builder share nothing of the plugin's. A plugin is given to the builder with
-`addPlugin`, once; nothing is discovered on the classpath.
+that two servers built from one builder share nothing of the plugin's. A plugin is active because the
+application added it (`addPlugin`), declared a feature it provides, or because an active plugin requires it; a
+plugin that is merely on the classpath does nothing. [Plugins and features](#plugins-and-features) has the rest.
 
 ### Seeing what was decided
 
@@ -244,6 +245,10 @@ report.whyBefore("example.audit/write", "example.trace/scope", Point.READ_AFTER_
                                                 // "band: ... is in NORMAL and ... is in LATE", or "tie-break: declared 2nd and 3rd"
 report.participation("example.audit/capture");  // the requests it takes part in
 report.rules();                                 // each declared rule: applied where, dropped why, or waived
+report.plugins();                               // each active plugin instance and everything that activated it
+report.features();                              // each declared feature, its provider and why, its settings
+report.slots();                                 // who owns the authorizer and the rest, why, and which offers lost
+report.settings(); report.engine();             // each setting's value and where it came from; the engine
 report.digest();                                // equal declarations give an equal digest, on any machine
 System.out.println(report);                     // all of it as text
 ```
@@ -252,6 +257,128 @@ The report tells a forced order (a band or a rule) from a tie-break and never pr
 test can pin the decisions of a whole server by asserting the digest or comparing the text with a recorded file.
 `toConfig()` is `resolve().config()` and `build()` is `resolve().build()`.
 
+
+## Plugins and features
+
+### What a plugin contributes
+
+Besides interceptors, a plugin can contribute the things `ServerBuilder` has methods for, from `assemble`:
+
+```java
+@Override public void assemble(PluginContext context, Contributions out) {
+    out.interceptor("throttle", new Throttle(limits)).at(Point.READ_AFTER_AUTHENTICATION, Band.EARLY);
+    out.metricKeys(THROTTLED);                       // a fixed place in every request's record
+    out.metricsSink("emf", new EmfSink());           // sinks add up, application's and plugins' alike
+    out.authenticator("keys", new ApiKeys());        // the owner of its scheme
+    out.authorizer("rbac", new Rbac()).optional();   // an offer for the one authorizer
+    out.additionalProtocols(Rpcv2CborTrait.ID);
+}
+```
+
+Every contribution has a local id, unique within the plugin, and the full id `<plugin id>/<local id>`.
+
+The descriptor is constant metadata, known before any plugin assembles:
+
+```java
+PluginDescriptor.builder("example.audit")
+        .requires("example.tenant")                                   // activates that plugin too
+        .conflictsWith("example.legacy-audit")                        // both active fails the build
+        .settingDefault(ServerSetting.REQUEST_TIMEOUT, Duration.ofSeconds(30))
+        .settingRequirement(ServerSetting.AUTHENTICATION_DISABLED, disabled -> !disabled,
+                "example.audit needs authentication: do not call disableAuthentication().")
+        .build();
+```
+
+`requires` activates and says nothing about order; a rule orders and activates nothing. An interceptor that reads
+what another one stored says so with `requiresWherever(target, point)`: wherever it runs at that point, something
+of the target must run there too, or the build fails and lists the operations that are not covered.
+
+### One owner: the authorizer, the metrics factory, an authenticator
+
+A server has one authorizer, at most one metrics factory, and one authenticator per auth scheme (`Slot`). Plugins
+*offer*; the owner is chosen like this, and the order of plugins never chooses:
+
+1. the application's own value (`authorizer(...)`, `metricsFactory(...)`, `addAuthenticator(...)`), or the offer it
+   selected with `select(Slot.AUTHORIZER, "example.rbac/authorizer")`;
+2. otherwise the only offer. Several offers with nothing to choose between them fail the build and list them.
+
+An offer that loses is dropped, and reported, if the plugin marked it `optional()`; otherwise the build fails,
+because a plugin that needs to be the authorizer must not be left half working:
+
+```text
+Cannot build server: 2 plugins each need to be the authorizer
+  example.rbac/authorizer   offered by plugin example.rbac (ServerBuilder.addPlugin (declaration 2)); must own
+  example.tenant-acl/authorizer   offered by plugin example.tenant-acl (ServerBuilder.addPlugin (declaration 3)); must own
+  A server has one authorizer and neither offer is optional, so no choice makes this valid. Remove one plugin.
+```
+
+No composite authorizer is made: two plugins that both want to veto use `readBeforeAuthorization`. A metrics
+factory together with any metrics sink, whoever contributed them, fails the build and names both.
+
+### Settings and the engine
+
+Every scalar setting of the builder has a typed key (`ServerSetting.REQUEST_TIMEOUT`, `MAX_REQUEST_BODY_BYTES`,
+`AUTHENTICATION_DISABLED`, ...). Its value is the first of: what the application set on the builder; a plugin's
+`settingDefault`; the server's default. Two plugins with different defaults for one setting fail the build unless
+the application decides. A plugin reads the final value with `context.setting(...)`: every setting is final
+before any plugin assembles.
+
+The engine is resolved once, when the server is resolved, and `build()` uses that one. `engine("netty")` names
+it, `engine(provider)` supplies it; otherwise the engine with the highest priority on the classpath is used.
+**Two engines with the name asked for, or two that share the highest priority, fail the build** and are listed;
+the first one found no longer wins. `resolve()` and `build()` need an engine; `toConfig()`, which is for
+in-process pipelines, does not. A plugin never chooses the engine.
+
+### Features
+
+A **feature** is what an application asks for by name: an id and the type of its settings, in a small library
+that the application and the plugins that provide it share.
+
+```java
+public record AccessLogSettings(Format format, boolean includeQuery) {}
+
+public static final Feature<AccessLogSettings> ACCESS_LOG = Feature.of(
+        "example.features#accessLog", AccessLogSettings.class, new AccessLogSettings(Format.TEXT, false));
+```
+
+A plugin says which features it provides, and is listed in
+`META-INF/services/software.amazon.smithy.java.server.plugins.ServerPlugin` so that the server can find it:
+
+```java
+PluginDescriptor.builder("example.json-access-log").provides(ACCESS_LOG).build();
+
+@Override public void assemble(PluginContext context, Contributions out) {
+    out.interceptor("write", new AccessLogInterceptor(context.settings(ACCESS_LOG)));
+}
+```
+
+The application declares the feature, and never names the plugin:
+
+```java
+Server.builder()
+        .addService(shop)
+        .enable(ACCESS_LOG, new AccessLogSettings(Format.JSON, false))    // for the whole server
+        .enable(TRACING)                                                  // with the feature's defaults
+        .enable("admin", AUDIT, auditSettings, OperationScope.service(ADMIN))   // a named instance, for some operations
+        .provider(TRACING, "example.otel-tracing")                        // only if two plugins provide it
+```
+
+- The provider of a feature is the plugin the application chose with `provider(...)`, else the only available
+  plugin that provides it. **None is an error** that lists the plugins that were found; **several is an error**
+  that lists them and shows the `provider(...)` call. Nothing about the order of the classpath decides.
+- A feature is enabled for the whole server once. A named instance has its own settings and scope; everything it
+  contributes is inside the scope (it is scoped, as in [Scope](#scope)), and its contributions are
+  `example.audit[admin]/...`. It can run beside the plugin's instance for the whole server. A named instance
+  cannot contribute the authorizer, a metrics factory, an authenticator or a sink: those act on the whole server.
+- A plugin that provides two features and was activated by one of them asks `context.declares(feature)` and
+  contributes for what was declared. `addPlugin(plugin)` declares every feature the plugin provides.
+- A descriptor can also require a feature (`requires(TRACING)`): its provider is activated for the whole server.
+- In a rule, `Target.providerOf(TRACING)` is whatever plugin provides the feature, if it is declared.
+- Where the tie key decides, what the application declared comes first, in its order; plugins that are active only
+  because another requires them come after, by plugin id.
+
+A test supplies the plugins instead of discovering them: `builder.resolve(PluginEnvironment.isolated(plugins))`.
+The report then says the environment was explicit.
 
 ## Metrics
 

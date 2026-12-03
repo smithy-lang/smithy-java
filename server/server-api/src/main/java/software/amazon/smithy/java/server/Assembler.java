@@ -34,6 +34,7 @@ import software.amazon.smithy.java.server.plugins.AssemblyReport;
 import software.amazon.smithy.java.server.plugins.AssemblyReport.RuleOutcome;
 import software.amazon.smithy.java.server.plugins.Band;
 import software.amazon.smithy.java.server.plugins.Contributions;
+import software.amazon.smithy.java.server.plugins.Feature;
 import software.amazon.smithy.java.server.plugins.HostedOperations;
 import software.amazon.smithy.java.server.plugins.InterceptorBinding;
 import software.amazon.smithy.java.server.plugins.InterceptorOrder;
@@ -41,6 +42,7 @@ import software.amazon.smithy.java.server.plugins.OperationScope;
 import software.amazon.smithy.java.server.plugins.Participation;
 import software.amazon.smithy.java.server.plugins.PluginContext;
 import software.amazon.smithy.java.server.plugins.PluginDescriptor;
+import software.amazon.smithy.java.server.plugins.PluginEnvironment;
 import software.amazon.smithy.java.server.plugins.Point;
 import software.amazon.smithy.java.server.plugins.Rule;
 import software.amazon.smithy.java.server.plugins.ServerAssemblyException;
@@ -48,6 +50,7 @@ import software.amazon.smithy.java.server.plugins.ServerPlugin;
 import software.amazon.smithy.java.server.plugins.ServerSetting;
 import software.amazon.smithy.java.server.plugins.Slot;
 import software.amazon.smithy.java.server.plugins.SlotOffer;
+import software.amazon.smithy.java.server.plugins.Target;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -167,42 +170,81 @@ final class Assembler {
         }
     }
 
-    /** An active plugin, or one registration made by hand. */
+    /** An instance of an active plugin, or one registration made by hand. */
     static final class Instance {
-        final TieKey key;
+
+        /** Something that activated the instance. */
+        record Activation(int group, int position, String text) {}
+
+        TieKey key;
         final String pluginId;
-        /** Everything that activated it; the first is where it is placed. */
-        final List<String> origins = new ArrayList<>();
-        final String origin;
+        /** Empty for the plugin's server-wide instance. */
+        final String name;
+        private final List<Activation> activations = new ArrayList<>();
+        /** The activation that places it: the application's earliest declaration, if it has one. */
+        String origin;
         final String implementation;
         /** The plugin and its descriptor; null for a registration made by hand. */
         final ServerPlugin plugin;
         final PluginDescriptor descriptor;
+        /** The operations the instance is for; everything for a server-wide instance. */
+        OperationScope scope = OperationScope.ALL;
+        /** The features declared for it, by id, and the settings the application gave for some of them. */
+        final Map<String, Feature<?>> declared = new TreeMap<>();
+        final Map<String, Object> featureSettings = new HashMap<>();
         final List<Contribution> contributions = new ArrayList<>();
         final List<Slots.PluginOffer> offers = new ArrayList<>();
         final List<Slots.Sink> sinks = new ArrayList<>();
         final List<MetricKey> metricKeys = new ArrayList<>();
         final List<ShapeId> protocols = new ArrayList<>();
 
-        Instance(TieKey key, String pluginId, String origin, String implementation) {
-            this(key, pluginId, origin, implementation, null, null);
-        }
-
         Instance(
-                TieKey key,
                 String pluginId,
-                String origin,
-                String implementation,
+                String name,
                 ServerPlugin plugin,
-                PluginDescriptor descriptor
+                PluginDescriptor descriptor,
+                String implementation
         ) {
-            this.key = key;
             this.pluginId = pluginId;
-            this.origin = origin;
-            this.origins.add(origin);
+            this.name = name;
             this.implementation = implementation;
             this.plugin = plugin;
             this.descriptor = descriptor;
+        }
+
+        void activate(int group, int position, String text) {
+            var activation = new Activation(group, position, text);
+            if (!activations.contains(activation)) {
+                activations.add(activation);
+            }
+        }
+
+        /** Gives the instance its tie key, once everything that activates it is known. */
+        void place() {
+            activations.sort(Comparator.comparingInt(Activation::group)
+                    .thenComparingInt(Activation::position)
+                    .thenComparing(Activation::text));
+            var first = activations.get(0);
+            this.key = new TieKey(first.group(), first.position(), pluginId, name, 0);
+            this.origin = first.text();
+        }
+
+        /** Everything that activated it, the placing one first. */
+        List<String> originTexts() {
+            var texts = new ArrayList<String>();
+            for (var activation : activations) {
+                texts.add(activation.text());
+            }
+            return texts;
+        }
+
+        /** The instance as it is written: {@code example.audit}, or {@code example.audit[admin]}. */
+        String label() {
+            return name.isEmpty() ? pluginId : pluginId + "[" + name + "]";
+        }
+
+        boolean named() {
+            return !name.isEmpty();
         }
     }
 
@@ -290,33 +332,39 @@ final class Assembler {
         return resolve(declarations, List.of()).order();
     }
 
-    /** As {@link #resolve(Declarations, List)}, with the engines found on the classpath. */
-    static Assembly resolve(Declarations declarations) {
+    /** As {@link #resolve(Declarations, List, PluginEnvironment)}, with what is found on the classpath. */
+    static Assembly resolve(Declarations declarations, PluginEnvironment environment) {
         var engines = new ArrayList<ServerProvider>();
         if (declarations.engineProvider == null) {
             for (var engine : ServiceLoader.load(ServerProvider.class, ServerProvider.class.getClassLoader())) {
                 engines.add(engine);
             }
         }
-        return resolve(declarations, engines);
+        return resolve(declarations, engines, environment);
+    }
+
+    /** With these engines, and no plugin but those the declarations hold. */
+    static Assembly resolve(Declarations declarations, List<ServerProvider> engines) {
+        return resolve(declarations, engines, PluginEnvironment.isolated());
     }
 
     /**
-     * Resolves everything that was declared. The lists of the declarations and of the engines may be in any
-     * order: positions are in the elements.
+     * Resolves everything that was declared. The lists of the declarations, the engines and the environment's
+     * plugins may be in any order: positions are in the elements, and the rest is ordered by id.
      *
      * @throws ServerAssemblyException if the declarations cannot be assembled
      */
-    static Assembly resolve(Declarations declarations, List<ServerProvider> engines) {
+    static Assembly resolve(Declarations declarations, List<ServerProvider> engines, PluginEnvironment environment) {
         var services = List.copyOf(declarations.services);
         var hosted = HostedOperations.of(services);
         var names = new Report.Names(hosted);
         // The set of active plugins is closed first; every setting is decided next, from descriptors alone;
         // only then does any plugin assemble, so none sees a value that another later changes.
-        var instances = instances(declarations);
+        var active = new Instances(declarations, environment);
+        var instances = active.all;
         var settings = new Settings(declarations, instances);
         var engine = settings.engine(declarations, engines);
-        assemble(instances, settings, services);
+        assemble(active, settings, services);
         var slots = new Slots(declarations, instances);
         var contributions = new ArrayList<Contribution>();
         for (var instance : instances) {
@@ -340,8 +388,8 @@ final class Assembler {
 
         Map<String, RuleState> rules = declaredRules(contributions);
         applyWaivers(rules, declarations.waivers);
-        Map<Point, List<Edge>> edges = edges(rules, contributions, byId, instances);
-        checkCoverage(contributions, hosted, names);
+        Map<Point, List<Edge>> edges = edges(rules, contributions, byId, active);
+        checkCoverage(contributions, active, hosted, names);
 
         Map<Point, List<Contribution>> ordered = new EnumMap<>(Point.class);
         Map<Point, Map<Contribution, List<Edge>>> held = new EnumMap<>(Point.class);
@@ -367,7 +415,7 @@ final class Assembler {
             entries.put(point, atPoint);
         }
         return new Assembly(InterceptorOrder.of(hosted, entries),
-                new Report(instances, contributions, ordered, held, rules, names, settings, engine, slots),
+                new Report(active, contributions, ordered, held, rules, names, settings, engine, slots),
                 settings,
                 engine,
                 slots,
@@ -376,116 +424,40 @@ final class Assembler {
 
     // ---- instances and contributions
 
-    /**
-     * The registrations made by hand and the active plugins, in tie-key order, not yet assembled. A plugin is
-     * active because it was added, or because an active plugin requires it; the set only grows while it is
-     * closed, so closing it ends and gives the same set whatever order it is worked in.
-     */
-    private static List<Instance> instances(Declarations declarations) {
-        var instances = new ArrayList<Instance>();
-        for (var hand : declarations.hands) {
-            var instance = new Instance(new TieKey(0, hand.position(), "app", "", 0),
-                    "app",
-                    hand.origin(),
-                    typeName(hand.interceptor()));
-            instance.contributions.add(new Contribution(hand.id(), instance, hand.interceptor(), hand.binding()));
-            instances.add(instance);
+    /** Calls the plugin of each active instance once, in tie-key order, and closes what it declared. */
+    private static void assemble(Instances active, Settings settings, List<Service> services) {
+        Set<String> plugins = new HashSet<>();
+        for (var instance : active.all) {
+            plugins.add(instance.pluginId);
         }
-        var declared = new ArrayList<>(declarations.plugins);
-        declared.sort(Comparator.comparingInt(PluginDecl::position));
-        // The catalog: one plugin object for each id.
-        Map<String, PluginDecl> catalog = new HashMap<>();
-        Map<String, Instance> active = new TreeMap<>();
-        for (var plugin : declared) {
-            var descriptor = plugin.plugin().descriptor();
-            if (descriptor == null) {
-                throw new ServerAssemblyException("Cannot build server: a plugin has no descriptor\n  "
-                        + origin(plugin) + ", " + typeName(plugin.plugin())
-                        + "\n  ServerPlugin.descriptor() returned null.");
-            }
-            var instance = new Instance(new TieKey(0, plugin.position(), descriptor.id(), "", 0),
-                    descriptor.id(),
-                    origin(plugin),
-                    typeName(plugin.plugin()),
-                    plugin.plugin(),
-                    descriptor);
-            var first = active.putIfAbsent(descriptor.id(), instance);
-            if (first != null) {
-                throw new ServerAssemblyException("Cannot build server: 2 plugins were added with the id "
-                        + descriptor.id() + "\n  " + first.origin + ", " + first.implementation + "\n  "
-                        + instance.origin + ", " + instance.implementation
-                        + "\n  A plugin is added once, and an id names one plugin. Remove one of the calls.");
-            }
-            catalog.put(descriptor.id(), plugin);
-        }
-        // Close over what the active plugins require. Worked in id order, which the result does not depend on.
-        var work = new ArrayDeque<>(active.values());
-        while (!work.isEmpty()) {
-            var requirer = work.poll();
-            for (var required : requirer.descriptor.requiredPlugins()) {
-                var existing = active.get(required);
-                if (existing != null) {
-                    existing.origins.add("required by " + requirer.pluginId);
-                    continue;
-                }
-                var available = catalog.get(required);
-                if (available == null) {
-                    throw new ServerAssemblyException("Cannot build server: plugin " + requirer.pluginId
-                            + " requires plugin " + required + ", which is not available\n  " + requirer.pluginId
-                            + "   " + String.join("; ", requirer.origins) + ", " + requirer.implementation
-                            + "\n  Add the plugin it requires with ServerBuilder.addPlugin(...).");
-                }
-                var instance = new Instance(new TieKey(2, 0, required, "", 0),
-                        required,
-                        "required by " + requirer.pluginId,
-                        typeName(available.plugin()),
-                        available.plugin(),
-                        available.plugin().descriptor());
-                active.put(required, instance);
-                work.add(instance);
-            }
-        }
-        for (var instance : active.values()) {
-            // Origins were added in the order the closure was worked in; the report needs one order.
-            var later = new ArrayList<>(instance.origins.subList(1, instance.origins.size()));
-            later.sort(null);
-            instance.origins.subList(1, instance.origins.size()).clear();
-            instance.origins.addAll(later);
-            for (var conflicting : instance.descriptor.conflicts()) {
-                var other = active.get(conflicting);
-                if (other != null) {
-                    throw new ServerAssemblyException("Cannot build server: plugin " + instance.pluginId
-                            + " cannot be combined with plugin " + other.pluginId + "\n  " + instance.pluginId
-                            + "   " + String.join("; ", instance.origins) + "\n  " + other.pluginId + "   "
-                            + String.join("; ", other.origins) + "\n  " + instance.pluginId
-                            + " declares the conflict. Remove one of the two.");
-                }
-            }
-        }
-        instances.addAll(active.values());
-        instances.sort(Comparator.comparing(instance -> instance.key));
-        return instances;
-    }
-
-    /** Calls each active plugin once, in tie-key order, and closes what it declared. */
-    private static void assemble(List<Instance> instances, Settings settings, List<Service> services) {
-        Set<String> active = new HashSet<>();
-        for (var instance : instances) {
-            active.add(instance.pluginId);
-        }
-        for (var instance : instances) {
+        for (var instance : active.all) {
             if (instance.plugin == null) {
                 continue;
             }
             var context = new PluginContext() {
                 @Override
                 public String instanceName() {
-                    return instance.key.instance();
+                    return instance.name;
                 }
 
                 @Override
                 public OperationScope scope() {
-                    return OperationScope.ALL;
+                    return instance.scope;
+                }
+
+                @Override
+                public boolean declares(Feature<?> feature) {
+                    return feature.equals(instance.declared.get(feature.id()));
+                }
+
+                @Override
+                public <S> S settings(Feature<S> feature) {
+                    if (!instance.descriptor.providedFeatures().contains(feature)) {
+                        throw new IllegalArgumentException("Plugin " + instance.pluginId
+                                + " does not provide feature " + feature.id());
+                    }
+                    Object given = instance.featureSettings.get(feature.id());
+                    return given != null ? feature.settingsType().cast(given) : feature.defaults();
                 }
 
                 @Override
@@ -500,17 +472,18 @@ final class Assembler {
 
                 @Override
                 public boolean isActive(String pluginId) {
-                    return active.contains(pluginId);
+                    return plugins.contains(pluginId);
+                }
+
+                @Override
+                public boolean isActive(Feature<?> feature) {
+                    return active.activeFeatures.containsKey(feature.id());
                 }
             };
             var collected = new Collected(instance);
             instance.plugin.assemble(context, collected);
             collected.close();
         }
-    }
-
-    private static String origin(PluginDecl plugin) {
-        return "ServerBuilder.addPlugin (declaration " + plugin.position() + ")";
     }
 
     /** What a plugin declares while it assembles. */
@@ -551,7 +524,17 @@ final class Assembler {
                         + instance.implementation
                         + "\n  A local id names one contribution of a plugin.");
             }
-            return instance.pluginId + "/" + localId;
+            return instance.label() + "/" + localId;
+        }
+
+        /** Some things act on the whole server, and only a plugin's server-wide instance contributes them. */
+        private void serverWideOnly(String what, String why) {
+            if (instance.named()) {
+                throw new ServerAssemblyException("Cannot build server: " + instance.label() + " contributes " + what
+                        + ", which only a plugin's instance for the whole server can\n  " + instance.label() + "   "
+                        + String.join("; ", instance.originTexts()) + "\n  " + why + " Enable the feature without "
+                        + "a name and a scope.");
+            }
         }
 
         private void open() {
@@ -562,6 +545,8 @@ final class Assembler {
         }
 
         private SlotOffer offer(Slot slot, String localId, Object value, String what) {
+            serverWideOnly(what.startsWith("a") ? "an " + what : "a " + what,
+                    "A server has one " + what + ", for every operation.");
             var offer = new Slots.PluginOffer(slot, declare(localId, value, what), instance, value);
             instance.offers.add(offer);
             return offer;
@@ -569,6 +554,7 @@ final class Assembler {
 
         @Override
         public SlotOffer authenticator(String localId, Authenticator authenticator) {
+            serverWideOnly("an authenticator", "An authenticator serves its scheme wherever the model uses it.");
             String id = declare(localId, authenticator, "authenticator");
             var offer =
                     new Slots.PluginOffer(Slot.authenticator(authenticator.schemeId()), id, instance, authenticator);
@@ -588,12 +574,13 @@ final class Assembler {
 
         @Override
         public void metricsSink(String localId, MetricsSink sink) {
+            serverWideOnly("a metrics sink", "A sink is handed the record of every request.");
             String id = declare(localId, sink, "metrics sink");
             var base = instance.key;
             instance.sinks.add(new Slots.Sink(
                     new TieKey(base.group(), base.position(), base.plugin(), base.instance(), instance.sinks.size()),
                     id,
-                    "plugin " + instance.pluginId + " (" + String.join("; ", instance.origins) + ")",
+                    "plugin " + instance.pluginId + " (" + String.join("; ", instance.originTexts()) + ")",
                     sink));
         }
 
@@ -669,9 +656,11 @@ final class Assembler {
     /** The scope rule: which requests a binding takes part in. Each scope is asked once per hosted operation. */
     private static Participation participation(HostedOperations hosted, Contribution contribution) {
         var binding = contribution.binding;
-        if (!binding.scoped()) {
+        // Scoped by its instance being named, or by a scope of its own, whatever either selects.
+        if (!binding.scoped() && !contribution.instance.named()) {
             return Participation.everywhere();
         }
+        var scope = contribution.instance.scope.and(binding.scope);
         if (!binding.alsoBeforeRouting) {
             for (var point : contribution.points) {
                 if (point.beforeRouting()) {
@@ -687,7 +676,7 @@ final class Assembler {
         var selected = new BitSet(hosted.size());
         for (int index = 0; index < hosted.size(); index++) {
             var routed = hosted.get(index);
-            if (binding.scope.test(routed.service(), routed.operation().getApiOperation())) {
+            if (scope.test(routed.service(), routed.operation().getApiOperation())) {
                 selected.set(index);
             }
         }
@@ -744,7 +733,7 @@ final class Assembler {
             Map<String, RuleState> rules,
             List<Contribution> contributions,
             Map<String, Contribution> byId,
-            List<Instance> instances
+            Instances active
     ) {
         Map<Point, List<Edge>> edges = new EnumMap<>(Point.class);
         for (var state : rules.values()) {
@@ -760,9 +749,7 @@ final class Assembler {
             var targets = new ArrayList<Contribution>();
             var target = declared.rule().target();
             for (var candidate : contributions) {
-                if (candidate != source && candidate.effective()
-                        && (target.isContribution() ? candidate.id.equals(target.id())
-                                : candidate.instance.pluginId.equals(target.id()))) {
+                if (candidate != source && candidate.effective() && names(target, candidate, active)) {
                     targets.add(candidate);
                 }
             }
@@ -797,7 +784,7 @@ final class Assembler {
                 state.outcome = RuleOutcome.APPLIED;
                 continue;
             }
-            String absent = absent(declared, targets, byId, instances);
+            String absent = absent(declared, targets, byId, active);
             if (declared.rule().isTolerant()) {
                 state.detail = absent;
                 continue;
@@ -812,12 +799,26 @@ final class Assembler {
         return edges;
     }
 
+    /**
+     * Whether a target names a contribution: the one with its id; or any of the plugin with its id; or any of
+     * the plugin that provides its feature, if the feature is declared for some instance.
+     */
+    static boolean names(Target target, Contribution candidate, Instances active) {
+        if (target.isContribution()) {
+            return candidate.id.equals(target.id());
+        }
+        if (target.feature() != null) {
+            return candidate.instance.pluginId.equals(active.activeFeatures.get(target.feature()));
+        }
+        return candidate.instance.pluginId.equals(target.id());
+    }
+
     /** Why a rule's target has nothing at the rule's point, or at any point of a rule for every point. */
     private static String absent(
             Declared declared,
             List<Contribution> targets,
             Map<String, Contribution> byId,
-            List<Instance> instances
+            Instances active
     ) {
         var target = declared.rule().target();
         String where = declared.point() != null
@@ -837,19 +838,26 @@ final class Assembler {
             }
             return target.id() + " does not take part " + where;
         }
+        String plugin = target.id();
+        if (target.feature() != null) {
+            plugin = active.activeFeatures.get(target.feature());
+            if (plugin == null) {
+                return "Feature " + target.feature() + " is not declared";
+            }
+        }
         boolean added = false;
-        for (var instance : instances) {
-            added |= instance.pluginId.equals(target.id());
+        for (var instance : active.all) {
+            added |= instance.pluginId.equals(plugin);
         }
         if (!added) {
-            return target.id().equals("app")
-                    ? "No interceptor was registered by hand"
-                    : "Plugin " + target.id() + " was not added";
+            return plugin.equals("app") ? "No interceptor was registered by hand"
+                    : "Plugin " + plugin
+                            + " is not active";
         }
         if (targets.isEmpty()) {
-            return "Plugin " + target.id() + " has no other contribution that takes part in a request";
+            return "Plugin " + plugin + " has no other contribution that takes part in a request";
         }
-        return "No contribution of plugin " + target.id() + " takes part " + where;
+        return "No contribution of plugin " + plugin + " takes part " + where;
     }
 
     // ---- coverage
@@ -858,7 +866,12 @@ final class Assembler {
      * Every requiresWherever: in each domain in which the binding takes part at the point, some contribution of
      * the target takes part at the point too.
      */
-    private static void checkCoverage(List<Contribution> contributions, HostedOperations hosted, Report.Names names) {
+    private static void checkCoverage(
+            List<Contribution> contributions,
+            Instances active,
+            HostedOperations hosted,
+            Report.Names names
+    ) {
         for (var source : contributions) {
             for (var needed : source.binding.coverage) {
                 var point = needed.point();
@@ -871,8 +884,7 @@ final class Assembler {
                 var targets = new ArrayList<Contribution>();
                 for (var candidate : contributions) {
                     if (candidate != source && candidate.nodes.contains(point)
-                            && (needed.target().isContribution() ? candidate.id.equals(needed.target().id())
-                                    : candidate.instance.pluginId.equals(needed.target().id()))) {
+                            && names(needed.target(), candidate, active)) {
                         targets.add(candidate);
                     }
                 }

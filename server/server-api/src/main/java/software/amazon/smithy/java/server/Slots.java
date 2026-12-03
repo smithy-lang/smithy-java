@@ -68,7 +68,8 @@ final class Slots {
         }
 
         String describe() {
-            return id + "   offered by plugin " + instance.pluginId + " (" + String.join("; ", instance.origins) + "); "
+            return id + "   offered by plugin " + instance.pluginId + " (" + String.join("; ", instance.originTexts())
+                    + "); "
                     + (optional ? "optional" : "must own");
         }
     }

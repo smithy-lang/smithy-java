@@ -18,10 +18,30 @@ public final class Target {
 
     private final boolean contribution;
     private final String id;
+    /** The feature whose provider is meant, or null. */
+    private final String feature;
 
     private Target(boolean contribution, String id) {
+        this(contribution, id, null);
+    }
+
+    private Target(boolean contribution, String id, String feature) {
         this.contribution = contribution;
         this.id = Objects.requireNonNull(id, "id");
+        this.feature = feature;
+    }
+
+    /**
+     * Every contribution of the plugin that provides a feature, if the feature is declared for some instance,
+     * and nothing if it is not. Naming a feature this way never chooses or activates a provider.
+     */
+    public static Target providerOf(Feature<?> feature) {
+        return new Target(false, "providerOf(" + feature.id() + ")", feature.id());
+    }
+
+    /** The id of the feature whose provider is meant, or null for a target that names a plugin or a contribution. */
+    public String feature() {
+        return feature;
     }
 
     /** Every contribution of the plugin with this id, such as {@code example.audit}. */
@@ -47,7 +67,7 @@ public final class Target {
         return contribution;
     }
 
-    /** The plugin id or the contribution's full id, as it was written. */
+    /** The plugin id, the contribution's full id, or {@code providerOf(<feature id>)}, as it was written. */
     public String id() {
         return id;
     }
