@@ -15,7 +15,7 @@ namespace smithy.example
 use smithy.framework#ValidationException
 
 structure Human {
-    children: HumanList
+    children: [Human]
 
     parents: Parents
 
@@ -27,10 +27,6 @@ structure Human {
 
     @required
     age: Long
-}
-
-list HumanList {
-    member: Human
 }
 
 structure Parents {
