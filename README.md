@@ -141,7 +141,8 @@ used by Smithy users. API's annotated with `@SmithyUnstableApi` are subject to c
 - `server-api` - The API that applications and generated server code use: services, handlers, interceptors.
                  All generated server code requires this package as a runtime dependency.
 - `server-core` - The protocol and engine agnostic request pipeline.
-- `server-http` - The default HTTP server engine: HTTP/1.1 with blocking I/O on virtual threads.
+- `server-http` - The default HTTP server engine: HTTP/1.1 and HTTP/2, with or without TLS, with blocking I/O on
+                  virtual threads.
 - `server-netty` - An HTTP server engine using the [Netty](https://netty.io/) runtime.
 
 ### Codegen

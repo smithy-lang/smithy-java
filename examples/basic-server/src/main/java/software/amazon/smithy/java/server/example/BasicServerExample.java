@@ -30,8 +30,8 @@ import software.amazon.smithy.java.server.plugins.Point;
 import software.amazon.smithy.java.server.plugins.ResolvedServer;
 
 /**
- * A small service, start to finish: the two ways to implement it, an interceptor, a plugin, a feature enabled on
- * the builder, a feature the model declares, a policy, a plugin that starts and stops with the server, and metrics.
+ * A small service, start to finish: its implementation, an interceptor, a plugin, a feature enabled on the
+ * builder, a feature the model declares, a policy, a plugin that starts and stops with the server, and metrics.
  *
  * <p>Run it with {@code ./gradlew :examples:basic-server:run} and call it:
  *
@@ -72,7 +72,7 @@ public final class BasicServerExample {
     static ServerBuilder server() {
         return Server.builder()
                 .endpoints(URI.create("http://localhost:8080"))
-                .addService(implementedAsOneClass())
+                .addService(beerService())
                 // An interceptor with a name and a place: outermost around the handler.
                 .addInterceptor("slow-call-warning",
                         new SlowCallWarning(),
@@ -87,21 +87,22 @@ public final class BasicServerExample {
                 .enable(AccessLogPlugin.ACCESS_LOG, new AccessLogPlugin.Settings(true));
     }
 
-    // ---------------------------------------------------------------- two ways to implement a service
+    // ---------------------------------------------------------------- the service
 
     /**
-     * The service as one class. {@link BeerService} has a method per operation, so this does not compile until
-     * every operation is implemented, and adding an operation to the model breaks the build here.
+     * The service. Code generation turns the model into the {@link BeerService} interface, with a method for each
+     * operation; {@link Fridge} implements it. The compiler checks that every operation is implemented.
      */
-    static Service implementedAsOneClass() {
+    static Service beerService() {
         return BeerService.create(new Fridge());
     }
 
     /**
-     * The same service, one handler per operation, in any order. A lambda, a method reference or an
-     * {@code OperationHandler} all fit. An operation without a handler fails {@code build()} with its name.
+     * The same service put together from a handler for each operation: a lambda, a method reference or an
+     * {@code OperationHandler} each fit. {@code build()} fails with the name of an operation that was given no
+     * handler.
      */
-    static Service implementedAsHandlers() {
+    static Service beerServiceFromHandlers() {
         var fridge = new Fridge();
         return BeerService.builder()
                 .getBeer(fridge::getBeer)
@@ -109,7 +110,7 @@ public final class BasicServerExample {
                 .build();
     }
 
-    /** Handlers are plain blocking code: each request runs on its own virtual thread. */
+    /** An operation is plain blocking code: each request runs on its own virtual thread. */
     static final class Fridge implements BeerService {
         private final Map<Long, Beer> beers = new ConcurrentHashMap<>();
         private final AtomicLong ids = new AtomicLong();

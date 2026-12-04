@@ -19,8 +19,8 @@ public class BasicServerExample implements Runnable {
 
     @Override
     public void run() {
-        // One handler per operation, each a class of its own. A service can also be one class that implements
-        // the generated CoffeeShop interface: see the basic-server example.
+        // Each operation has a handler of its own. A service can also implement the generated CoffeeShop
+        // interface directly: see the basic-server example.
         var resolved = Server.builder()
                 .endpoints(endpoint)
                 .addService(

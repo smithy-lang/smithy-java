@@ -139,11 +139,6 @@ An interceptor is scoped by being given a scope other than `InterceptorScope.ALL
 one that happens to select every operation. A class that overrides an early hook only to do nothing still
 overrides it.
 
-> This changed. A scope used to apply to routed hooks only: every interceptor ran its two early hooks for every
-> request and its completion hooks for every unrouted request, so an interceptor scoped to one service ran on
-> another service's traffic. A scoped interceptor that relied on that says `alsoBeforeRouting()` or
-> `alsoUnrouted()` now; one that overrides an early hook and says nothing is refused when the server is built.
-
 ### Placement: bands and rules
 
 Without a placement, interceptors and plugins run at every point in the order they were added to the builder.
@@ -328,8 +323,8 @@ before any plugin assembles.
 
 The engine is resolved once, when the server is resolved, and `build()` uses that one. `engine("netty")` names
 it, `engine(provider)` supplies it; otherwise the engine with the highest priority on the classpath is used.
-**Two engines with the name asked for, or two that share the highest priority, fail the build** and are listed;
-the first one found no longer wins. `resolve()` and `build()` need an engine; `toConfig()`, which is for
+**Two engines with the name asked for, or two that share the highest priority, fail the build** and are listed:
+the order of the classpath never chooses one. `resolve()` and `build()` need an engine; `toConfig()`, which is for
 in-process pipelines, does not. A plugin never chooses the engine.
 
 ### Features
@@ -553,7 +548,7 @@ interceptor that needs what it acquires holds a field that `start()` sets.
   declarations and otherwise of the tie key, and then binds the listeners. If a lifecycle fails to start, those
   that had started are stopped in reverse order and the server has not started. If a listener cannot be bound,
   every listener that was bound is closed first, and then the lifecycles are stopped: nothing accepts requests
-  over stopped plugin resources. Both engines now close the listeners they did bind when another cannot be bound.
+  over stopped plugin resources. Both engines close the listeners they did bind when another cannot be bound.
   The first failure is thrown with later ones attached. A server starts once.
 - **Stop comes after the engine has shut down.** `shutdown()` stops accepting, lets requests in flight finish
   within `shutdownGracePeriod`, closes what is left, and then stops the lifecycles in the reverse of their start
@@ -768,8 +763,8 @@ authenticator, `build()` fails; call `disableAuthentication()` to serve such a s
 
 A scheme has one authenticator, and a server has one authorizer (`authorizer(...)`) and at most one metrics
 factory (`metricsFactory(...)`). Giving the same object again changes nothing; **a second, different one fails
-the build**, naming both calls, where it used to replace the first in silence. `authorizer(null)` still means
-none, and after an authorizer was given it is an error too: nothing on the builder takes a value back.
+the build**, naming both calls. `authorizer(null)` means none; after an authorizer was given it is an error
+too: nothing on the builder takes a value back.
 
 ```text
 Cannot build server: 2 different authorizers were given

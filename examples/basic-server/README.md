@@ -1,11 +1,22 @@
 ## Example: Basic Service
-Demonstrates how to build a simple HTTP server from a service model. 
+A small HTTP server built from a service model, with the things most servers add to one.
 
-In this example, a Smithy model for a `BeerService` is used to generate a `BeerService` interface with one
-method per operation. Each operation is implemented as an `OperationHandler` and registered with
-`BeerService.builder()` to create a basic server.
+A Smithy model for a `BeerService` generates a `BeerService` interface with a method for each operation. The
+example implements it, and serves it over the `restJson1` protocol. Around that it shows:
 
-This example server supports the `restJson1` protocol.
+| What | Where |
+|---|---|
+| The service: an implementation of the generated interface, and the same from a handler per operation | `BasicServerExample` |
+| An interceptor with a name and a place among the others | `BasicServerExample.SlowCallWarning` |
+| A plugin that contributes an interceptor and a rule about where it goes | `TimingPlugin` |
+| A feature the application enables by name, provided by a plugin found on the classpath, with a start and stop hook and a metrics sink | `AccessLogPlugin` |
+| A feature the model declares with a trait of its own (`@audited` in `model/main.smithy`) | `AuditPlugin` |
+| A policy that the generated service states by id (`"policy"` in `smithy-build.json`) and that requires a plugin | `ExamplePolicy`, `ServedByPlugin` |
+| Metrics: a count the handler adds to the request's record, read by the access log | `Fridge.addBeer`, `AccessLogPlugin` |
+| A test of what the server binds and in which order, without starting it | `PluginOrderTest` |
+
+When it starts, the server prints its assembly report: what is bound at each point of a request, in what order,
+and what decided that order.
 
 ### Usage
 To use this example as a template, run the following command with the [Smithy CLI](https://smithy.io/2.0/guides/smithy-cli/index.html):
@@ -20,21 +31,21 @@ Or
 smithy init -t basic-server --url git@github.com:smithy-lang/smithy-java.git
 ```
 
-To run the server, run the following from the root of the project: 
+To run the server, run the following from the root of the project:
 
-```console 
+```console
 gradle run
 ```
 
 This will start the server running on port `8080`.
 
-You can use curl to make a call to the service. For example, you can add a beer as follows: 
+You can use curl to make a call to the service. For example, you can add a beer as follows:
 
 ```console
 curl -H "content-type: application/json" -d '{"beer":{"name": "wit", "quantity":2} }' -X POST localhost:8080/add-beer
 ```
 
-And get the beer using: 
+And get the beer using:
 
 ```console
 curl -H "content-type: application/json" -d '{"id": 1 }' -X POST localhost:8080/get-beer

@@ -110,7 +110,7 @@ class PluginOrderTest {
         // superseded.
         AssemblyReport swapped = Server.builder()
                 .endpoints(URI.create("http://localhost:8080"))
-                .addService(BasicServerExample.implementedAsOneClass())
+                .addService(BasicServerExample.beerService())
                 .addPlugin(new TimingPlugin())
                 .addPlugin(new AuditPlugin())
                 .resolve()
@@ -160,7 +160,7 @@ class PluginOrderTest {
     void twoPluginsThatEachWantToBeFirstAreRefusedWhenTheServerIsBuilt() {
         var builder = Server.builder()
                 .endpoints(URI.create("http://localhost:8080"))
-                .addService(BasicServerExample.implementedAsOneClass())
+                .addService(BasicServerExample.beerService())
                 .addPlugin(new Insists("example.first", "example.second"))
                 .addPlugin(new Insists("example.second", "example.first"));
 
