@@ -183,6 +183,9 @@ public final class HttpBindingSchemaExtensions
         final MemberBinding[] memberBindings;
         // @httpHeader members split by target shape.
         final Map<String, Schema> scalarHeadersByName;
+        // Keys of scalarHeadersByName, precomputed so the name hint passed to HttpHeaders#forEachEntry is reused
+        // and cheap to iterate.
+        final Set<String> scalarHeaderNames;
         final Schema[] listHeaderMembers;
         final HeaderName[] listHeaderNames;
         final Schema[] queryMembers;
@@ -228,6 +231,7 @@ public final class HttpBindingSchemaExtensions
             this.bindings = bindings;
             this.memberBindings = memberBindings;
             this.scalarHeadersByName = scalarHeadersByName;
+            this.scalarHeaderNames = Set.copyOf(scalarHeadersByName.keySet());
             this.listHeaderMembers = listHeaderMembers;
             this.listHeaderNames = listHeaderNames;
             this.queryMembers = queryMembers;
@@ -312,6 +316,7 @@ public final class HttpBindingSchemaExtensions
         final Binding[] bindings;
         final MemberBinding[] memberBindings;
         final Map<String, Schema> scalarHeadersByName;
+        final Set<String> scalarHeaderNames;
         final Schema[] listHeaderMembers;
         final HeaderName[] listHeaderNames;
         final Schema[] prefixHeadersMembers;
@@ -346,6 +351,7 @@ public final class HttpBindingSchemaExtensions
             this.bindings = bindings;
             this.memberBindings = memberBindings;
             this.scalarHeadersByName = scalarHeadersByName;
+            this.scalarHeaderNames = Set.copyOf(scalarHeadersByName.keySet());
             this.listHeaderMembers = listHeaderMembers;
             this.listHeaderNames = listHeaderNames;
             this.prefixHeadersMembers = prefixHeadersMembers;
