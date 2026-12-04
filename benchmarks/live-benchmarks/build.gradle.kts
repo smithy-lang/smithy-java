@@ -24,7 +24,7 @@ dependencies {
 
     // The source projection loads these models from runtimeClasspath.
     implementation("software.amazon.api.models:dynamodb:1.0.18")
-    implementation("software.amazon.api.models:s3:1.0.26")
+    implementation("software.amazon.api.models:s3:1.0.27")
 
     implementation(project(":core"))
     implementation(project(":io"))
