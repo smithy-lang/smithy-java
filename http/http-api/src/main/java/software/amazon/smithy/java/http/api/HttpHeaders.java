@@ -7,6 +7,7 @@ package software.amazon.smithy.java.http.api;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiConsumer;
 
 /**
@@ -92,8 +93,7 @@ public interface HttpHeaders {
      * @return the matching header value, or null if not found.
      */
     default String firstValue(HeaderName name) {
-        var list = allValues(name);
-        return list.isEmpty() ? null : list.get(0);
+        return firstValue(name.name());
     }
 
     /**
@@ -192,6 +192,24 @@ public interface HttpHeaders {
 
     interface HeaderWithValueConsumer<C> {
         void accept(C context, String key, String value);
+    }
+
+    /**
+     * Iterates over header name-value pairs like {@link #forEachEntry(Object, HeaderWithValueConsumer)}, with a hint
+     * about which header names the consumer is interested in.
+     *
+     * <p>The hint is optional to honor: implementations may skip headers whose name is not in {@code nameHint}, or
+     * ignore it and report every header. Consumers must therefore still check each name they receive. The default
+     * implementation ignores the hint, which is the right choice when iterating headers is cheap. Implementations
+     * where reading headers is expensive can instead look up only the hinted names.
+     *
+     * @param nameHint Canonical (lowercase) names of the headers the consumer is interested in.
+     * @param contextValue Value passed through to the consumer, so callers don't need a capturing lambda.
+     * @param consumer Called with the context, a canonical (lowercase) header name, and a value.
+     * @param <C> Context type.
+     */
+    default <C> void forEachEntry(Set<String> nameHint, C contextValue, HeaderWithValueConsumer<C> consumer) {
+        forEachEntry(contextValue, consumer);
     }
 
     /**
