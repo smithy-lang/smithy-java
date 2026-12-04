@@ -37,7 +37,7 @@ final class JacksonJsonSerializer implements ShapeSerializer {
     private SerializeDocumentContents serializeDocumentContents;
     private final ShapeSerializer structSerializer = new JsonStructSerializer();
     private final MapSerializer mapSerializer = new JsonMapSerializer();
-    private final DiscriminatedUnionWriter discriminatorWriter = new DiscriminatedUnionWriter();
+    private DiscriminatedUnionWriter discriminatorWriter;
 
     JacksonJsonSerializer(
             JsonGenerator generator,
@@ -227,6 +227,9 @@ final class JacksonJsonSerializer implements ShapeSerializer {
                 // nesting them in their own object (the standard union encoding). The writer is shared, so
                 // save its state for the discriminated union this one is nested in.
                 var writer = discriminatorWriter;
+                if (writer == null) {
+                    writer = discriminatorWriter = new DiscriminatedUnionWriter();
+                }
                 var savedData = writer.data;
                 boolean savedWritten = writer.written;
                 writer.data = discriminated;

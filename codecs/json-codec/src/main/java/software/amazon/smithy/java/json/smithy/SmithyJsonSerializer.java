@@ -68,7 +68,7 @@ final class SmithyJsonSerializer implements ShapeSerializer {
     private final ShapeSerializer structSerializer = new StructSerializer();
     private final ShapeSerializer listElementSerializer = new ListElementSerializer();
     private final MapSerializer mapSerializer = new SmithyMapSerializer();
-    private final DiscriminatedUnionWriter discriminatorWriter = new DiscriminatedUnionWriter();
+    private DiscriminatedUnionWriter discriminatorWriter;
     private SerializeDocumentContents serializeDocumentContents;
 
     SmithyJsonSerializer(OutputStream sink, JsonSettings settings) {
@@ -330,6 +330,9 @@ final class SmithyJsonSerializer implements ShapeSerializer {
             // The writer is shared, so save its state for the discriminated union this one is nested in.
             byte[][] savedTable = currentFieldNameTable;
             var writer = discriminatorWriter;
+            if (writer == null) {
+                writer = discriminatorWriter = new DiscriminatedUnionWriter();
+            }
             var savedExtension = writer.extension;
             boolean savedWritten = writer.written;
             writer.extension = discriminatedExt;

@@ -80,9 +80,8 @@ public final class DiscriminatedUnionSchemaExtensions
             discriminatorValueBytesTable[m.memberIndex()] = JsonWriteUtils.encodeQuotedValueToken(m.memberName());
         }
 
-        // The discriminator value is the member name, so a member-name-keyed lookup resolves
-        // the active variant directly from the discriminator value bytes.
-        SmithyMemberLookup valueLookup = new SmithyMemberLookup(members, false);
+        // Discriminator values use member names, regardless of @jsonName.
+        SmithyMemberLookup valueLookup = schema.getExtension(SmithyJsonSchemaExtensions.KEY).memberNameLookup();
 
         return new DiscriminatedUnionExtension(
                 discriminatorFieldNameBytes,
