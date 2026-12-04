@@ -9,6 +9,7 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.schema.ShapeBuilder;
@@ -98,6 +99,7 @@ final class HttpBindingDeserializer extends SpecificShapeDeserializer implements
                 rb.listHeaderMembers,
                 rb.listHeaderNames,
                 rb.scalarHeadersByName,
+                rb.scalarHeaderNames,
                 rb.prefixHeadersMembers);
 
         for (Schema member : rb.labelMembers) {
@@ -136,6 +138,7 @@ final class HttpBindingDeserializer extends SpecificShapeDeserializer implements
                 rb.listHeaderMembers,
                 rb.listHeaderNames,
                 rb.scalarHeadersByName,
+                rb.scalarHeaderNames,
                 rb.prefixHeadersMembers);
 
         if (rb.statusMember != null) {
@@ -155,6 +158,7 @@ final class HttpBindingDeserializer extends SpecificShapeDeserializer implements
             Schema[] listHeaderMembers,
             HeaderName[] listHeaderNames,
             Map<String, Schema> scalarHeadersByName,
+            Set<String> scalarHeaderNames,
             Schema[] prefixHeadersMembers
     ) {
         for (int i = 0; i < listHeaderMembers.length; i++) {
@@ -171,7 +175,7 @@ final class HttpBindingDeserializer extends SpecificShapeDeserializer implements
                     scalarHeadersByName,
                     state,
                     (StructMemberConsumer) structMemberConsumer);
-            headers.forEachEntry(ctx, HEADER_DISPATCHER);
+            headers.forEachEntry(scalarHeaderNames, ctx, HEADER_DISPATCHER);
         }
 
         for (Schema member : prefixHeadersMembers) {
@@ -424,7 +428,7 @@ final class HttpBindingDeserializer extends SpecificShapeDeserializer implements
     }
 
     /**
-     * Carrier passed to {@link HttpHeaders#forEachEntry(Object, HttpHeaders.HeaderWithValueConsumer)}
+     * Carrier passed to {@link HttpHeaders#forEachEntry(Set, Object, HttpHeaders.HeaderWithValueConsumer)}
      * so the per-pair callback doesn't allocate a capturing lambda per {@code readStruct} call. The fields hold
      * everything the dispatcher needs to route a matching header value.
      */
