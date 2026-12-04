@@ -69,6 +69,14 @@ public interface HttpCredentials {
             request.setHeader(header, List.of("Basic " + credentials));
             return true;
         }
+
+        /**
+         * Returns a string form of the credentials with the password redacted.
+         */
+        @Override
+        public String toString() {
+            return "Basic[username=" + username + ", password=****, forProxy=" + forProxy + "]";
+        }
     }
 
     /**
@@ -102,6 +110,14 @@ public interface HttpCredentials {
             String header = forProxy ? "Proxy-Authorization" : "Authorization";
             request.setHeader(header, List.of("Bearer " + token));
             return true;
+        }
+
+        /**
+         * Returns a string form of the credentials with the token redacted.
+         */
+        @Override
+        public String toString() {
+            return "Bearer[token=****, forProxy=" + forProxy + "]";
         }
     }
 }
