@@ -11,6 +11,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,9 +31,12 @@ import software.amazon.smithy.java.aws.client.restjson.RestJsonClientProtocol;
 import software.amazon.smithy.java.client.core.auth.scheme.AuthScheme;
 import software.amazon.smithy.java.client.core.auth.scheme.AuthSchemeOption;
 import software.amazon.smithy.java.client.core.auth.scheme.AuthSchemeResolver;
+import software.amazon.smithy.java.client.core.error.ConnectTimeoutException;
+import software.amazon.smithy.java.client.core.error.TransportSocketTimeout;
 import software.amazon.smithy.java.client.core.interceptors.ClientInterceptor;
 import software.amazon.smithy.java.client.core.interceptors.OutputHook;
 import software.amazon.smithy.java.client.core.interceptors.RequestHook;
+import software.amazon.smithy.java.client.core.interceptors.ResponseHook;
 import software.amazon.smithy.java.client.http.JavaHttpClientTransport;
 import software.amazon.smithy.java.client.http.mock.MockPlugin;
 import software.amazon.smithy.java.client.http.mock.MockQueue;
@@ -51,6 +56,7 @@ import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.retries.StandardRetryStrategy;
 import software.amazon.smithy.java.retries.api.AcquireInitialTokenRequest;
 import software.amazon.smithy.java.retries.api.AcquireInitialTokenResponse;
 import software.amazon.smithy.java.retries.api.RecordSuccessRequest;
@@ -765,6 +771,188 @@ public class ClientPipelineTest {
 
         assertThat(pooledBodies, Matchers.hasSize(1));
         assertThat(pooledBodies.get(0).isReleased(), is(true));
+    }
+
+    @Test
+    public void transportFailuresCompleteTheAttemptAndCanBeRetried() {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var hooks = new ArrayList<String>();
+        var refreshErrors = new ArrayList<Throwable>();
+        var mockQueue = new MockQueue()
+                .enqueueError(new SocketTimeoutException("read timed out"))
+                .enqueue(HttpResponse.create()
+                        .setStatusCode(200)
+                        .setBody(DataStream.ofString("{\"id\":\"1\"}"))
+                        .toUnmodifiable());
+        var mock = MockPlugin.builder().addQueue(mockQueue).build();
+        var retries = retryingStrategy(3);
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .addPlugin(mock)
+                .addInterceptor(recordingInterceptor(hooks))
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(new DelegatingRetryStrategy(retries) {
+                    @Override
+                    public RefreshRetryTokenResponse refreshRetryToken(RefreshRetryTokenRequest request) {
+                        refreshErrors.add(request.failure());
+                        return super.refreshRetryToken(request);
+                    }
+                })
+                .build();
+
+        var response = client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        assertThat(response.getMember("id").asString(), equalTo("1"));
+        assertThat(mockQueue.remaining(), is(0));
+        assertThat(refreshErrors, Matchers.hasSize(1));
+        assertThat(refreshErrors.get(0), instanceOf(TransportSocketTimeout.class));
+        assertThat(hooks,
+                contains(
+                        // Failed attempt: no response hooks, but the attempt completes.
+                        "modifyBeforeAttemptCompletion:TransportSocketTimeout",
+                        "readAfterAttempt:TransportSocketTimeout",
+                        // Successful retry.
+                        "readAfterTransmit",
+                        "modifyBeforeAttemptCompletion:null",
+                        "readAfterAttempt:null",
+                        "modifyBeforeCompletion:null",
+                        "readAfterExecution:null"));
+    }
+
+    @Test
+    public void transportFailuresThatAreNotRetriedRunCompletionHooks() {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var hooks = new ArrayList<String>();
+        var mockQueue = new MockQueue().enqueueError(new ConnectException("connection refused"));
+        var mock = MockPlugin.builder().addQueue(mockQueue).build();
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .addPlugin(mock)
+                .addInterceptor(recordingInterceptor(hooks))
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(retryingStrategy(1))
+                .build();
+
+        var e = Assertions.assertThrows(ConnectTimeoutException.class,
+                () -> client.call("GetSprocket", Document.ofObject(Map.of("id", "1"))));
+
+        assertThat(e.getCause(), instanceOf(ConnectException.class));
+        assertThat(hooks,
+                contains(
+                        "modifyBeforeAttemptCompletion:ConnectTimeoutException",
+                        "readAfterAttempt:ConnectTimeoutException",
+                        "modifyBeforeCompletion:ConnectTimeoutException",
+                        "readAfterExecution:ConnectTimeoutException"));
+    }
+
+    @Test
+    public void standardRetryStrategyRetriesConnectFailures() {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var mockQueue = new MockQueue()
+                .enqueueError(new ConnectException("connection refused"))
+                .enqueue(HttpResponse.create()
+                        .setStatusCode(200)
+                        .setBody(DataStream.ofString("{\"id\":\"1\"}"))
+                        .toUnmodifiable());
+        var mock = MockPlugin.builder().addQueue(mockQueue).build();
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .addPlugin(mock)
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(StandardRetryStrategy.builder()
+                        .backoffBaseDelay(Duration.ZERO)
+                        .backoffMaxBackoff(Duration.ZERO)
+                        .build())
+                .build();
+
+        // GetSprocket is neither @readonly nor @idempotent, so this retry relies only on the connect failure.
+        var response = client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        assertThat(response.getMember("id").asString(), equalTo("1"));
+        assertThat(mockQueue.remaining(), is(0));
+    }
+
+    private static ClientInterceptor recordingInterceptor(List<String> hooks) {
+        return new ClientInterceptor() {
+            private static String name(RuntimeException e) {
+                return e == null ? "null" : e.getClass().getSimpleName();
+            }
+
+            @Override
+            public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                hooks.add("readAfterTransmit");
+            }
+
+            @Override
+            public <O extends SerializableStruct> O modifyBeforeAttemptCompletion(
+                    OutputHook<?, O, ?, ?> hook,
+                    RuntimeException error
+            ) {
+                hooks.add("modifyBeforeAttemptCompletion:" + name(error));
+                return hook.forward(error);
+            }
+
+            @Override
+            public void readAfterAttempt(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                hooks.add("readAfterAttempt:" + name(error));
+            }
+
+            @Override
+            public <O extends SerializableStruct> O modifyBeforeCompletion(
+                    OutputHook<?, O, ?, ?> hook,
+                    RuntimeException error
+            ) {
+                hooks.add("modifyBeforeCompletion:" + name(error));
+                return hook.forward(error);
+            }
+
+            @Override
+            public void readAfterExecution(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                hooks.add("readAfterExecution:" + name(error));
+            }
+        };
+    }
+
+    private static class DelegatingRetryStrategy implements RetryStrategy {
+        private final RetryStrategy delegate;
+
+        DelegatingRetryStrategy(RetryStrategy delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public AcquireInitialTokenResponse acquireInitialToken(AcquireInitialTokenRequest request) {
+            return delegate.acquireInitialToken(request);
+        }
+
+        @Override
+        public RefreshRetryTokenResponse refreshRetryToken(RefreshRetryTokenRequest request) {
+            return delegate.refreshRetryToken(request);
+        }
+
+        @Override
+        public RecordSuccessResponse recordSuccess(RecordSuccessRequest request) {
+            return delegate.recordSuccess(request);
+        }
+
+        @Override
+        public int maxAttempts() {
+            return delegate.maxAttempts();
+        }
+
+        @Override
+        public Builder toBuilder() {
+            throw new UnsupportedOperationException();
+        }
     }
 
     private static RetryStrategy retryingStrategy(int maxAttempts) {

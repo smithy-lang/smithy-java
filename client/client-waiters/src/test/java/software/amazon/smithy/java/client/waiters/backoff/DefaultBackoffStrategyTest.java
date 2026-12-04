@@ -44,4 +44,20 @@ public class DefaultBackoffStrategyTest {
                     "attempt " + attempt + " produced out-of-range delay: " + delay);
         }
     }
+
+    @Test
+    void delayGrowsExponentiallyFromMinDelayUntilMaxDelay() {
+        // With minDelay=2s and maxDelay=120s, the spec caps attempt n at 2s * 2^(n - 1).
+        var strategy = BackoffStrategy.getDefault(2000L, 120000L);
+        long[] caps = {2000, 4000, 8000, 16000, 32000, 64000, 120000, 120000};
+        for (int i = 0; i < caps.length; i++) {
+            int attempt = i + 1;
+            for (int sample = 0; sample < 100; sample++) {
+                long delay = strategy.computeNextDelayInMills(attempt, REMAINING);
+                assertTrue(
+                        delay >= 2000 && delay <= caps[i],
+                        "attempt " + attempt + " produced " + delay + ", expected [2000, " + caps[i] + "]");
+            }
+        }
+    }
 }

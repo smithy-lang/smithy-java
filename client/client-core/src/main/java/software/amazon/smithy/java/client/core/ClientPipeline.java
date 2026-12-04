@@ -229,11 +229,27 @@ final class ClientPipeline<RequestT, ResponseT> {
         setIdemTokenValue(call.operation, call.context, call.input);
         call.interceptor.readBeforeTransmit(updatedHook.withRequest(req));
 
+        ResponseT response;
         try {
-            ResponseT response = transport.send(call.context, req);
+            response = transport.send(call.context, req);
+        } catch (Exception e) {
+            // A transport failure has no response to deserialize, but the attempt still completes: attempt and
+            // execution completion hooks run, and the retry strategy decides whether to retry.
+            // In case the transport doesn't do the remapping, do that here now.
+            var error = ClientTransport.remapExceptions(e);
+            var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                    call.operation,
+                    call.context,
+                    call.input,
+                    req,
+                    null,
+                    null);
+            return completeAttempt(call, req, outputHook, error, call.interceptor);
+        }
+
+        try {
             return deserialize(call, req, response, call.interceptor);
         } catch (Exception e) {
-            // In case the transport doesn't do the remapping, do that here now.
             throw ClientTransport.remapExceptions(e);
         }
     }
@@ -466,6 +482,21 @@ final class ClientPipeline<RequestT, ResponseT> {
             error = swapError("readAfterDeserialization", error, e);
         }
 
+        return completeAttempt(call, request, outputHook, error, interceptor);
+    }
+
+    /**
+     * Completes an attempt, whether it produced a response or failed in the transport, then either retries or
+     * completes the execution.
+     */
+    private <I extends SerializableStruct, O extends SerializableStruct> O completeAttempt(
+            ClientCall<I, O> call,
+            RequestT request,
+            OutputHook<I, O, RequestT, ResponseT> outputHook,
+            RuntimeException error,
+            ClientInterceptor interceptor
+    ) {
+        O shape;
         try {
             shape = interceptor.modifyBeforeAttemptCompletion(outputHook, error);
             outputHook = outputHook.withOutput(shape);

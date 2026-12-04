@@ -48,7 +48,7 @@ public enum Comparator {
             }
 
             for (var document : documentList) {
-                if (Comparator.STRING_EQUALS.compare(document, expected)) {
+                if (!Comparator.STRING_EQUALS.compare(document, expected)) {
                     return false;
                 }
             }
