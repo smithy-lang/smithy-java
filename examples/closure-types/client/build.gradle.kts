@@ -12,6 +12,10 @@ dependencies {
     val smithyJavaVersion: String by project
     val smithyVersion: String by project
 
+    // The model uses IDL 2.1 inline collections, which need Smithy 1.75.0 or later to load.
+    // Released Smithy Java (1.9.1 and earlier) brings an older Smithy, so pin the CLI until
+    // a Smithy Java release built on Smithy 1.75.0 or later is available.
+    smithyCli("software.amazon.smithy:smithy-cli:$smithyVersion")
     smithyBuild("software.amazon.smithy.java:codegen-plugin:$smithyJavaVersion")
     implementation("software.amazon.smithy:smithy-protocol-traits:$smithyVersion")
 

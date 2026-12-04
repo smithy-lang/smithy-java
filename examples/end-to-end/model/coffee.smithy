@@ -20,15 +20,10 @@ structure CoffeeItem {
     @required
     description: String
 
-    extraItems: ExtraItems
+    extraItems: {String: String}
 }
 
 /// A list of coffee items
 list CoffeeItems {
     member: CoffeeItem
-}
-
-map ExtraItems {
-    key: String
-    value: String
 }
