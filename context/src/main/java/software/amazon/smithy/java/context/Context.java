@@ -24,7 +24,7 @@ public sealed interface Context permits ChunkedArrayStorageContext, OverlayConte
      * <em>Do not</em> create ephemeral keys on demand as this will continually increase the size of every created
      * Context.
      */
-    final class Key<T> {
+    final class Key<T> extends ReadKey<T> {
 
         // Global registry of all keys for copyTo operations (CopyOnWriteArrayList for thread safety).
         @SuppressWarnings("rawtypes")
@@ -37,11 +37,14 @@ public sealed interface Context permits ChunkedArrayStorageContext, OverlayConte
         private final String name;
         final int id;
         private final Function<T, T> copyFunction;
+        // Created on first use. Not volatile: racing callers may each get their own equally valid read-only key.
+        private ReadKey<T> readOnly;
 
         /**
          * @param name Name of the value.
          */
         private Key(String name, Function<T, T> copyFunction) {
+            super(null);
             this.name = Objects.requireNonNull(name);
             this.copyFunction = Objects.requireNonNull(copyFunction);
 
@@ -65,6 +68,65 @@ public sealed interface Context permits ChunkedArrayStorageContext, OverlayConte
          */
         public T copyValue(T value) {
             return copyFunction.apply(value);
+        }
+
+        /**
+         * A key that reads the value of this key and cannot set it.
+         *
+         * <p>Keep this key private and publish the read-only one to let other code read a value that only the
+         * owner of this key can set:
+         *
+         * <pre>{@code
+         * private static final Context.Key<String> TENANT_KEY = Context.key("tenant");
+         * public static final Context.ReadKey<String> TENANT = TENANT_KEY.readOnly();
+         * }</pre>
+         *
+         * <p>The returned key is not a {@code Key}: casting it to one fails. Whoever can read a value can still
+         * change the value itself if it is mutable, so store immutable values. A context that was created with
+         * {@link Context#create()} can also be written without any key by copying another context into it; use
+         * {@link Context#createGuarded()} where that must not happen.
+         *
+         * <p>Two calls can return different objects that read the same value, so do not compare read-only keys
+         * to tell properties apart.
+         *
+         * @return the read-only key.
+         */
+        public ReadKey<T> readOnly() {
+            ReadKey<T> result = readOnly;
+            if (result == null) {
+                result = new ReadKey.ReadOnly<>(this);
+                readOnly = result;
+            }
+            return result;
+        }
+    }
+
+    /**
+     * A token that reads a value from a context. Every {@link Key} is one; {@link Key#readOnly()} gives one that
+     * can do nothing else.
+     *
+     * @param <T> Value type associated with the key.
+     */
+    abstract sealed class ReadKey<T> permits Key, ReadKey.ReadOnly {
+
+        // The key that this one reads with: itself if it is a Key. A field and not a method, so that a read with
+        // either kind of key is the same load, with nothing to dispatch on.
+        private final Key<T> writeKey;
+
+        @SuppressWarnings("unchecked")
+        private ReadKey(Key<T> writeKey) {
+            this.writeKey = writeKey != null ? writeKey : (Key<T>) this;
+        }
+
+        private static final class ReadOnly<T> extends ReadKey<T> {
+            private ReadOnly(Key<T> key) {
+                super(key);
+            }
+
+            @Override
+            public String toString() {
+                return ((ReadKey<T>) this).writeKey.toString();
+            }
         }
     }
 
@@ -125,6 +187,41 @@ public sealed interface Context permits ChunkedArrayStorageContext, OverlayConte
     <T> T get(Key<T> key);
 
     /**
+     * Get a property with a key that may only read it.
+     *
+     * @param key A key, or the read-only key of one. The property is that of the underlying key.
+     * @return    the value, or null if not present.
+     * @param <T> Value type.
+     */
+    default <T> T get(ReadKey<T> key) {
+        return get(key.writeKey);
+    }
+
+    /**
+     * Get a property with a key that may only read it, or return a default value if not found.
+     *
+     * @param key A key, or the read-only key of one. The property is that of the underlying key.
+     * @param defaultValue Value to return if the property isn't found.
+     * @return the value, or the default if not present.
+     * @param <T> Value type.
+     */
+    default <T> T getOrDefault(ReadKey<T> key, T defaultValue) {
+        return getOrDefault(key.writeKey, defaultValue);
+    }
+
+    /**
+     * Get a property with a key that may only read it, and throw if it isn't present.
+     *
+     * @param key A key, or the read-only key of one. The property is that of the underlying key.
+     * @return the value
+     * @throws NullPointerException if the property isn't found.
+     * @param <T> Value type.
+     */
+    default <T> T expect(ReadKey<T> key) {
+        return expect(key.writeKey);
+    }
+
+    /**
      * Get a property from the context, or return a default value if not found.
      *
      * @param key Property key to get by exact reference identity.
@@ -176,6 +273,7 @@ public sealed interface Context permits ChunkedArrayStorageContext, OverlayConte
      * Copy this context into the target context, overwriting any existing keys.
      *
      * @param target Context to copy to.
+     * @throws UnsupportedOperationException if the target is unmodifiable or {@linkplain #createGuarded() guarded}.
      */
     void copyTo(Context target);
 
@@ -210,6 +308,20 @@ public sealed interface Context permits ChunkedArrayStorageContext, OverlayConte
      */
     static Context create() {
         return new ChunkedArrayStorageContext();
+    }
+
+    /**
+     * Creates an empty Context that can be written only one key at a time: copying another context into it
+     * throws {@link UnsupportedOperationException} and changes nothing.
+     *
+     * <p>In a context like this, a value can be set or replaced only by code that holds its {@link Key}, so a
+     * value published under a {@linkplain Key#readOnly() read-only key} stays the owner's. Copying out of the
+     * context works as for any other, and the copies are ordinary contexts.
+     *
+     * @return the created context.
+     */
+    static Context createGuarded() {
+        return new ChunkedArrayStorageContext(true);
     }
 
     /**

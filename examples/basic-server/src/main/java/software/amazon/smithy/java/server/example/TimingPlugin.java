@@ -5,6 +5,7 @@
 
 package software.amazon.smithy.java.server.example;
 
+import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.server.interceptors.InputHook;
 import software.amazon.smithy.java.server.interceptors.NextCall;
@@ -27,6 +28,16 @@ import software.amazon.smithy.java.server.plugins.Target;
 final class TimingPlugin implements ServerPlugin {
 
     static final String ID = "example.timing";
+
+    /**
+     * When this plugin's wrapper was entered, in {@code System.nanoTime()}. The plugin sets it in the request's
+     * attributes with a key it keeps to itself, and gives everyone else this one, which can only read.
+     */
+    static final Context.ReadKey<Long> CALL_STARTED;
+    private static final Context.Key<Long> CALL_STARTED_KEY = Context.key("example.timing.callStarted");
+    static {
+        CALL_STARTED = CALL_STARTED_KEY.readOnly();
+    }
     private static final PluginDescriptor DESCRIPTOR = PluginDescriptor.builder(ID).build();
 
     @Override
@@ -53,6 +64,7 @@ final class TimingPlugin implements ServerPlugin {
                 NextCall<I, O> next
         ) {
             long start = System.nanoTime();
+            hook.context().attributes().put(CALL_STARTED_KEY, start);
             try {
                 return next.proceed(hook.input());
             } finally {

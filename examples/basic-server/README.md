@@ -12,6 +12,7 @@ example implements it, and serves it over the `restJson1` protocol. Around that 
 | A feature the application enables by name, provided by a plugin found on the classpath, with a start and stop hook and a metrics sink | `AccessLogPlugin` |
 | A feature the model declares with a trait of its own (`@audited` in `model/main.smithy`) | `AuditPlugin` |
 | A policy that the generated service states by id (`"policy"` in `smithy-build.json`) and that requires a plugin | `ExamplePolicy`, `ServedByPlugin` |
+| A value one plugin leaves in the request's attributes for others to read, which only it can set | `TimingPlugin.CALL_STARTED`, read in `AuditPlugin` |
 | Metrics: a count the handler adds to the request's record, read by the access log | `Fridge.addBeer`, `AccessLogPlugin` |
 | A test of what the server binds and in which order, without starting it | `PluginOrderTest` |
 

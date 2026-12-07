@@ -494,7 +494,8 @@ public final class ServerCall implements RequestContext {
     public Context attributes() {
         var result = attributes;
         if (result == null) {
-            result = Context.create();
+            // Guarded: a value is set only by code that holds its key, never by copying a context in.
+            result = Context.createGuarded();
             attributes = result;
         }
         return result;

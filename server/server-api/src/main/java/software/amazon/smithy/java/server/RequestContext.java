@@ -37,7 +37,25 @@ public interface RequestContext {
 
     ConnectionInfo connection();
 
-    /** Typed attributes scoped to this request, shared by interceptors and the handler. */
+    /**
+     * Typed attributes scoped to this request, shared by interceptors and the handler: one sets a value under a
+     * {@link Context.Key}, another gets it with the same key.
+     *
+     * <p>A value is set only with its key. To let others read a value that they must not set, keep the key
+     * private and publish {@link Context.Key#readOnly()}:
+     *
+     * <pre>{@code
+     * private static final Context.Key<String> TENANT_KEY = Context.key("tenant");
+     * public static final Context.ReadKey<String> TENANT = TENANT_KEY.readOnly();
+     *
+     * context.attributes().put(TENANT_KEY, tenant);                 // the owner
+     * String tenant = context.attributes().get(TenantPlugin.TENANT); // anyone
+     * }</pre>
+     *
+     * <p>Copying another context into the attributes throws {@link UnsupportedOperationException}, so that a
+     * value cannot be put there without its key. Copying the attributes out is fine. Store immutable values:
+     * whoever can read a mutable one can change it.
+     */
     Context attributes();
 
     /**

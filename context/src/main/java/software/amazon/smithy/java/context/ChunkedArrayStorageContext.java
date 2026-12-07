@@ -20,6 +20,29 @@ final class ChunkedArrayStorageContext implements Context {
 
     private Object[][] chunks = new Object[4][];
     private int numChunks;
+    // True if this context refuses to be the target of copyTo. Not consulted by get or put.
+    private final boolean guarded;
+
+    ChunkedArrayStorageContext() {
+        this(false);
+    }
+
+    ChunkedArrayStorageContext(boolean guarded) {
+        this.guarded = guarded;
+    }
+
+    /**
+     * Every copyTo calls this before it changes the target or copies a value.
+     */
+    static void checkCopyTarget(Context target) {
+        if (target instanceof UnmodifiableContext) {
+            throw new UnsupportedOperationException("Cannot copy to an unmodifiable context");
+        }
+        if (target instanceof ChunkedArrayStorageContext c && c.guarded) {
+            throw new UnsupportedOperationException(
+                    "Cannot copy into this context: it is written one key at a time, by code that holds the key");
+        }
+    }
 
     @Override
     @SuppressWarnings("unchecked")
@@ -70,9 +93,7 @@ final class ChunkedArrayStorageContext implements Context {
     @Override
     @SuppressWarnings("unchecked")
     public void copyTo(Context target) {
-        if (target instanceof UnmodifiableContext) {
-            throw new UnsupportedOperationException("Cannot copy to an unmodifiable context");
-        }
+        checkCopyTarget(target);
 
         ChunkedArrayStorageContext other = (ChunkedArrayStorageContext) target;
 

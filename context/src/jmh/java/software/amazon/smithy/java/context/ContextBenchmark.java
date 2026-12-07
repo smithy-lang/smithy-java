@@ -94,6 +94,29 @@ public class ContextBenchmark {
         bh.consume(context.get(KEYS[idx]));
     }
 
+    private static final Context.ReadKey<String> K1_READ_ONLY = K1.readOnly();
+
+    // Half are keys and half are their read-only keys, so the call site sees both kinds of ReadKey.
+    @SuppressWarnings("rawtypes")
+    private static final Context.ReadKey[] MIXED_READ_KEYS = new Context.ReadKey[KEYS.length];
+    static {
+        for (int i = 0; i < KEYS.length; i++) {
+            MIXED_READ_KEYS[i] = (i & 1) == 0 ? KEYS[i] : KEYS[i].readOnly();
+        }
+    }
+
+    @Benchmark
+    public void getFirstKeyReadOnly(Blackhole bh) {
+        bh.consume(context.get(K1_READ_ONLY));
+    }
+
+    @Benchmark
+    @SuppressWarnings("unchecked")
+    public void getRandomMixedReadKey(Blackhole bh) {
+        int idx = ThreadLocalRandom.current().nextInt(MIXED_READ_KEYS.length);
+        bh.consume(context.get(MIXED_READ_KEYS[idx]));
+    }
+
     @Benchmark
     public void getFirstKey(Blackhole bh) {
         bh.consume(context.get(K1));

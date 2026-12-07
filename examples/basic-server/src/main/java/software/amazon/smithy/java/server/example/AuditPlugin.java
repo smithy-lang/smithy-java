@@ -61,8 +61,12 @@ public final class AuditPlugin implements ServerPlugin {
                 NextCall<I, O> next
         ) {
             O output = next.proceed(hook.input());
+            // What another plugin left in the request's attributes. This plugin can read it and cannot set it;
+            // it is absent on a server without the timing plugin.
+            Long started = hook.context().attributes().get(TimingPlugin.CALL_STARTED);
+            String after = started == null ? "" : " after " + (System.nanoTime() - started) / 1_000 + " us";
             System.out.println("audit " + settings.subject() + ": " + hook.operation().schema().id().getName() + " "
-                    + hook.input());
+                    + hook.input() + after);
             return output;
         }
     }

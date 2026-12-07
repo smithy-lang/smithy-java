@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 public class ContextTest {
@@ -332,5 +333,155 @@ public class ContextTest {
         assertThat(copy.get(SAD_SET), containsInAnyOrder("a", "b"));
         // happy set also copied the original values from ctx when the copy was made.
         assertThat(copy.get(HAPPY_SET), containsInAnyOrder("a", "b"));
+    }
+
+    // ---------------------------------------------------------------- read-only keys
+
+    static final Context.ReadKey<String> FOO_READ = FOO.readOnly();
+
+    @Test
+    public void readOnlyKeyReadsWhatTheKeyWrote() {
+        var chunked = Context.create().put(FOO, "a");
+        var overlay = Context.perCallOverlay(Context.unmodifiableView(chunked));
+        var view = Context.unmodifiableView(chunked);
+        var copy = Context.unmodifiableCopy(chunked);
+        var guarded = Context.createGuarded().put(FOO, "a");
+
+        for (Context context : new Context[] {chunked, overlay, view, copy, guarded}) {
+            assertThat(context.get(FOO_READ), equalTo("a"));
+            assertThat(context.expect(FOO_READ), equalTo("a"));
+            assertThat(context.getOrDefault(FOO_READ, "z"), equalTo("a"));
+        }
+
+        overlay.put(FOO, "b");
+        assertThat(overlay.get(FOO_READ), equalTo("b"));
+        chunked.put(FOO, "c");
+        assertThat(chunked.get(FOO_READ), equalTo("c"));
+    }
+
+    @Test
+    public void readOnlyKeyOfAnAbsentValue() {
+        var context = Context.create();
+
+        assertThat(context.get(FOO_READ), nullValue());
+        assertThat(context.getOrDefault(FOO_READ, "z"), equalTo("z"));
+        var e = assertThrows(NullPointerException.class, () -> context.expect(FOO_READ));
+        assertThat(e.getMessage(), equalTo("Missing required context property: Foo"));
+    }
+
+    @Test
+    public void readOnlyKeyIsNotAKeyAndIsNamedLikeItsKey() {
+        Object readOnly = FOO_READ;
+
+        assertThat(readOnly, not(instanceOf(Context.Key.class)));
+        assertThrows(ClassCastException.class, () -> Context.create().put((Context.Key<String>) readOnly, "x"));
+        assertThat(FOO_READ.toString(), equalTo("Foo"));
+        assertThat(FOO.readOnly(), sameInstance(FOO_READ));
+    }
+
+    @Test
+    public void readOnlyKeysOfTwoKeysWithOneNameAreDistinct() {
+        Context.Key<String> other = Context.key("Foo");
+        var context = Context.create().put(FOO, "mine");
+
+        assertThat(context.get(other.readOnly()), nullValue());
+    }
+
+    @Test
+    public void aKeyIsAReadKey() {
+        Context.ReadKey<String> read = FOO;
+
+        assertThat(Context.create().put(FOO, "a").get(read), equalTo("a"));
+    }
+
+    @Test
+    public void nullKeysStillResolveToTheKeyOverloads() {
+        var context = Context.create();
+
+        assertThrows(NullPointerException.class, () -> context.get(null));
+        assertThrows(NullPointerException.class, () -> context.getOrDefault(null, "x"));
+        assertThrows(NullPointerException.class, () -> context.expect(null));
+    }
+
+    // ---------------------------------------------------------------- guarded contexts
+
+    private static final AtomicInteger COPIES = new AtomicInteger();
+    static final Context.Key<String> COUNTED = Context.key("Counted", value -> {
+        COPIES.incrementAndGet();
+        return value;
+    });
+
+    @Test
+    public void guardedContextRefusesEveryKindOfSourceAndIsLeftAsItWas() {
+        var chunked = Context.create().put(FOO, "old").put(BAR, 7).put(COUNTED, "c");
+        var overlay = Context.perCallOverlay(Context.unmodifiableView(chunked)).put(FOO, "overlaid");
+        var nested = Context.perCallOverlay(overlay).put(BAR, 8);
+        var sources = new Context[] {
+                chunked,
+                overlay,
+                nested,
+                Context.perCallOverlay(Context.empty()),
+                Context.perCallOverlay(Context.empty()).put(COUNTED, "only in the overlay"),
+                Context.unmodifiableView(chunked),
+                Context.unmodifiableCopy(chunked),
+                Context.unmodifiableView(overlay),
+                Context.empty(),
+                Context.create(),
+                Context.createGuarded().put(FOO, "other request")
+        };
+
+        for (Context source : sources) {
+            // A guarded context that has values, and one that nobody has written to yet.
+            for (boolean written : new boolean[] {true, false}) {
+                var guarded = Context.createGuarded();
+                if (written) {
+                    guarded.put(FOO, "owner");
+                }
+                int copiesBefore = COPIES.get();
+
+                assertThrows(UnsupportedOperationException.class, () -> source.copyTo(guarded));
+                assertThrows(UnsupportedOperationException.class,
+                        () -> source.copyTo(Context.unmodifiableView(guarded)));
+
+                assertThat(guarded.get(FOO), written ? equalTo("owner") : nullValue());
+                assertThat(guarded.get(BAR), nullValue());
+                assertThat(guarded.get(COUNTED), nullValue());
+                assertThat(COPIES.get(), is(copiesBefore));
+            }
+        }
+    }
+
+    @Test
+    public void guardedContextCannotBeRolledBackFromItsOwnSnapshot() {
+        var guarded = Context.createGuarded().put(FOO, "first");
+        var snapshot = Context.modifiableCopy(guarded);
+        guarded.put(FOO, "second");
+
+        assertThrows(UnsupportedOperationException.class, () -> snapshot.copyTo(guarded));
+        assertThrows(UnsupportedOperationException.class, () -> guarded.copyTo(guarded));
+        assertThat(guarded.get(FOO), equalTo("second"));
+    }
+
+    @Test
+    public void guardedContextIsWrittenWithAKeyAndCopiesOutLikeAnyOther() {
+        var guarded = Context.createGuarded();
+        guarded.put(FOO, "a");
+        guarded.putIfAbsent(BAR, 1);
+        assertThat(guarded.computeIfAbsent(BAZ, k -> true), is(true));
+
+        var copy = Context.modifiableCopy(guarded);
+        var merged = guarded.merge(Context.create().put(BAR, 2));
+        var frozen = Context.unmodifiableCopy(guarded);
+        var overlay = Context.perCallOverlay(guarded).put(FOO, "shadow");
+
+        assertThat(copy.get(FOO), equalTo("a"));
+        assertThat(merged.get(BAR), is(2));
+        assertThat(frozen.get(BAZ), is(true));
+        assertThat(overlay.get(FOO), equalTo("shadow"));
+        assertThat(guarded.get(FOO), equalTo("a"));
+
+        // The copies are ordinary contexts.
+        Context.create().put(FOO, "b").copyTo(copy);
+        assertThat(copy.get(FOO), equalTo("b"));
     }
 }

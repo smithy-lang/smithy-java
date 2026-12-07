@@ -39,6 +39,7 @@ final class UnmodifiableContext implements Context {
 
     @Override
     public void copyTo(Context target) {
+        ChunkedArrayStorageContext.checkCopyTarget(target);
         delegate.copyTo(target);
     }
 }

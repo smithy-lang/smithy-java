@@ -109,6 +109,39 @@ interceptors run in one order for the whole server, also after the handler: noth
 Everything below is decided when the server is built. A request reads the same flat arrays whatever was used to
 arrange them, and costs what it costs with the same interceptors registered in that order by hand.
 
+### Passing values between interceptors
+
+`RequestContext.attributes()` is a typed map for the request. An interceptor sets a value under a `Context.Key`,
+and a later interceptor or the handler gets it with the same key. A key is an object, not a name: only code that
+has the key object can use it, and two keys with one name are different keys.
+
+```java
+static final Context.Key<String> TRACE = Context.key("trace");
+
+hook.context().attributes().put(TRACE, traceId);          // in one interceptor
+String traceId = context.attributes().get(TRACE);         // in another, or in the handler
+```
+
+To publish a value that others may read and must not set, keep the key private and give out its read-only key.
+There is no method that takes a `ReadKey` and writes, so this is checked by the compiler. A read through it is
+the same read after one more field load.
+
+```java
+public final class TenantPlugin implements ServerPlugin {
+    private static final Context.Key<String> TENANT_KEY = Context.key("tenant");
+    public static final Context.ReadKey<String> TENANT = TENANT_KEY.readOnly();
+    ...
+    hook.context().attributes().put(TENANT_KEY, tenant);
+}
+
+String tenant = context.attributes().get(TenantPlugin.TENANT);   // any other plugin, or the handler
+```
+
+The attributes of a request are written one key at a time: copying another context into them
+(`other.copyTo(context.attributes())`) throws `UnsupportedOperationException`, because a copy would set values
+without their keys. Copying them out (`Context.modifiableCopy(context.attributes())`) works. Store immutable
+values: whoever can read a mutable value can change it.
+
 ### Scope
 
 A scope chooses the operations an interceptor runs for. `InterceptorScope` sees the operation; `OperationScope`

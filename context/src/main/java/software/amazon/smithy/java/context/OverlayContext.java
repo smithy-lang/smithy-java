@@ -66,9 +66,7 @@ final class OverlayContext implements Context {
 
     @Override
     public void copyTo(Context target) {
-        if (target instanceof UnmodifiableContext) {
-            throw new UnsupportedOperationException("Cannot copy to an unmodifiable context");
-        }
+        ChunkedArrayStorageContext.checkCopyTarget(target);
         // Flatten parent-then-overlay so the merged view (parent defaults, overlaid by per-call writes)
         // is reproduced in the target. Parent first, overlay second => overlay writes win, matching get().
         parent.copyTo(target);

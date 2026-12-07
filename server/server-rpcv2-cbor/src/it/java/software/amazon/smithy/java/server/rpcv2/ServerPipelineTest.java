@@ -1089,6 +1089,44 @@ class ServerPipelineTest {
                 .isInstanceOf(UnsupportedOperationException.class);
     }
 
+    @Test
+    void aValueInTheAttributesIsSetOnlyWithItsKey() {
+        var key = Context.<String>key("owner-attribute");
+        var readOnly = key.readOnly();
+        var seen = new ArrayList<String>();
+        var refused = new ArrayList<Throwable>();
+        var recorder = new Recorder();
+        var pipeline = pipeline(service((input, context) -> {
+            var attributes = context.attributes();
+            // Nobody has written to the attributes yet: a context from elsewhere cannot be copied in.
+            try {
+                Context.create().put(key, "replayed").copyTo(attributes);
+            } catch (UnsupportedOperationException e) {
+                refused.add(e);
+            }
+            attributes.put(key, "first");
+            // A reader has the read-only key and the attributes, and tries to put an older value back.
+            var snapshot = Context.modifiableCopy(attributes);
+            attributes.put(key, "second");
+            try {
+                snapshot.copyTo(attributes);
+            } catch (UnsupportedOperationException e) {
+                refused.add(e);
+            }
+            seen.add(attributes.get(readOnly));
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()), b -> b.interceptors(recorder));
+        InProcessExchange.call(pipeline, scalars("x"));
+
+        assertThat(refused).hasSize(2);
+        assertThat(seen).containsExactly("second");
+        // The completion snapshot is still a copy of the attributes, readable with either key, and copies out.
+        var completed = recorder.completion.context().attributes();
+        assertThat(completed.get(readOnly)).isEqualTo("second");
+        assertThat(completed.get(key)).isEqualTo("second");
+        assertThat(Context.modifiableCopy(completed).get(key)).isEqualTo("second");
+    }
+
     /** Replaces the body, reads it as an authenticator would, then scribbles on the bytes it supplied. */
     private static ServerInterceptor replaceThenScribble(byte[] supplied, DataStream body, List<ByteBuffer> seen) {
         return new ServerInterceptor() {
