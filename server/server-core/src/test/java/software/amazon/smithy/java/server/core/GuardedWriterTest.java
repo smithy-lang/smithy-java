@@ -587,6 +587,7 @@ class GuardedWriterTest {
         writer.addLevel((String) null, 1, null);
         writer.addProperty((String) null, untouchable);
         writer.addProperty((PropertyKey) null, untouchable);
+        assertThat(writer.newChild((MetricsGroup) null)).isSameAs(MetricsRecord.disabled());
         assertThat(writer.startTimer((String) null)).isSameAs(MetricsTimer.none());
         assertThat(writer.startTimer((TimeKey) null)).isSameAs(MetricsTimer.none());
         assertThat(writer.newChild()).isSameAs(MetricsRecord.disabled());
@@ -1626,5 +1627,51 @@ class GuardedWriterTest {
             pool.shutdownNow();
         }
         assertThat(reports).isEmpty();
+    }
+
+    @Test
+    void closingAWriterOnLoanWaitsForNothing() throws Exception {
+        var unit = new Unit();
+        var writer = loaned(unit);
+        unit.entered = new CountDownLatch(1);
+        unit.release = new CountDownLatch(1);
+        // Another thread is inside the unit, and so holds the guard's monitor.
+        var inside = new Thread(() -> writer.addCount("Items", 1));
+        inside.start();
+        assertThat(unit.entered.await(10, TimeUnit.SECONDS)).isTrue();
+        try {
+            var closer = new Thread(writer::close);
+            closer.start();
+            closer.join(TimeUnit.SECONDS.toMillis(10));
+            // The close of a writer that is not the caller's to close does nothing, and takes no monitor to do it.
+            assertThat(closer.isAlive()).isFalse();
+        } finally {
+            unit.release.countDown();
+        }
+        inside.join();
+        assertThat(unit.closes).hasValue(0);
+        assertThat(writer.isEnded()).isFalse();
+    }
+
+    @Test
+    void aFamilyOfManyChildrenClosesEveryOneOfThem() {
+        var unit = new Unit();
+        var writer = request(unit, Duration.ZERO);
+        var children = new ArrayList<MetricsWriter>();
+        for (int i = 0; i < 40; i++) {
+            children.add(i % 3 == 0 ? writer.newChild(MetricsGroup.of("Group")) : writer.newChild());
+        }
+        // Some are closed by the application, in no particular order; the rest are left to the server.
+        for (int i = 0; i < 40; i += 4) {
+            children.get(i).close();
+        }
+        writer.end();
+        assertClosedOnce(unit);
+        assertThat(unit.children).hasSize(40).allSatisfy(GuardedWriterTest::assertClosedOnce);
+        assertThat(unit.calls).contains("property Incomplete true String");
+        for (MetricsWriter child : children) {
+            child.close();
+        }
+        assertThat(unit.children).allSatisfy(GuardedWriterTest::assertClosedOnce);
     }
 }

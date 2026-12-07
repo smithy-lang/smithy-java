@@ -23,6 +23,27 @@ final class MetricsSinks implements MetricsSink {
     /** At most one warning in this many nanoseconds says that a record was delivered with a child open. */
     private static final long WARN_EVERY_NANOS = 10_000_000_000L;
 
+    /** Where it is said that a record was delivered with a child open. Replaced in tests. */
+    interface Warning {
+        /**
+         * @param unclosed how many children of the record were open
+         * @param others how many more such records there have been since the last warning
+         * @param site where one of the children was made, or null if that is not being traced
+         */
+        void warn(int unclosed, long others, Throwable site);
+    }
+
+    static final Warning LOGGING = (unclosed, others, site) -> LOGGER.warn(
+            "A request's metrics were delivered with {} child writer(s) still open, and so were those of {} other "
+                    + "request(s) since the last warning: a writer from MetricsWriter.newChild() was not closed "
+                    + "within the grace period after the request ended. Use newUnitOfWork() for work that goes on "
+                    + "after the request. Run with -Dsmithy.java.metrics.traceChildren=true to see where the "
+                    + "child was made.",
+            unclosed,
+            others,
+            site);
+    static volatile Warning warning = LOGGING;
+
     private final MetricsSink[] sinks;
     /** When the last warning about an incomplete record was given, and how many have been passed over since. */
     private final AtomicLong lastWarning = new AtomicLong(System.nanoTime() - WARN_EVERY_NANOS);
@@ -64,15 +85,7 @@ final class MetricsSinks implements MetricsSink {
                 return;
             }
             var sites = record.unclosedChildSites();
-            LOGGER.warn(
-                    "A request's metrics were delivered with {} child writer(s) still open, {} other record(s) "
-                            + "since the last warning: a writer from MetricsWriter.newChild() was not closed within "
-                            + "the grace period after the request ended. Use newUnitOfWork() for work that goes on "
-                            + "after the request. Run with -Dsmithy.java.metrics.traceChildren=true to see where "
-                            + "the child was made.",
-                    record.unclosedChildren(),
-                    unreported.getAndSet(0),
-                    sites.isEmpty() ? null : sites.get(0));
+            warning.warn(record.unclosedChildren(), unreported.getAndSet(0), sites.isEmpty() ? null : sites.get(0));
         } catch (Throwable t) {
             // Saying it must not cost the record its delivery.
         }

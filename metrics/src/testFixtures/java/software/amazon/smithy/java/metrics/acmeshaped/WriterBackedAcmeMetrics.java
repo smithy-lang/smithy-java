@@ -155,20 +155,46 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
         } finally {
             // Out of the monitor, and whether or not the call threw: a close that came during the call is owed.
             if (owed != null) {
-                for (MetricsWriter ended : owed) {
-                    try {
-                        ended.close();
-                    } catch (Throwable t) {
-                        if (failure == null) {
-                            throw t;
-                        }
-                        // What the call threw is what the caller is told; the close's failure goes with it,
-                        // unless it is the very same exception, which cannot be added to itself.
-                        if (failure != t) {
-                            failure.addSuppressed(t);
-                        }
+                closeOwed(owed, failure);
+            }
+        }
+    }
+
+    /**
+     * Closes every writer that is owed a close, whatever the others do.
+     *
+     * @param failure what the call threw, or null. It is what the caller is told; what a close throws goes with
+     *        it. If the call threw nothing, the first close that fails is thrown from here and the later ones go
+     *        with that.
+     */
+    private static void closeOwed(List<MetricsWriter> owed, Throwable failure) {
+        RuntimeException first = null;
+        Error firstError = null;
+        for (MetricsWriter ended : owed) {
+            try {
+                ended.close();
+            } catch (Throwable t) {
+                Throwable told = failure != null ? failure : first != null ? first : firstError;
+                if (told == null) {
+                    if (t instanceof RuntimeException e) {
+                        first = e;
+                    } else if (t instanceof Error e) {
+                        firstError = e;
+                    } else {
+                        first = new IllegalStateException(t);
                     }
+                } else if (told != t) {
+                    // The very same exception cannot be added to itself.
+                    told.addSuppressed(t);
                 }
+            }
+        }
+        if (failure == null) {
+            if (first != null) {
+                throw first;
+            }
+            if (firstError != null) {
+                throw firstError;
             }
         }
     }

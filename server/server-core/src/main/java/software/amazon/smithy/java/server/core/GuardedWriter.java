@@ -90,8 +90,6 @@ final class GuardedWriter implements MetricsWriter {
     private static final int NESTED = 2;
 
     // Bits of {@link #flags}.
-    /** {@link #close()} ends the unit: a child's or an independent unit's guard, not a request's. */
-    private static final int OWNED = 1;
     /** The guard belongs to the family of another: its close is counted there. */
     private static final int CHILD = 2;
     /** The end came while the unit was busy: the call under way sees to the close when it has returned. */
@@ -132,15 +130,21 @@ final class GuardedWriter implements MetricsWriter {
      * anything about it is looked at, without taking the monitor.
      */
     private volatile boolean ended;
+    /**
+     * Whether {@link #close()} ends the unit: true for a child and for a unit of work of its own, false for a
+     * request's, which is on loan. Final, so that the close of a writer on loan looks at nothing else.
+     */
+    private final boolean owned;
 
     // Guarded by the monitor.
     /** The unit is inside a call. */
     private boolean busy;
-    /** {@link #OWNED} and the rest. */
+    /** {@link #CHILD} and the rest. */
     private byte flags;
 
-    private GuardedWriter(MetricsWriter unit, int flags, Object link) {
+    private GuardedWriter(MetricsWriter unit, boolean owned, int flags, Object link) {
         this.unit = unit;
+        this.owned = owned;
         this.flags = (byte) flags;
         this.link = link;
     }
@@ -153,17 +157,17 @@ final class GuardedWriter implements MetricsWriter {
      * @return the guard, or null if the unit cannot be used or records nothing, in which case it has been closed
      */
     static GuardedWriter adopt(MetricsWriter unit, boolean owned) {
-        return adopt(unit, owned ? OWNED : 0, Settings.NONE);
+        return adopt(unit, owned, 0, Settings.NONE);
     }
 
     static GuardedWriter adopt(MetricsWriter unit, boolean owned, Settings settings) {
-        return adopt(unit, owned ? OWNED : 0, settings);
+        return adopt(unit, owned, 0, settings);
     }
 
-    private static GuardedWriter adopt(MetricsWriter unit, int flags, Object link) {
+    private static GuardedWriter adopt(MetricsWriter unit, boolean owned, int flags, Object link) {
         try {
             if (unit.isEnabled()) {
-                return new GuardedWriter(unit, flags, link);
+                return new GuardedWriter(unit, owned, flags, link);
             }
         } catch (Throwable t) {
             // isEnabled() threw, or the guard could not be allocated: the unit is closed below either way.
@@ -297,17 +301,10 @@ final class GuardedWriter implements MetricsWriter {
      * is closed when the last of them is, or at the deadline.
      */
     void end() {
-        end(true);
-    }
-
-    /**
-     * @param owner whether this is the owner's close. The application's is one only for a guard that is its own.
-     */
-    private void end(boolean owner) {
         Object link;
         boolean child;
         synchronized (this) {
-            if (ended || (!owner && (flags & OWNED) == 0)) {
+            if (ended) {
                 return;
             }
             // Nothing more is admitted.
@@ -377,7 +374,7 @@ final class GuardedWriter implements MetricsWriter {
         /** Child guards whose unit has not been closed, and children that are being made. */
         private int pending;
         /** The child guards that have not ended. Null once the family has been ended by its deadline. */
-        private List<GuardedWriter> open = new ArrayList<>(2);
+        private ArrayList<GuardedWriter> open = new ArrayList<>(2);
         /** The root has ended and its unit is quiet. */
         private boolean ownerEnded;
         /** Somebody has taken it on to close the root's unit. Set once. */
@@ -394,6 +391,9 @@ final class GuardedWriter implements MetricsWriter {
             if (finished) {
                 return false;
             }
+            // Room for the guard is made now, where a failure costs nothing: when the child exists, keeping it
+            // must not need memory.
+            open.ensureCapacity(pending + 1);
             pending++;
             return true;
         }
@@ -1026,6 +1026,10 @@ final class GuardedWriter implements MetricsWriter {
 
     @Override
     public MetricsWriter newChild(MetricsGroup group) {
+        // A writer that has ended looks at none of its arguments.
+        if (ended) {
+            return MetricsRecord.disabled();
+        }
         return child(Objects.requireNonNull(group, "group"));
     }
 
@@ -1068,12 +1072,20 @@ final class GuardedWriter implements MetricsWriter {
             return MetricsRecord.disabled();
         }
         // The child is ours from here: closed now if it cannot be used, otherwise when its creator closes it.
-        GuardedWriter guard = child == null ? null : adopt(child, OWNED | CHILD, family);
+        GuardedWriter guard = child == null ? null : adopt(child, true, CHILD, family);
         if (guard == null) {
             family.release(null);
             return MetricsRecord.disabled();
         }
-        if (!family.publish(guard)) {
+        // From here the guard has the child's place in the family, and gives it back when its unit is closed.
+        boolean published;
+        try {
+            published = family.publish(guard);
+        } catch (Throwable t) {
+            published = false;
+            warn("A child of {} could not be kept; it is closed and records nothing", unit, t);
+        }
+        if (!published) {
             // The deadline came while the child was being made. Ending it closes its unit and releases it.
             guard.end();
             return MetricsRecord.disabled();
@@ -1107,15 +1119,15 @@ final class GuardedWriter implements MetricsWriter {
             warn("The factory of {} returned null for a unit of work", unit, null);
             return MetricsRecord.disabled();
         }
-        GuardedWriter guard = adopt(opened, OWNED, settings);
+        GuardedWriter guard = adopt(opened, true, 0, settings);
         return guard != null ? guard : MetricsRecord.disabled();
     }
 
     /** Ends a child or a unit of work of its own. On a request's unit, which is on loan, does nothing. */
     @Override
     public void close() {
-        if (!ended) {
-            end(false);
+        if (owned) {
+            end();
         }
     }
 

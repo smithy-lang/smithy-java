@@ -503,7 +503,6 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public MetricsWriter newChild(MetricsGroup group) {
-        Objects.requireNonNull(group, "group");
         return sink == null ? this : child(group, null);
     }
 
@@ -530,9 +529,11 @@ public final class MetricsRecord implements MetricsWriter {
      */
     MetricsWriter child(MetricsGroup group, MetricsChild from) {
         synchronized (this) {
+            // A writer that has ended looks at none of its arguments.
             if (from == null ? state != OPEN : from.closed || state == DELIVERED) {
                 return DISABLED;
             }
+            Objects.requireNonNull(group, "group");
             Parts parts = this.parts;
             if (parts == null) {
                 this.parts = parts = new Parts(this);
@@ -798,6 +799,8 @@ public final class MetricsRecord implements MetricsWriter {
             unclosed = open;
             if (sites != null) {
                 unclosedSites = List.copyOf(sites.values());
+                // The children are not held on to for the sake of where they were made.
+                sites = null;
             }
         }
 

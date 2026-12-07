@@ -276,6 +276,19 @@ class MetricsChildrenTest {
         nullName.put(null, "1");
         assertThatThrownBy(() -> MetricsGroup.of("G", nullName)).isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> MetricsRecord.open(sink).newChild(null)).isInstanceOf(NullPointerException.class);
+        var record = MetricsRecord.open(sink);
+        MetricsWriter open = record.newChild();
+        assertThatThrownBy(() -> open.newChild(null)).isInstanceOf(NullPointerException.class);
+        // A writer that has ended looks at none of its arguments, a group included.
+        MetricsWriter closed = record.newChild();
+        closed.close();
+        assertThat(closed.newChild(null)).isSameAs(MetricsWriter.disabled());
+        record.close();
+        assertThat(record.newChild(null)).isSameAs(MetricsWriter.disabled());
+        open.close();
+        assertThat(open.newChild(null)).isSameAs(MetricsWriter.disabled());
+        assertThat(record.newChild(null)).isSameAs(MetricsWriter.disabled());
+        assertThat(MetricsWriter.disabled().newChild(null)).isSameAs(MetricsWriter.disabled());
     }
 
     // ---- when the record is delivered
@@ -484,10 +497,12 @@ class MetricsChildrenTest {
     void theLastCloseRacingTheDeadlineDeliversTheRecordExactlyOnce() throws Exception {
         var layout = grace(Duration.ofMillis(1));
         int complete = 0;
+        var deliveries = new AtomicInteger();
         for (int round = 0; round < 2_000; round++) {
             var count = new AtomicInteger();
             var done = new CountDownLatch(1);
             var record = layout.open(r -> {
+                deliveries.incrementAndGet();
                 count.incrementAndGet();
                 done.countDown();
             });
@@ -508,6 +523,59 @@ class MetricsChildrenTest {
         }
         // Both outcomes happen: the race is real.
         assertThat(complete).isBetween(1, 1_999);
+        // Every close and every deadline has long finished by now: one delivery for each record, no more.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (MetricsRecord.waiting() != 0 && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        Thread.sleep(100);
+        assertThat(deliveries).hasValue(2_000);
+    }
+
+    @Test
+    void aDeadlineFreezesTheRecordUnderChildrenThatAreStillWriting() throws Exception {
+        var layout = grace(Duration.ofMillis(2));
+        for (int round = 0; round < 50; round++) {
+            var atDelivery = new AtomicReference<Double>();
+            var delivered = new CountDownLatch(1);
+            var calls = new AtomicInteger();
+            var record = layout.open(r -> {
+                calls.incrementAndGet();
+                atDelivery.set(r.count(ITEMS) + sum(r.metrics(PAYMENTS)));
+                delivered.countDown();
+            });
+            MetricsWriter plain = record.newChild();
+            MetricsWriter grouped = record.newChild(PAYMENTS);
+            var writers = new ArrayList<Thread>();
+            for (MetricsWriter writer : List.of(plain, grouped)) {
+                // Each writes until the record has been delivered, and then some.
+                var thread = new Thread(() -> {
+                    while (delivered.getCount() != 0) {
+                        writer.addCount(ITEMS, 1);
+                    }
+                    for (int i = 0; i < 1_000; i++) {
+                        writer.addCount(ITEMS, 1);
+                    }
+                });
+                writers.add(thread);
+                thread.start();
+            }
+            layout.close(record);
+            assertThat(delivered.await(10, TimeUnit.SECONDS)).isTrue();
+            for (Thread writer : writers) {
+                writer.join();
+            }
+
+            // The timer froze it while both children were writing: what the sink saw is all there is.
+            assertThat(record.isComplete()).isFalse();
+            assertThat(record.unclosedChildren()).isEqualTo(2);
+            assertThat(record.count(ITEMS) + sum(record.metrics(PAYMENTS))).isEqualTo(atDelivery.get());
+            assertThat(atDelivery.get()).isGreaterThan(0);
+            plain.close();
+            grouped.close();
+            assertThat(record.unclosedChildren()).isEqualTo(2);
+            assertThat(calls).hasValue(1);
+        }
     }
 
     @Test
@@ -532,9 +600,9 @@ class MetricsChildrenTest {
             }
             started.await();
             record.close();
-            // The writers never close: the record is delivered under them, by the deadline's path with no wait.
             last.close();
             assertThat(snapshot.get()).isNull();
+            // The last children are closed while they are written to from other threads.
             plain.close();
             grouped.close();
             double atDelivery = snapshot.get();

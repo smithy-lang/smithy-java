@@ -75,10 +75,18 @@ public interface RequestContext {
      *
      * <p>The writer is on loan: the server ends the unit of work, after the response has been sent and
      * {@code readAfterExecution} has run, and calling {@code close()} on it does nothing. It may be written from
-     * any thread until then; later writes are dropped. For work that goes on after the response, such as a thread
-     * that outlives an event stream, take a unit of its own with {@code metrics().newChild()} while the request
-     * is running, and close it when the work is done. Nothing can keep the request's own unit open longer: not
-     * holding a reference to it, and not wrapping it in another metrics API.
+     * any thread until then; later writes are dropped.
+     *
+     * <p>A part of the request's work that is done elsewhere, or that ends at another time, takes a child:
+     * {@code metrics().newChild()}. What a child writes is the request's, and the request's metrics are reported
+     * when the request has ended and every child has been closed, so close each child you make. A child that
+     * is left open holds the request's metrics back for the server's grace period at the most
+     * ({@link ServerBuilder#metricsChildGrace}, five seconds unless set), after which they are reported as
+     * incomplete.
+     *
+     * <p>For work that goes on after the response, such as a thread that outlives an event stream, start a unit
+     * of work of its own with {@code metrics().newUnitOfWork()}, and close it when the work is done. It is
+     * reported on its own, and the request does not wait for it.
      *
      * <p>A writer cannot be read. With metrics sinks, what is underneath is a
      * {@link software.amazon.smithy.java.metrics.MetricsRecord}, which can:

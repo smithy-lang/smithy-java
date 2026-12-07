@@ -29,7 +29,7 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
         /** The records reported so far, in the order they were completed. */
         public final List<List<String>> reported = new CopyOnWriteArrayList<>();
         /** For each record of {@link #reported}, what its lines add up to. */
-        public final List<Map<String, Total>> totals = new CopyOnWriteArrayList<>();
+        public final List<Map<Key, Total>> totals = new CopyOnWriteArrayList<>();
         /** Every record started, reported or not, in the order they were started. */
         public final List<RecordingAcmeMetrics> started = new CopyOnWriteArrayList<>();
         /** How many contributors were closed, discards not counted. */
@@ -59,8 +59,8 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
     /** One record, shared by its contributors. */
     private static final class Report {
         final List<String> lines = new ArrayList<>();
-        /** From {@code "[group] kind name"} to its total, in the order first written. */
-        final Map<String, Total> totals = new LinkedHashMap<>();
+        /** What the lines add up to, in the order first written. */
+        final Map<Key, Total> totals = new LinkedHashMap<>();
         int open;
         boolean discarded;
     }
@@ -117,7 +117,7 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
             }
             report.lines.add(group.equals(AcmeGroup.DEFAULT_GROUP) ? line : "[" + group.name() + "] " + line);
             if (kind != null) {
-                String key = key(group, kind, name);
+                Key key = new Key(group, kind, name);
                 Total total = report.totals.get(key);
                 report.totals.put(key,
                         text != null || total == null
@@ -127,12 +127,16 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
         }
     }
 
-    /** The key of a total: the group, the kind ({@code count}, {@code time}, {@code level}, {@code property}) and the name. */
-    public static String key(AcmeGroup group, String kind, String name) {
-        String prefix = group.equals(AcmeGroup.DEFAULT_GROUP)
-                ? ""
-                : "[" + group.name() + (group.attributes().isEmpty() ? "" : " " + group.attributes()) + "] ";
-        return prefix + kind + " " + name;
+    /**
+     * What a total is of.
+     *
+     * @param kind {@code count}, {@code time}, {@code level} or {@code property}
+     */
+    public record Key(AcmeGroup group, String kind, String name) {
+        /** A key in the default group. */
+        public Key(String kind, String name) {
+            this(AcmeGroup.DEFAULT_GROUP, kind, name);
+        }
     }
 
     @Override

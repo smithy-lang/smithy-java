@@ -6,7 +6,6 @@
 package software.amazon.smithy.java.metrics;
 
 import java.time.Duration;
-import java.util.Objects;
 
 /**
  * A child of a {@link MetricsRecord}: another writer for the same record, with a close of its own. What it writes
@@ -192,7 +191,7 @@ final class MetricsChild implements MetricsWriter {
 
     @Override
     public MetricsWriter newChild(MetricsGroup group) {
-        return record.child(Objects.requireNonNull(group, "group"), this);
+        return record.child(group, this);
     }
 
     @Override

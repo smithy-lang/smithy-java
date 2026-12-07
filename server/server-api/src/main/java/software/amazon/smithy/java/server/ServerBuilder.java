@@ -279,8 +279,9 @@ public final class ServerBuilder {
     /**
      * Adds a sink for metrics. Every request then has a {@link software.amazon.smithy.java.metrics.MetricsRecord},
      * reachable through {@link RequestContext#metrics()}, which the server and the application write to and which
-     * is handed to each sink when the request ends. Records the application makes with {@code newChild()} go to
-     * the same sinks. Access logs, metrics and tracing are built on this.
+     * is handed to each sink when the request has ended and every child the application made of it with
+     * {@code newChild()} has been closed (see {@link #metricsChildGrace}). Records the application starts with
+     * {@code newUnitOfWork()} go to the same sinks. Access logs, metrics and tracing are built on this.
      *
      * <p>Without a sink, and without a {@link #metricsFactory metrics factory}, nothing is measured or recorded.
      */

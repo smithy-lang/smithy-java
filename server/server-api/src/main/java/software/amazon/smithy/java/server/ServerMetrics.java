@@ -22,8 +22,8 @@ import software.amazon.smithy.java.metrics.TimeKey;
  * <p>In a record, a property an application writes under one of them is overwritten when the request ends, a
  * count or a time adds to the server's, and a count in another unit than the server's is refused with an
  * {@code IllegalArgumentException}. {@link #REQUEST_ID} is written when the request starts and {@link #SERVICE},
- * {@link #OPERATION} and {@link #PROTOCOL} once it is routed, so that a child record delivered while the request
- * runs can be matched to it through {@code record.root()}. Everything else is written when the exchange has
+ * {@link #OPERATION} and {@link #PROTOCOL} once it is routed, so that a record the application started with
+ * {@code newUnitOfWork()}, delivered while the request runs, can be matched to it through {@code record.root()}. Everything else is written when the exchange has
  * ended.
  *
  * <p>To a factory's writer the server writes each of them once, all when the request is over, after whatever the
