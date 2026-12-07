@@ -1642,9 +1642,13 @@ class GuardedWriterTest {
         try {
             var closer = new Thread(writer::close);
             closer.start();
-            closer.join(TimeUnit.SECONDS.toMillis(10));
-            // The close of a writer that is not the caller's to close does nothing, and takes no monitor to do it.
+            // Well inside the time the other thread stays in the unit.
+            closer.join(TimeUnit.SECONDS.toMillis(3));
+            // The close of a writer that is not the caller's to close does nothing, and takes no monitor to do
+            // it: it has returned while the other thread is still inside the unit, holding the monitor.
             assertThat(closer.isAlive()).isFalse();
+            assertThat(unit.inside).hasValue(1);
+            assertThat(inside.isAlive()).isTrue();
         } finally {
             unit.release.countDown();
         }

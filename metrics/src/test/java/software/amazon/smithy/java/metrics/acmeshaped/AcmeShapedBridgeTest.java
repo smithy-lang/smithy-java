@@ -1244,6 +1244,7 @@ class AcmeShapedBridgeTest {
         final List<String> closed = new ArrayList<>();
         final Map<String, RuntimeException> failures = new HashMap<>();
         Runnable inside = () -> {};
+        Runnable whileMakingAChild = () -> {};
         private final String name;
         private final ClosesBadly root;
         private int children;
@@ -1274,6 +1275,7 @@ class AcmeShapedBridgeTest {
 
         @Override
         public MetricsWriter newChild() {
+            root.whileMakingAChild.run();
             return new ClosesBadly(root, "child " + ++root.children);
         }
 
@@ -1342,6 +1344,29 @@ class AcmeShapedBridgeTest {
         assertThatThrownBy(() -> acme.addCount("Items", 1, AcmeUnit.ONE)).isSameAs(callFailure);
         assertThat(callFailure.getSuppressed()).containsExactly(fourthFailure);
         assertThat(writer.closed).containsExactly("child 1", "child 2", "child 3", "child 4", "child 5");
+    }
+
+    @Test
+    void aChildThatWasMadeBeforeAnOwedCloseFailedIsClosedAndNotLost() {
+        var writer = new ClosesBadly();
+        AcmeMetrics acme = WriterBackedAcmeMetrics.factory(() -> writer).newMetrics();
+        AcmeMetrics first = acme.newMetrics();
+        AcmeMetrics second = acme.newMetrics();
+        var failure = new IllegalStateException("first");
+        writer.failures.put("child 1", failure);
+        // While it makes the third child, the writer closes the first two. The first of those closes fails,
+        // after the third child exists and before anybody has it.
+        writer.whileMakingAChild = () -> {
+            first.close();
+            second.close();
+        };
+        assertThatThrownBy(acme::newMetrics).isSameAs(failure);
+        writer.whileMakingAChild = () -> {};
+
+        // Every owed close was made, and the child that was never handed out was closed too, once.
+        assertThat(writer.closed).containsExactly("child 1", "child 2", "child 3");
+        acme.close();
+        assertThat(writer.closed).containsExactly("child 1", "child 2", "child 3", "root");
     }
 
     private static void awaitBlocked(Thread thread) throws InterruptedException {

@@ -1442,18 +1442,29 @@ class ServerMetricsTest {
             part.addCount("Events", 1);
         }
         assertThat(records).hasSize(1);
+        // And a child that is still open when the stream ends.
+        var held = metrics.newChild();
         body.feed(new byte[0]);
         request.join();
 
+        // The response is over and the server has closed the record, which waits for the child: nothing was
+        // delivered, and nothing was given up on.
         assertThat(exchange.written).hasSize(3);
+        assertThat(exchange.events).containsExactly("respond", "stream-ended", "terminate:true");
+        assertThat(records).hasSize(1);
+        assertThat(metrics.isOpen()).isFalse();
+        held.addCount("Events", 1);
+        held.close();
         assertThat(exchange.events).containsExactly("respond", "stream-ended", "terminate:true", "delivered");
         assertThat(records).hasSize(2);
+        assertThat(records.get(1).isComplete()).isTrue();
+        assertThat(records.get(1).property(ServerMetrics.ABANDONED)).isNull();
         var record = records.get(1);
         assertThat(record.isOpen()).isFalse();
         assertComplete(record);
         assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
         assertThat(record.find(Metric.Count.class, "Events"))
-                .isEqualTo(new Metric.Count("Events", 4, 4, MetricUnit.ONE));
+                .isEqualTo(new Metric.Count("Events", 5, 5, MetricUnit.ONE));
         assertThat(record.property("Completion")).isEqualTo("seen");
         // A streamed body has no size to report.
         assertThat(record.find(ServerMetrics.RESPONSE_BODY_BYTES)).isNull();
@@ -1462,7 +1473,7 @@ class ServerMetricsTest {
 
         // A thread that outlived the response: its write is dropped, and nothing fails.
         metrics.addCount("Events", 1);
-        assertThat(record.count("Events")).isEqualTo(4);
+        assertThat(record.count("Events")).isEqualTo(5);
     }
 
     @Test

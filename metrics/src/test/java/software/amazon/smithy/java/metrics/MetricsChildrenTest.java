@@ -19,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -547,9 +548,12 @@ class MetricsChildrenTest {
             MetricsWriter plain = record.newChild();
             MetricsWriter grouped = record.newChild(PAYMENTS);
             var writers = new ArrayList<Thread>();
+            var written = new CountDownLatch(2);
             for (MetricsWriter writer : List.of(plain, grouped)) {
                 // Each writes until the record has been delivered, and then some.
                 var thread = new Thread(() -> {
+                    writer.addCount(ITEMS, 1);
+                    written.countDown();
                     while (delivered.getCount() != 0) {
                         writer.addCount(ITEMS, 1);
                     }
@@ -560,11 +564,16 @@ class MetricsChildrenTest {
                 writers.add(thread);
                 thread.start();
             }
+            // Both are writing before the grace period starts.
+            assertThat(written.await(10, TimeUnit.SECONDS)).isTrue();
             layout.close(record);
-            assertThat(delivered.await(10, TimeUnit.SECONDS)).isTrue();
+            boolean wasDelivered = delivered.await(10, TimeUnit.SECONDS);
+            // Let the writers go whatever happened, so that a failure here leaves no thread spinning.
+            delivered.countDown();
             for (Thread writer : writers) {
                 writer.join();
             }
+            assertThat(wasDelivered).isTrue();
 
             // The timer froze it while both children were writing: what the sink saw is all there is.
             assertThat(record.isComplete()).isFalse();
@@ -575,6 +584,77 @@ class MetricsChildrenTest {
             grouped.close();
             assertThat(record.unclosedChildren()).isEqualTo(2);
             assertThat(calls).hasValue(1);
+        }
+    }
+
+    /** A timer that runs nothing by itself: the test runs the deadline when it chooses to. */
+    private static final class HeldTimer extends ScheduledThreadPoolExecutor {
+        final List<Runnable> deadlines = new CopyOnWriteArrayList<>();
+
+        HeldTimer() {
+            super(1);
+        }
+
+        @Override
+        public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            deadlines.add(command);
+            // Far away: cancelling it is all that ever happens to it.
+            return super.schedule(() -> {}, 1, TimeUnit.DAYS);
+        }
+    }
+
+    @Test
+    void aCloseAndADeadlineInEitherOrderOrAtOnceDeliverOnce() throws Exception {
+        var timer = new HeldTimer();
+        MetricsRecord.timer(timer);
+        // The delivery is made by the thread that runs the deadline, so that it is over when that returns.
+        MetricsRecord.starter = Runnable::run;
+        try {
+            for (int round = 0; round < 3_000; round++) {
+                var count = new AtomicInteger();
+                var record = MetricsRecord.open(r -> count.incrementAndGet());
+                MetricsWriter child = round % 2 == 0 ? record.newChild() : record.newChild(PAYMENTS);
+                child.addCount(ITEMS, 1);
+                record.close();
+                Runnable deadline = timer.deadlines.get(round);
+                switch (round % 3) {
+                    case 0 -> {
+                        // The deadline, and then the close.
+                        deadline.run();
+                        assertThat(count).hasValue(1);
+                        assertThat(record.isComplete()).isFalse();
+                        child.close();
+                    }
+                    case 1 -> {
+                        // The close, and then a deadline that was already on its way.
+                        child.close();
+                        assertThat(count).hasValue(1);
+                        assertThat(record.isComplete()).isTrue();
+                        deadline.run();
+                    }
+                    default -> {
+                        // Both at once, and both finished before anything is counted.
+                        var barrier = new CyclicBarrier(2);
+                        var expiry = new Thread(() -> {
+                            try {
+                                barrier.await();
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                            deadline.run();
+                        });
+                        expiry.start();
+                        barrier.await();
+                        child.close();
+                        expiry.join();
+                    }
+                }
+                assertThat(count).hasValue(1);
+                assertThat(record.unclosedChildren()).isBetween(0, 1);
+                assertThat(record.count(ITEMS) + sum(record.metrics(PAYMENTS))).isEqualTo(1);
+            }
+        } finally {
+            timer.shutdownNow();
         }
     }
 

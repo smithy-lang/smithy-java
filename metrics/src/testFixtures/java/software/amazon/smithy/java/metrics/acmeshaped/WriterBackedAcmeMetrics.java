@@ -220,8 +220,23 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
         // In Acme this is another contributor to the same record, with a close of its own: a child.
         MetricsGroup ours = group.toMetricsGroup();
         MetricsWriter[] child = new MetricsWriter[1];
-        write(writer -> child[0] = ours.isDefault() ? writer.newChild() : writer.newChild(ours));
-        return new WriterBackedAcmeMetrics(shared, child[0], true);
+        try {
+            write(writer -> child[0] = ours.isDefault() ? writer.newChild() : writer.newChild(ours));
+            return new WriterBackedAcmeMetrics(shared, child[0], true);
+        } catch (Throwable t) {
+            // The child may exist all the same: the writer made it, and then a close that was owed to the
+            // call failed. Nobody else knows of it, so it is closed here.
+            if (child[0] != null) {
+                try {
+                    child[0].close();
+                } catch (Throwable failure) {
+                    if (failure != t) {
+                        t.addSuppressed(failure);
+                    }
+                }
+            }
+            throw t;
+        }
     }
 
     @Override

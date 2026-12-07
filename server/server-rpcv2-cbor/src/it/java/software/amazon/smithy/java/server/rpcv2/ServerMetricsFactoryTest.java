@@ -1226,6 +1226,53 @@ class ServerMetricsFactoryTest {
     }
 
     @Test
+    void aRequestThatIsGivenUpOnWithAChildOpenIsMarkedAndStillWaitsForTheChild() {
+        var left = new AtomicReference<MetricsWriter>();
+        Service leaving = service((input, context) -> {
+            var child = context.metrics().newChild();
+            child.addCount(ITEMS, 1);
+            left.set(child);
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build());
+
+        // With sinks: the record is marked and closed by the server at once, and delivered when the child closes.
+        var records = new ArrayList<MetricsRecord>();
+        var pipeline = pipeline(leaving, b -> b.maxConcurrentRequests(1).addMetricsSink(records::add));
+        assertThatThrownBy(() -> pipeline.handle(failsAfterResponding())).hasMessage("broken exchange");
+        assertThat(records).isEmpty();
+        left.get().addCount(ITEMS, 2);
+        left.get().close();
+        assertThat(records).hasSize(1);
+        var record = records.get(0);
+        assertThat(record.property(ServerMetrics.ABANDONED)).isEqualTo("true");
+        assertThat(record.property(ServerMetrics.OUTCOME)).isNull();
+        assertThat(record.isComplete()).isTrue();
+        assertThat(record.count(ITEMS)).isEqualTo(3);
+        // The permit came back, and the next request is one record of its own.
+        left.set(null);
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+        left.get().close();
+        assertThat(records).hasSize(2);
+        assertThat(records.get(1).property(ServerMetrics.ABANDONED)).isNull();
+
+        // With a factory: the unit is marked at once and closed, once, when the child has been closed.
+        var factory = new Recording();
+        var other = pipeline(leaving, b -> b.maxConcurrentRequests(1).metricsFactory(factory));
+        assertThatThrownBy(() -> other.handle(failsAfterResponding())).hasMessage("broken exchange");
+        var unit = factory.only();
+        assertThat(unit.closes).hasValue(0);
+        assertThat(unit.entries().get("property Abandoned")).isEqualTo(new Metric.Property("Abandoned", "true"));
+        left.get().addCount(ITEMS, 2);
+        left.get().close();
+        unit.assertUsedProperly();
+        var child = unit.children.get(0);
+        child.assertUsedProperly();
+        assertThat(child.raw).hasSize(2);
+        assertThat(unit.entries()).doesNotContainKey("property Incomplete");
+        assertThat(unit.raw.get(unit.raw.size() - 1).name()).isEqualTo("Abandoned");
+    }
+
+    @Test
     void aRecordOfSuchARequestHasWhatWasWrittenWhileItRan() {
         // The same request with a sink, for the difference: a record has the id and the route from the start.
         var records = new ArrayList<MetricsRecord>();
