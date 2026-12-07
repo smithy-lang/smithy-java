@@ -33,8 +33,9 @@ import java.util.function.Consumer;
  * }</pre>
  *
  * <h2>Entries</h2>
- * A kind and a name identify an entry. Adding a count, a time or a level to an entry that exists adds to its sum
- * and to its number of samples. Adding a property replaces its value.
+ * A kind and a name identify an entry, within a group (see Children below; everything is in the default group
+ * unless a child was made with another). Adding a count, a time or a level to an entry that exists adds to its
+ * sum and to its number of samples. Adding a property replaces its value.
  *
  * <p>Sums of counts and levels are doubles. Totals of times are exact, in nanoseconds. An addition that an entry
  * cannot hold is refused with an exception and leaves the entry as it was: a second unit for the same entry
@@ -42,9 +43,9 @@ import java.util.function.Consumer;
  * range of a {@code long} ({@code ArithmeticException}).
  *
  * <h2>Disabled and closed records</h2>
- * {@link #disabled()} is the record to use when nobody listens. Every method of it returns at once: nothing is
- * stored, allocated or timed, and arguments are not looked at. A record that has been closed ignores writes in the
- * same way, so a thread that outlives the unit of work may keep its reference and is not failed for using it. (A
+ * {@link #disabled()} is the record to use when nobody listens. Every method of it that writes returns at once:
+ * nothing is stored, allocated or timed, and arguments are not looked at; its children and units of work are
+ * itself. A record that has been closed ignores writes in the same way, so a thread that outlives the unit of work may keep its reference and is not failed for using it. (A
  * write that is under way when the record is closed either lands before the close or is dropped.)
  *
  * <h2>Names and keys</h2>
@@ -65,9 +66,10 @@ import java.util.function.Consumer;
  * entries of its group, which the record keeps apart and a sink reads with {@link #groups()}.
  *
  * <p>The record goes to its sink when it and every child have been closed, on the thread that makes the last of
- * those closes. A child that is never closed does not keep the record for good: once the record itself has been
- * closed, it is delivered after a grace period at the latest ({@link MetricsLayout#childGrace}, five seconds
- * unless set), and then says so with {@link #isComplete()}.
+ * those closes. A child that is never closed does not keep the record for good: when the record itself is closed
+ * with a child open, a deadline is set, a grace period away ({@link MetricsLayout#childGrace}, five seconds
+ * unless set). If the deadline comes before the last child's close, the record is delivered as it is, and says
+ * so with {@link #isComplete()}; if the close comes first, the record is delivered whole.
  *
  * <p>Work that goes on after the record has ended is not a child. {@link #newUnitOfWork()} starts a record of
  * its own for it.
@@ -168,7 +170,7 @@ public final class MetricsRecord implements MetricsWriter {
     }
 
     /**
-     * Opens a record. It is handed to {@code sink} when it is closed.
+     * Opens a record. It is handed to {@code sink} when it has been closed and has no child open.
      */
     public static MetricsRecord open(MetricsSink sink) {
         Objects.requireNonNull(sink, "sink");
@@ -415,10 +417,30 @@ public final class MetricsRecord implements MetricsWriter {
         if (sink == null || state != OPEN || value == null) {
             return;
         }
-        put(name, storable(value));
+        value = storable(value);
+        int hash = name.hashCode();
+        int position = layout.find(PROPERTY, hash, name);
+        synchronized (this) {
+            if (state == DELIVERED) {
+                return;
+            }
+            if (position >= 0) {
+                fixedValues[layout.slots[position]] = value;
+                return;
+            }
+            long key = key(hash, PROPERTY);
+            int index = indexOf(key, name);
+            if (index < 0) {
+                index = append(name, key);
+            }
+            setValue(index, value);
+        }
     }
 
-    /** Sets a property to a value that {@link #storable} has passed. */
+    /**
+     * For a child: sets a property to a value that {@link #storable} has passed. The same as the second half
+     * of {@link #addProperty(String, Object)}, which is kept in one piece as it was before there were children.
+     */
     void put(String name, Object value) {
         int hash = name.hashCode();
         int position = layout.find(PROPERTY, hash, name);
@@ -450,10 +472,25 @@ public final class MetricsRecord implements MetricsWriter {
         if (sink == null || state != OPEN || value == null) {
             return;
         }
-        put(key, storable(value));
+        value = storable(value);
+        int slot = layout.slot(key);
+        synchronized (this) {
+            if (state == DELIVERED) {
+                return;
+            }
+            if (slot >= 0) {
+                fixedValues[slot] = value;
+                return;
+            }
+            int index = indexOf(key);
+            if (index < 0) {
+                index = append(key, key.entry);
+            }
+            setValue(index, value);
+        }
     }
 
-    /** Sets a property to a value that {@link #storable} has passed. */
+    /** For a child: the second half of {@link #addProperty(PropertyKey, Object)}. */
     void put(PropertyKey key, Object value) {
         int slot = layout.slot(key);
         synchronized (this) {
@@ -507,10 +544,11 @@ public final class MetricsRecord implements MetricsWriter {
     }
 
     /**
-     * Starts a unit of work of its own, for work that goes on after this one has ended: a new record with the
-     * same sink, which has this record as its {@link #parent()}. It does not copy this record's entries, it is
-     * not held by this record and does not hold it, and it goes to the sink when it is closed itself. It may
-     * be started at any time, also after this record has been closed. Whoever starts it closes it.
+     * Starts a unit of work of its own, for work with an end of its own: a new record with the same sink and
+     * the same grace period, which has this record as its {@link #parent()}. It starts empty. This record does
+     * not wait for it and it does not keep this record open. It follows the same rules as any record: it goes
+     * to the sink when it and its own children have been closed. It may be started at any time, also after
+     * this record has been closed. Whoever starts it closes it.
      *
      * @return the record, or {@link #disabled()} if this is the disabled record
      */
@@ -936,8 +974,14 @@ public final class MetricsRecord implements MetricsWriter {
 
     /**
      * Whether every child had been closed when the record was delivered. False if the record's owner closed it,
-     * a child stayed open and the grace period ran out: the record then holds what had been written until
-     * then. True while the record has not been delivered.
+     * a child stayed open, and the record was delivered without it: when the grace period was over, or at once
+     * if there is no grace period or no deadline could be set. The record then holds what had been written
+     * until then.
+     *
+     * <p>This says how the record was when it was delivered, not how many children are open now. Until the
+     * record has been delivered, whatever is open, this is true, {@link #unclosedChildren()} is zero and
+     * {@link #unclosedChildSites()} is empty. Afterwards they say how it was then, and do not change when a
+     * child is closed.
      */
     public boolean isComplete() {
         return unclosedChildren() == 0;
@@ -1229,16 +1273,19 @@ public final class MetricsRecord implements MetricsWriter {
     }
 
     /**
-     * Visits every entry: first those of the record's {@link MetricsLayout}, if it was opened by one, in the
-     * order of the layout, then the others in the order they were first written. A closed record is walked as it
-     * is: the walk allocates nothing, except the text of a number recorded as a property, the first time it is
-     * read. An open record is copied first, and the visitor sees the entries as they were at that moment.
+     * Visits every entry of the default group: first those of the record's {@link MetricsLayout}, if it was
+     * opened by one, in the order of the layout, then the others in the order they were first written. The
+     * entries of another group are visited with {@link #forEach(MetricsGroup, MetricsVisitor)}. A record that
+     * has been delivered is walked as it is: the walk allocates nothing, except the text of a number recorded
+     * as a property, the first time it is read. A record that has not been delivered, its owner having closed
+     * it or not, is copied first, and the visitor sees the entries as they were at that moment.
      *
      * <p>The visitor is not called with the record's monitor held, so the caller must not hold it either. That
-     * is checked while the record is open; on a closed record, where a sink does its walk, it is the caller's
-     * to observe.
+     * is checked until the record has been delivered; afterwards, where a sink does its walk, it is the
+     * caller's to observe.
      *
-     * @throws IllegalStateException if the record is open and the calling thread holds its monitor
+     * @throws IllegalStateException if the record has not been delivered and the calling thread holds its
+     *         monitor
      */
     public void forEach(MetricsVisitor visitor) {
         Objects.requireNonNull(visitor, "visitor");

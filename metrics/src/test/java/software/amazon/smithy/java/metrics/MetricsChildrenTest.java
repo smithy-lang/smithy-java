@@ -22,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -549,30 +550,41 @@ class MetricsChildrenTest {
             MetricsWriter grouped = record.newChild(PAYMENTS);
             var writers = new ArrayList<Thread>();
             var written = new CountDownLatch(2);
+            var stop = new AtomicBoolean();
+            var failures = new CopyOnWriteArrayList<Throwable>();
             for (MetricsWriter writer : List.of(plain, grouped)) {
                 // Each writes until the record has been delivered, and then some.
                 var thread = new Thread(() -> {
-                    writer.addCount(ITEMS, 1);
-                    written.countDown();
-                    while (delivered.getCount() != 0) {
+                    try {
                         writer.addCount(ITEMS, 1);
-                    }
-                    for (int i = 0; i < 1_000; i++) {
-                        writer.addCount(ITEMS, 1);
+                        written.countDown();
+                        while (!stop.get()) {
+                            writer.addCount(ITEMS, 1);
+                        }
+                        for (int i = 0; i < 1_000; i++) {
+                            writer.addCount(ITEMS, 1);
+                        }
+                    } catch (Throwable t) {
+                        failures.add(t);
                     }
                 });
                 writers.add(thread);
                 thread.start();
             }
-            // Both are writing before the grace period starts.
-            assertThat(written.await(10, TimeUnit.SECONDS)).isTrue();
-            layout.close(record);
-            boolean wasDelivered = delivered.await(10, TimeUnit.SECONDS);
-            // Let the writers go whatever happened, so that a failure here leaves no thread spinning.
-            delivered.countDown();
-            for (Thread writer : writers) {
-                writer.join();
+            boolean wasDelivered;
+            try {
+                // Both are writing before the grace period starts.
+                assertThat(written.await(10, TimeUnit.SECONDS)).isTrue();
+                layout.close(record);
+                wasDelivered = delivered.await(10, TimeUnit.SECONDS);
+            } finally {
+                // Whatever happened, no writer is left spinning.
+                stop.set(true);
+                for (Thread writer : writers) {
+                    writer.join(TimeUnit.SECONDS.toMillis(10));
+                }
             }
+            assertThat(failures).isEmpty();
             assertThat(wasDelivered).isTrue();
 
             // The timer froze it while both children were writing: what the sink saw is all there is.
