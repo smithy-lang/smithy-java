@@ -5,6 +5,7 @@
 
 package software.amazon.smithy.java.metrics;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Objects;
 
@@ -36,7 +37,10 @@ import java.util.Objects;
  */
 public final class MetricsLayout {
 
-    static final MetricsLayout EMPTY = new MetricsLayout(new MetricKey[0]);
+    /** How long a record waits for its children once its owner has closed it, unless a layout says otherwise. */
+    static final long DEFAULT_CHILD_GRACE_NANOS = 5_000_000_000L;
+
+    static final MetricsLayout EMPTY = new MetricsLayout(new MetricKey[0], DEFAULT_CHILD_GRACE_NANOS);
 
     /** The keys in the order they were given, which is the order their entries are visited in. */
     final MetricKey[] keys;
@@ -49,9 +53,15 @@ public final class MetricsLayout {
     /** From a name's hash to a position in {@link #keys} plus one: open addressing, 0 for an empty cell. */
     private final int[] table;
     private final int mask;
+    /** {@link #childGrace} in nanoseconds; 0 for none. */
+    final long childGraceNanos;
+    /** The layout with no keys and the same grace period, for the records started from one of this layout's. */
+    final MetricsLayout empty;
 
-    private MetricsLayout(MetricKey[] keys) {
+    private MetricsLayout(MetricKey[] keys, long childGraceNanos) {
         this.keys = keys;
+        this.childGraceNanos = childGraceNanos;
+        this.empty = keys.length == 0 ? this : new MetricsLayout(new MetricKey[0], childGraceNanos);
         this.slots = new int[keys.length];
         int maxId = -1;
         for (MetricKey key : keys) {
@@ -91,7 +101,33 @@ public final class MetricsLayout {
      * @throws IllegalArgumentException if a key is given twice
      */
     public static MetricsLayout of(MetricKey... keys) {
-        return new MetricsLayout(keys.clone());
+        return new MetricsLayout(keys.clone(), DEFAULT_CHILD_GRACE_NANOS);
+    }
+
+    /**
+     * A layout with the same keys whose records wait this long for their children. A record goes to its sink
+     * when its owner and every child have closed it. If the owner has and a child has not, the record waits,
+     * and when this time has passed since the owner's close it is delivered as it is, with
+     * {@link MetricsRecord#isComplete()} false. Zero means not to wait at all. The default is five seconds.
+     *
+     * <p>The new layout is another owner: it does not close the records of this one.
+     *
+     * @throws IllegalArgumentException if the duration is negative
+     */
+    public MetricsLayout childGrace(Duration grace) {
+        return new MetricsLayout(keys, graceNanos(grace));
+    }
+
+    /** A grace period in nanoseconds: what does not fit is the longest time there is. */
+    static long graceNanos(Duration grace) {
+        if (grace.isNegative()) {
+            throw new IllegalArgumentException("The grace period must not be negative: " + grace);
+        }
+        try {
+            return grace.toNanos();
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
     }
 
     /**

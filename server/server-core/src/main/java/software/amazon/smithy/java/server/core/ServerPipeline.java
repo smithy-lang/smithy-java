@@ -8,6 +8,7 @@ package software.amazon.smithy.java.server.core;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -97,6 +98,8 @@ public final class ServerPipeline implements ExchangeHandler {
      * through {@link MetricsWriter} to whatever it opened. A configuration has sinks or a factory, never both.
      */
     private final MetricsWriterFactory metricsFactory;
+    /** What each guard in front of a factory's unit is made with: the factory and the grace period. */
+    private final GuardedWriter.Settings metricsSettings;
     private final Authorizer authorizer;
     private final AtomicInteger inFlight;
     private final int maxConcurrentRequests;
@@ -115,8 +118,12 @@ public final class ServerPipeline implements ExchangeHandler {
         this.metricsSink = MetricsSinks.of(config.metricsSinks());
         // Only with a sink: a server that records nothing does not make the server's metric keys either, so it
         // cannot disagree about a name with whatever else in the process uses the metrics API.
-        this.metricsLayout = metricsSink == null ? null : CallMeter.layout(config.metricKeys());
+        this.metricsLayout =
+                metricsSink == null ? null : CallMeter.layout(config.metricKeys(), config.metricsChildGrace());
         this.metricsFactory = config.metricsFactory();
+        this.metricsSettings = metricsFactory == null
+                ? null
+                : new GuardedWriter.Settings(metricsFactory, graceNanos(config.metricsChildGrace()));
         this.metered = metricsSink != null || metricsFactory != null;
         this.authorizer = config.authorizer();
         this.maxConcurrentRequests = config.maxConcurrentRequests();
@@ -280,6 +287,15 @@ public final class ServerPipeline implements ExchangeHandler {
         return plans;
     }
 
+    /** A grace period in nanoseconds: what does not fit is the longest time there is. */
+    private static long graceNanos(Duration grace) {
+        try {
+            return grace.toNanos();
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
     @Override
     public void handle(ServerExchange exchange) {
         if (!metered) {
@@ -294,7 +310,7 @@ public final class ServerPipeline implements ExchangeHandler {
             startNanos = meter.recordStartNanos();
         } else {
             startNanos = System.nanoTime();
-            meter = CallMeter.open(metricsFactory, startNanos);
+            meter = CallMeter.open(metricsSettings, startNanos);
             if (meter == null) {
                 // The factory failed or left this request out: it runs as one of a server without metrics.
                 handle(exchange, null, startNanos);

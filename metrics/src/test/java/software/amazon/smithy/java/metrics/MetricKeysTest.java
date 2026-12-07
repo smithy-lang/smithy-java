@@ -511,10 +511,10 @@ class MetricKeysTest {
     }
 
     @Test
-    void aChildOfALayoutsRecordIsAPlainRecord() {
+    void aUnitOfWorkStartedFromALayoutsRecordIsAPlainRecord() {
         var record = LAYOUT.open(sink);
         record.addCount(ITEMS, 1);
-        var child = record.newChild();
+        var child = record.newUnitOfWork();
         child.addCount(ITEMS, 5);
         child.addProperty(TIER, "child");
         child.close();

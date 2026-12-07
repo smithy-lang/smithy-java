@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.cbor.Rpcv2CborCodec;
 import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.Server;
@@ -250,6 +251,16 @@ class ServerLifecycleTest {
 
                     @Override
                     public MetricsWriter newChild() {
+                        return this;
+                    }
+
+                    @Override
+                    public MetricsWriter newChild(MetricsGroup group) {
+                        return this;
+                    }
+
+                    @Override
+                    public MetricsWriter newUnitOfWork() {
                         return this;
                     }
 

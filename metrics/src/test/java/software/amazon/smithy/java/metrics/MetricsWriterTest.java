@@ -26,8 +26,9 @@ class MetricsWriterTest {
     private static final TimeKey INVENTORY = TimeKey.of("WriterTestInventory");
     private static final LevelKey QUEUE = LevelKey.of("WriterTestQueue", MetricUnit.PERCENT);
     private static final PropertyKey TIER = PropertyKey.of("WriterTestTier");
+    private static final MetricsGroup GROUP = MetricsGroup.of("WriterTestGroup");
 
-    /** The six methods an implementation must write, and nothing else: each call is kept as a line. */
+    /** The eight methods an implementation must write, and nothing else: each call is kept as a line. */
     static class Minimal implements MetricsWriter {
         final List<String> calls = new ArrayList<>();
         boolean enabled = true;
@@ -60,6 +61,18 @@ class MetricsWriterTest {
         @Override
         public MetricsWriter newChild() {
             calls.add("newChild");
+            return new Minimal();
+        }
+
+        @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            calls.add("newChild " + group.name());
+            return new Minimal();
+        }
+
+        @Override
+        public MetricsWriter newUnitOfWork() {
+            calls.add("newUnitOfWork");
             return new Minimal();
         }
 
@@ -255,12 +268,21 @@ class MetricsWriterTest {
             assertThat(named).isInstanceOf(MetricsRecord.Timer.class);
         }
 
-        MetricsWriter child = writer.newChild();
-        assertThat(child).isInstanceOf(MetricsRecord.class);
-        child.addCount(ITEMS, 1);
-        child.close();
+        MetricsWriter unit = writer.newUnitOfWork();
+        assertThat(unit).isInstanceOf(MetricsRecord.class);
+        unit.addCount(ITEMS, 1);
+        unit.close();
         assertThat(delivered).hasSize(1);
         assertThat(delivered.get(0).parent()).isSameAs(writer);
+
+        // A child is the same record behind another writer.
+        try (MetricsWriter child = writer.newChild()) {
+            assertThat(child).isNotInstanceOf(MetricsRecord.class);
+            assertThat(child.unwrap(MetricsRecord.class)).isSameAs(writer);
+            child.addCount(ITEMS, 1);
+        }
+        assertThat(delivered).hasSize(1);
+        assertThat(((MetricsRecord) writer).count(ITEMS)).isEqualTo(1);
 
         MetricsRecord record = writer.unwrap(MetricsRecord.class);
         assertThat(record).isSameAs(writer);
@@ -275,6 +297,8 @@ class MetricsWriterTest {
         assertThat(disabled).isSameAs(MetricsRecord.disabled());
         assertThat(disabled.isEnabled()).isFalse();
         assertThat(disabled.newChild()).isSameAs(disabled);
+        assertThat(disabled.newChild(MetricsGroup.of("Group"))).isSameAs(disabled);
+        assertThat(disabled.newUnitOfWork()).isSameAs(disabled);
         assertThat(disabled.unwrap(MetricsRecord.class)).isSameAs(MetricsRecord.disabled());
         // It looks at nothing.
         disabled.addCount((CountKey) null, 1);
@@ -305,6 +329,8 @@ class MetricsWriterTest {
                 writer.startTimer("Named").close();
                 writer.startTimer(INVENTORY).close();
                 writer.newChild().close();
+                writer.newChild(GROUP).close();
+                writer.newUnitOfWork().close();
                 writer.isEnabled();
                 writer.close();
             }

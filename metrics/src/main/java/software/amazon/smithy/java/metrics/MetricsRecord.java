@@ -9,8 +9,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * The metrics of one unit of work, such as one request: counts, times, levels and properties, written by whoever
@@ -49,16 +55,35 @@ import java.util.Objects;
  * Every method may be called from any thread. Writes lock the record's monitor, and so do reads of a record that
  * is still open; a caller making many additions at once may hold the monitor around them
  * ({@code synchronized (record)}) to acquire it once. Neither the sink nor a visitor is called with the monitor
- * held, and a record must not be closed while holding it. A record that has been closed no longer changes and is
- * read without locking.
+ * held, and neither a record nor a child of it may be closed while holding it. A record that has been delivered
+ * no longer changes and is read without locking.
  *
  * <h2>Children</h2>
- * {@link #newChild()} starts a unit of work of its own, for a part of the work that should be reported separately
- * or that outlives its parent. It is delivered to the sink when it is closed itself.
+ * {@link #newChild()} gives another writer for this record, with a close of its own, for a part of the work that
+ * is done somewhere else or ends at another time. What a child writes adds to the record's entries: a count
+ * added through a child is the record's count. A child made with {@link #newChild(MetricsGroup)} writes to the
+ * entries of its group, which the record keeps apart and a sink reads with {@link #groups()}.
+ *
+ * <p>The record goes to its sink when it and every child have been closed, on the thread that makes the last of
+ * those closes. A child that is never closed does not keep the record for good: once the record itself has been
+ * closed, it is delivered after a grace period at the latest ({@link MetricsLayout#childGrace}, five seconds
+ * unless set), and then says so with {@link #isComplete()}.
+ *
+ * <p>Work that goes on after the record has ended is not a child. {@link #newUnitOfWork()} starts a record of
+ * its own for it.
  */
 public final class MetricsRecord implements MetricsWriter {
 
     private static final MetricsRecord DISABLED = new MetricsRecord(null, null, null, MetricsLayout.EMPTY, 0, 0);
+    /** The key of the object that keeps a group's entries: it is not a writer's and nothing closes it. */
+    private static final Object STORAGE = new Object();
+
+    /** The owner's writer accepts writes. */
+    private static final byte OPEN = 0;
+    /** The owner has closed the record and children are still open: they write, the owner's writer does not. */
+    private static final byte ENDED = 1;
+    /** Nothing changes any more: the sink has been called, or is about to be. */
+    private static final byte DELIVERED = 2;
     private static final Timer NO_TIMER = new Timer(null, null, 0);
 
     private static final int COUNT = MetricKey.COUNT;
@@ -90,12 +115,15 @@ public final class MetricsRecord implements MetricsWriter {
     private final long startNanos;
 
     /**
-     * Written once, under the monitor, after everything else that is written to the record. Volatile so that a
-     * write to a closed record can be dropped before anything about it is looked at, without taking the monitor,
-     * and so that whoever has read it as true sees the whole record; the disabled record never reads it.
+     * {@link #OPEN}, {@link #ENDED} or {@link #DELIVERED}. Written under the monitor, and to {@code DELIVERED}
+     * after everything else that is written to the record. Volatile so that a write through a writer that has
+     * ended can be dropped before anything about it is looked at, without taking the monitor, and so that
+     * whoever has read {@code DELIVERED} sees the whole record; the disabled record never reads it.
      */
-    private volatile boolean closed;
+    private volatile byte state;
     private long endNanos;
+    /** The record's children and groups; null until the first child is made. Guarded by the monitor. */
+    private Parts parts;
 
     // The entries of the layout: a slot for each of its keys, in arrays that are never replaced. Guarded by the
     // monitor, like the others.
@@ -136,7 +164,7 @@ public final class MetricsRecord implements MetricsWriter {
         this.fixedSamples = layout.measures == 0 ? null : new byte[layout.measures];
         this.startMillis = startMillis;
         this.startNanos = startNanos;
-        this.closed = sink == null;
+        this.state = sink == null ? DELIVERED : OPEN;
     }
 
     /**
@@ -181,9 +209,12 @@ public final class MetricsRecord implements MetricsWriter {
         return sink != null;
     }
 
-    /** Whether writes are still accepted: true from {@link #open} until {@link #close}. */
+    /**
+     * Whether the record's own writer still accepts writes: true from {@link #open} until its owner closes it.
+     * A record that has been closed while a child is open is not open, and not delivered yet.
+     */
     public boolean isOpen() {
-        return sink != null && !closed;
+        return sink != null && state == OPEN;
     }
 
     // ---- counts
@@ -191,14 +222,14 @@ public final class MetricsRecord implements MetricsWriter {
     /** Adds to a count of things that happened. */
     @Override
     public void addCount(String name, double value) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(COUNT, name, Double.doubleToRawLongBits(value), MetricUnit.ONE, 1);
         }
     }
 
     @Override
     public void addCount(String name, double value, MetricUnit unit) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(COUNT, name, Double.doubleToRawLongBits(value), unit, 1);
         }
     }
@@ -211,7 +242,7 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void addCount(String name, double sum, MetricUnit unit, int samples) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(COUNT, name, Double.doubleToRawLongBits(sum), unit, samples);
         }
     }
@@ -219,7 +250,7 @@ public final class MetricsRecord implements MetricsWriter {
     /** Adds to a count of things that happened, in the unit of the key. */
     @Override
     public void addCount(CountKey key, double value) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(key, Double.doubleToRawLongBits(value), 1);
         }
     }
@@ -231,7 +262,7 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void addCount(CountKey key, double sum, int samples) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(key, Double.doubleToRawLongBits(sum), samples);
         }
     }
@@ -241,14 +272,14 @@ public final class MetricsRecord implements MetricsWriter {
     /** Adds how long something took. */
     @Override
     public void addTime(String name, Duration time) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(TIME, name, time.toNanos(), MetricUnit.NANOSECONDS, 1);
         }
     }
 
     @Override
     public void addTimeNanos(String name, long nanos) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(TIME, name, nanos, MetricUnit.NANOSECONDS, 1);
         }
     }
@@ -260,7 +291,7 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void addTimeNanos(String name, long totalNanos, int samples) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(TIME, name, totalNanos, MetricUnit.NANOSECONDS, samples);
         }
     }
@@ -268,14 +299,14 @@ public final class MetricsRecord implements MetricsWriter {
     /** Adds how long something took. */
     @Override
     public void addTime(TimeKey key, Duration time) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(key, time.toNanos(), 1);
         }
     }
 
     @Override
     public void addTimeNanos(TimeKey key, long nanos) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(key, nanos, 1);
         }
     }
@@ -287,7 +318,7 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void addTimeNanos(TimeKey key, long totalNanos, int samples) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(key, totalNanos, samples);
         }
     }
@@ -303,7 +334,7 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public Timer startTimer(String name) {
-        if (sink == null || closed) {
+        if (sink == null || state != OPEN) {
             return NO_TIMER;
         }
         return new Timer(this, Objects.requireNonNull(name, "name"), System.nanoTime());
@@ -312,7 +343,7 @@ public final class MetricsRecord implements MetricsWriter {
     /** Starts timing. Closing the timer adds the elapsed time to the entry of {@code key}. */
     @Override
     public Timer startTimer(TimeKey key) {
-        if (sink == null || closed) {
+        if (sink == null || state != OPEN) {
             return NO_TIMER;
         }
         return new Timer(this, Objects.requireNonNull(key, "key"), System.nanoTime());
@@ -323,14 +354,14 @@ public final class MetricsRecord implements MetricsWriter {
     /** Adds a sample of a value that goes up and down, such as a queue depth. */
     @Override
     public void addLevel(String name, double value) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(LEVEL, name, Double.doubleToRawLongBits(value), MetricUnit.ONE, 1);
         }
     }
 
     @Override
     public void addLevel(String name, double value, MetricUnit unit) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(LEVEL, name, Double.doubleToRawLongBits(value), unit, 1);
         }
     }
@@ -342,7 +373,7 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void addLevel(String name, double sum, MetricUnit unit, int samples) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(LEVEL, name, Double.doubleToRawLongBits(sum), unit, samples);
         }
     }
@@ -350,7 +381,7 @@ public final class MetricsRecord implements MetricsWriter {
     /** Adds a sample of a value that goes up and down, in the unit of the key. */
     @Override
     public void addLevel(LevelKey key, double value) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(key, Double.doubleToRawLongBits(value), 1);
         }
     }
@@ -362,7 +393,7 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void addLevel(LevelKey key, double sum, int samples) {
-        if (sink != null && !closed) {
+        if (sink != null && state == OPEN) {
             add(key, Double.doubleToRawLongBits(sum), samples);
         }
     }
@@ -381,14 +412,18 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void addProperty(String name, Object value) {
-        if (sink == null || closed || value == null) {
+        if (sink == null || state != OPEN || value == null) {
             return;
         }
-        value = storable(value);
+        put(name, storable(value));
+    }
+
+    /** Sets a property to a value that {@link #storable} has passed. */
+    void put(String name, Object value) {
         int hash = name.hashCode();
         int position = layout.find(PROPERTY, hash, name);
         synchronized (this) {
-            if (closed) {
+            if (state == DELIVERED) {
                 return;
             }
             if (position >= 0) {
@@ -412,13 +447,17 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void addProperty(PropertyKey key, Object value) {
-        if (sink == null || closed || value == null) {
+        if (sink == null || state != OPEN || value == null) {
             return;
         }
-        value = storable(value);
+        put(key, storable(value));
+    }
+
+    /** Sets a property to a value that {@link #storable} has passed. */
+    void put(PropertyKey key, Object value) {
         int slot = layout.slot(key);
         synchronized (this) {
-            if (closed) {
+            if (state == DELIVERED) {
                 return;
             }
             if (slot >= 0) {
@@ -434,7 +473,7 @@ public final class MetricsRecord implements MetricsWriter {
     }
 
     /** A property value as it is kept: as it is if its text can be made later, otherwise its text, made now. */
-    private Object storable(Object value) {
+    Object storable(Object value) {
         if (isLazy(value.getClass())) {
             return value;
         }
@@ -446,23 +485,68 @@ public final class MetricsRecord implements MetricsWriter {
     // ---- lifetime
 
     /**
-     * Starts a unit of work that has this one as its {@link #parent()}. The child is independent: it does not copy
-     * this record's entries, it is handed to the same sink when it is closed, and it may be closed before or after
-     * this record. Whoever creates a child closes it.
+     * Another writer for this record, with a close of its own. What it writes adds to this record's entries,
+     * and the record goes to its sink when it and every child have been closed. Whoever makes a child closes it.
      *
-     * @return the child, or {@link #disabled()} if this is the disabled record
+     * @return the child, or {@link #disabled()} if this is the disabled record or it has been closed
      */
     @Override
-    public MetricsRecord newChild() {
-        if (sink == null) {
-            return this;
-        }
-        return new MetricsRecord(sink, this, null, MetricsLayout.EMPTY, System.currentTimeMillis(), System.nanoTime());
+    public MetricsWriter newChild() {
+        return sink == null ? this : child(MetricsGroup.DEFAULT, null);
     }
 
     /**
-     * Ends the unit of work and hands the record to its sink, on the calling thread. Only the first call does
-     * anything. What the sink throws is thrown from here.
+     * A child that writes to the entries of {@code group} in this record. Every child of an equal group writes
+     * to the same entries. A sink reads them with {@link #groups()}.
+     *
+     * @return the child, or {@link #disabled()} if this is the disabled record or it has been closed
+     */
+    @Override
+    public MetricsWriter newChild(MetricsGroup group) {
+        Objects.requireNonNull(group, "group");
+        return sink == null ? this : child(group, null);
+    }
+
+    /**
+     * Starts a unit of work of its own, for work that goes on after this one has ended: a new record with the
+     * same sink, which has this record as its {@link #parent()}. It does not copy this record's entries, it is
+     * not held by this record and does not hold it, and it goes to the sink when it is closed itself. It may
+     * be started at any time, also after this record has been closed. Whoever starts it closes it.
+     *
+     * @return the record, or {@link #disabled()} if this is the disabled record
+     */
+    @Override
+    public MetricsRecord newUnitOfWork() {
+        if (sink == null) {
+            return this;
+        }
+        return new MetricsRecord(sink, this, null, layout.empty, System.currentTimeMillis(), System.nanoTime());
+    }
+
+    /**
+     * Makes a child.
+     *
+     * @param from the child that asks, or null for the owner's writer
+     */
+    MetricsWriter child(MetricsGroup group, MetricsChild from) {
+        synchronized (this) {
+            if (from == null ? state != OPEN : from.closed || state == DELIVERED) {
+                return DISABLED;
+            }
+            Parts parts = this.parts;
+            if (parts == null) {
+                this.parts = parts = new Parts(this);
+            }
+            var child = new MetricsChild(this, group.isDefault() ? this : parts.storage(group));
+            parts.opened(child);
+            return child;
+        }
+    }
+
+    /**
+     * Ends the unit of work for its owner. The record goes to its sink, on the calling thread, unless a child
+     * is still open: then it goes when the last child is closed, on that thread, or when the grace period runs
+     * out. Only the first call does anything. What the sink throws is thrown from here.
      *
      * <p>Does nothing on a record opened with a key ({@link #open(MetricsSink, Object)}): such a record is on loan
      * and is closed by its owner.
@@ -472,7 +556,7 @@ public final class MetricsRecord implements MetricsWriter {
      */
     @Override
     public void close() {
-        if (sink != null && key == null && !closed) {
+        if (sink != null && key == null && state == OPEN) {
             deliver(true);
         }
     }
@@ -484,37 +568,257 @@ public final class MetricsRecord implements MetricsWriter {
      * @throws IllegalStateException if the calling thread holds the record's monitor
      */
     public void close(Object key) {
-        if (sink != null && key != null && key == this.key && !closed) {
+        if (sink != null && key != null && key == this.key && state == OPEN) {
             deliver(true);
         }
     }
 
     /** For {@link MetricsLayout#close}: the owner's close, which does not check that the monitor is not held. */
     void close(MetricsLayout owner) {
-        if (sink != null && owner == key && !closed) {
+        if (sink != null && owner == key && state == OPEN) {
             deliver(false);
         }
     }
 
     /**
+     * The owner's close.
+     *
      * @param check whether to refuse a caller that holds the monitor. The test is not cheap, so the owner of a
      *        layout's record, who closes one for every unit of work, promises instead.
      */
     private void deliver(boolean check) {
         // The sink must not run under the monitor, so a caller that holds it cannot be the one to deliver.
         boolean held = check && Thread.holdsLock(this);
+        Parts parts;
         synchronized (this) {
-            if (closed) {
+            if (state != OPEN) {
                 return;
             }
             if (held) {
                 throw new IllegalStateException("The monitor of a MetricsRecord must not be held to close it");
             }
+            parts = this.parts;
+            if (parts != null && parts.open != 0 && parts.await()) {
+                state = ENDED;
+                return;
+            }
             endNanos = System.nanoTime();
-            // Last: whoever reads this as true must find everything else written.
-            closed = true;
+            // Last: whoever reads this sees everything else written.
+            state = DELIVERED;
+        }
+        if (parts != null) {
+            parts.freeze();
         }
         sink.accept(this);
+    }
+
+    /** A child's close. The last one, of a record whose owner has closed it, delivers the record. */
+    void closeChild(MetricsChild child) {
+        // Always, and not only when this close delivers: the rule must not depend on who closes last.
+        if (Thread.holdsLock(this)) {
+            throw new IllegalStateException("The monitor of a MetricsRecord must not be held to close a child of it");
+        }
+        Parts parts;
+        ScheduledFuture<?> deadline;
+        synchronized (this) {
+            if (child.closed) {
+                return;
+            }
+            parts = this.parts;
+            child.closed = true;
+            parts.closed(child);
+            if (state != ENDED || parts.open != 0) {
+                return;
+            }
+            deadline = parts.deadline;
+            parts.deadline = null;
+            endNanos = System.nanoTime();
+            state = DELIVERED;
+        }
+        if (deadline != null) {
+            deadline.cancel(false);
+        }
+        parts.freeze();
+        sink.accept(this);
+    }
+
+    /** The grace period is over, on the timer's thread: the record is delivered as it is. */
+    private void expire() {
+        Parts parts;
+        synchronized (this) {
+            if (state != ENDED) {
+                return;
+            }
+            parts = this.parts;
+            parts.deadline = null;
+            parts.incomplete();
+            endNanos = System.nanoTime();
+            state = DELIVERED;
+        }
+        // From here this thread owns the delivery. The sink is application code and may block, so it runs
+        // on a thread of its own; if there cannot be one, it runs here, and the record is not lost.
+        parts.freeze();
+        Runnable delivery = () -> sink.accept(this);
+        try {
+            starter.accept(delivery);
+        } catch (Throwable t) {
+            try {
+                delivery.run();
+            } catch (Throwable failure) {
+                Thread thread = Thread.currentThread();
+                thread.getUncaughtExceptionHandler().uncaughtException(thread, failure);
+            }
+        }
+    }
+
+    /** Whether nothing is written to this record any more. */
+    boolean isDelivered() {
+        return state == DELIVERED;
+    }
+
+    /** Starts the thread that calls the sink of a record whose grace period ran out. Replaced in tests. */
+    static volatile Consumer<Runnable> starter = MetricsRecord::startDelivery;
+
+    static void startDelivery(Runnable delivery) {
+        Thread.ofVirtual().name("smithy-java-metrics-delivery").start(delivery);
+    }
+
+    /** Where deadlines are scheduled, if not on the {@link Deadlines#TIMER}. */
+    private static volatile ScheduledExecutorService timer;
+
+    /** For tests: schedules deadlines on {@code timer}, or on the library's own again if it is null. */
+    static void timer(ScheduledExecutorService timer) {
+        MetricsRecord.timer = timer;
+    }
+
+    /** The timer, made when a record first has to wait for a child. */
+    private static final class Deadlines {
+        static final ScheduledThreadPoolExecutor TIMER = new ScheduledThreadPoolExecutor(1, task -> {
+            var thread = new Thread(task, "smithy-java-metrics");
+            thread.setDaemon(true);
+            return thread;
+        });
+
+        static {
+            TIMER.setRemoveOnCancelPolicy(true);
+        }
+    }
+
+    /** How many records are waiting for a child, for tests. */
+    static int waiting() {
+        return Deadlines.TIMER.getQueue().size();
+    }
+
+    /** Whether each child remembers where it was made. Read when the class loads; set in tests. */
+    static volatile boolean traceChildren = Boolean.getBoolean("smithy.java.metrics.traceChildren");
+
+    /**
+     * What a record has once a child has been made of it. Everything here is guarded by the record's monitor;
+     * what a sink reads is written before the record's state becomes {@link #DELIVERED}.
+     */
+    private static final class Parts implements Runnable {
+        private static final MetricsRecord[] NONE = new MetricsRecord[0];
+
+        private final MetricsRecord record;
+        /** How many children are open. */
+        int open;
+        /** The groups other than the default, in the order they were first opened. Never changed, only replaced. */
+        List<MetricsGroup> groups = List.of();
+        /** For each group, the object that keeps its entries. It never leaves this class and its record. */
+        MetricsRecord[] storage = NONE;
+        /** Set while the owner has closed the record and children are open. */
+        ScheduledFuture<?> deadline;
+        /** How many children were open when the record was delivered. */
+        int unclosed;
+        /** Where each open child was made, if {@link #traceChildren}. */
+        IdentityHashMap<MetricsChild, Throwable> sites;
+        /** Where the children that were open when the record was delivered were made. */
+        List<Throwable> unclosedSites = List.of();
+
+        Parts(MetricsRecord record) {
+            this.record = record;
+        }
+
+        /** The storage of a group, made if this is the first child of the group. */
+        MetricsRecord storage(MetricsGroup group) {
+            int index = groups.indexOf(group);
+            if (index >= 0) {
+                return storage[index];
+            }
+            var made = new MetricsRecord(record.sink, null, STORAGE, MetricsLayout.EMPTY, 0, 0);
+            var grown = new ArrayList<MetricsGroup>(groups.size() + 1);
+            grown.addAll(groups);
+            grown.add(group);
+            MetricsRecord[] storage = Arrays.copyOf(this.storage, this.storage.length + 1);
+            storage[storage.length - 1] = made;
+            this.storage = storage;
+            this.groups = List.copyOf(grown);
+            return made;
+        }
+
+        void opened(MetricsChild child) {
+            open++;
+            if (traceChildren) {
+                if (sites == null) {
+                    sites = new IdentityHashMap<>();
+                }
+                sites.put(child, new Throwable("A child of a metrics record was made here and not closed"));
+            }
+        }
+
+        void closed(MetricsChild child) {
+            open--;
+            if (sites != null) {
+                sites.remove(child);
+            }
+        }
+
+        /**
+         * The owner has closed the record and children are open.
+         *
+         * @return true if the record now waits for them; false if it is to be delivered at once, incomplete
+         */
+        boolean await() {
+            long grace = record.layout.childGraceNanos;
+            if (grace > 0) {
+                try {
+                    ScheduledExecutorService timer = MetricsRecord.timer;
+                    deadline = (timer != null ? timer : Deadlines.TIMER).schedule(this, grace, TimeUnit.NANOSECONDS);
+                    return true;
+                } catch (Throwable t) {
+                    // No deadline can be set. A record must not wait without one.
+                }
+            }
+            incomplete();
+            return false;
+        }
+
+        /** Notes which children are open, as the record is delivered without them. */
+        void incomplete() {
+            unclosed = open;
+            if (sites != null) {
+                unclosedSites = List.copyOf(sites.values());
+            }
+        }
+
+        /**
+         * Stops writes that are under way in the groups, and lets them be read without locking. Called by the
+         * thread that delivers, without the record's monitor. The monitor of a storage is held only by this
+         * library, around a single write or read.
+         */
+        void freeze() {
+            for (MetricsRecord entries : storage) {
+                synchronized (entries) {
+                    entries.state = DELIVERED;
+                }
+            }
+        }
+
+        /** The deadline. */
+        @Override
+        public void run() {
+            record.expire();
+        }
     }
 
     /**
@@ -543,7 +847,7 @@ public final class MetricsRecord implements MetricsWriter {
 
     // ---- reading
 
-    /** The record this one was made from with {@link #newChild()}, or null. */
+    /** The record this one was started from with {@link #newUnitOfWork()}, or null. It may be open or closed. */
     public MetricsRecord parent() {
         return parent;
     }
@@ -557,6 +861,107 @@ public final class MetricsRecord implements MetricsWriter {
         return record;
     }
 
+    /**
+     * The groups that children of this record were made with, other than {@link MetricsGroup#DEFAULT}, in the
+     * order they were first used. The list cannot be changed and allocates nothing. The entries of a group are
+     * read with {@link #forEach(MetricsGroup, MetricsVisitor)} or {@link #metrics(MetricsGroup)}; every other
+     * method that reads this record reads the default group.
+     */
+    public List<MetricsGroup> groups() {
+        if (sink == null) {
+            return List.of();
+        }
+        if (state == DELIVERED) {
+            return parts == null ? List.of() : parts.groups;
+        }
+        synchronized (this) {
+            return parts == null ? List.of() : parts.groups;
+        }
+    }
+
+    /**
+     * Visits every entry of a group, in the order they were first written; with {@link MetricsGroup#DEFAULT},
+     * as {@link #forEach(MetricsVisitor)} does. Nothing is visited for a group this record does not have.
+     *
+     * @throws IllegalStateException if the record has not been delivered and the calling thread holds its
+     *         monitor
+     */
+    public void forEach(MetricsGroup group, MetricsVisitor visitor) {
+        Objects.requireNonNull(visitor, "visitor");
+        if (group.isDefault()) {
+            forEach(visitor);
+            return;
+        }
+        if (sink != null && state != DELIVERED) {
+            requireMonitorNotHeld("visit a group of it");
+        }
+        MetricsRecord entries = storage(group);
+        if (entries != null) {
+            entries.forEach(visitor);
+        }
+    }
+
+    /** A copy of the entries of a group, in the order {@link #forEach(MetricsGroup, MetricsVisitor)} visits them. */
+    public List<Metric> metrics(MetricsGroup group) {
+        if (group.isDefault()) {
+            return metrics();
+        }
+        MetricsRecord entries = storage(group);
+        return entries == null ? List.of() : entries.metrics();
+    }
+
+    /** What keeps the entries of a group, or null if no child was made with it. */
+    private MetricsRecord storage(MetricsGroup group) {
+        if (sink == null) {
+            return null;
+        }
+        if (state == DELIVERED) {
+            return storage(parts, group);
+        }
+        synchronized (this) {
+            return storage(parts, group);
+        }
+    }
+
+    private static MetricsRecord storage(Parts parts, MetricsGroup group) {
+        if (parts == null) {
+            return null;
+        }
+        int index = parts.groups.indexOf(group);
+        return index < 0 ? null : parts.storage[index];
+    }
+
+    /**
+     * Whether every child had been closed when the record was delivered. False if the record's owner closed it,
+     * a child stayed open and the grace period ran out: the record then holds what had been written until
+     * then. True while the record has not been delivered.
+     */
+    public boolean isComplete() {
+        return unclosedChildren() == 0;
+    }
+
+    /** How many children were still open when the record was delivered. */
+    public int unclosedChildren() {
+        if (sink == null || state != DELIVERED) {
+            return 0;
+        }
+        Parts parts = this.parts;
+        return parts == null ? 0 : parts.unclosed;
+    }
+
+    /**
+     * Where the children that were still open when the record was delivered were made, one {@code Throwable}
+     * for each, if the JVM runs with {@code -Dsmithy.java.metrics.traceChildren=true}; otherwise empty. Tracing
+     * costs every child a stack trace, so it is for finding the place, not for production.
+     */
+    public List<Throwable> unclosedChildSites() {
+        if (sink == null || state != DELIVERED) {
+            return List.of();
+        }
+        Parts parts = this.parts;
+        return parts == null ? List.of() : parts.unclosedSites;
+    }
+
     /** The wall-clock time at which the record was opened. */
     public Instant startTime() {
         return Instant.ofEpochMilli(startMillis);
@@ -567,12 +972,14 @@ public final class MetricsRecord implements MetricsWriter {
         return startNanos;
     }
 
-    /** From open to close, or to now if the record is still open. Zero for the disabled record. */
+    /**
+     * From open until the record was delivered, or to now if it has not been. Zero for the disabled record.
+     */
     public Duration duration() {
         if (sink == null) {
             return Duration.ZERO;
         }
-        long end = closed ? endNanos : System.nanoTime();
+        long end = state == DELIVERED ? endNanos : System.nanoTime();
         return Duration.ofNanos(end - startNanos);
     }
 
@@ -583,7 +990,7 @@ public final class MetricsRecord implements MetricsWriter {
         }
         int hash = name.hashCode();
         int position = layout.find(PROPERTY, hash, name);
-        if (closed) {
+        if (state == DELIVERED) {
             return propertyAt(position, hash, name);
         }
         synchronized (this) {
@@ -597,7 +1004,7 @@ public final class MetricsRecord implements MetricsWriter {
             return null;
         }
         int slot = layout.slot(key);
-        if (closed) {
+        if (state == DELIVERED) {
             return propertyAt(slot, key);
         }
         synchronized (this) {
@@ -633,7 +1040,7 @@ public final class MetricsRecord implements MetricsWriter {
         }
         int hash = name.hashCode();
         int position = layout.find(TIME, hash, name);
-        if (closed) {
+        if (state == DELIVERED) {
             return timeAt(position, hash, name);
         }
         synchronized (this) {
@@ -647,7 +1054,7 @@ public final class MetricsRecord implements MetricsWriter {
             return null;
         }
         int slot = layout.slot(key);
-        if (closed) {
+        if (state == DELIVERED) {
             return timeAt(slot, key);
         }
         synchronized (this) {
@@ -699,7 +1106,7 @@ public final class MetricsRecord implements MetricsWriter {
     private long total(int kind, String name) {
         int hash = name.hashCode();
         int position = layout.find(kind, hash, name);
-        if (closed) {
+        if (state == DELIVERED) {
             return totalAt(position, kind, hash, name);
         }
         synchronized (this) {
@@ -719,7 +1126,7 @@ public final class MetricsRecord implements MetricsWriter {
     /** The total of a count, a time or a level by key, or 0 if there is none. */
     private long total(MetricKey key) {
         int slot = layout.slot(key);
-        if (closed) {
+        if (state == DELIVERED) {
             return totalAt(slot, key);
         }
         synchronized (this) {
@@ -761,7 +1168,7 @@ public final class MetricsRecord implements MetricsWriter {
         }
         int hash = name.hashCode();
         int position = layout.find(k, hash, name);
-        if (closed) {
+        if (state == DELIVERED) {
             return kind.cast(metricAt(position, k, hash, name));
         }
         synchronized (this) {
@@ -802,7 +1209,7 @@ public final class MetricsRecord implements MetricsWriter {
             return null;
         }
         int slot = layout.slot(key);
-        if (closed) {
+        if (state == DELIVERED) {
             return metricAt(slot, key);
         }
         synchronized (this) {
@@ -835,7 +1242,7 @@ public final class MetricsRecord implements MetricsWriter {
         if (sink == null) {
             return;
         }
-        if (closed) {
+        if (state == DELIVERED) {
             // Nothing changes these any more, except a lazy value being replaced by its text.
             visit(visitor, fixedValues, fixedSums, fixedSamples, fixedMoreSamples, size, ids, values, sums, info);
             return;
@@ -919,7 +1326,7 @@ public final class MetricsRecord implements MetricsWriter {
         if (sink == null) {
             return List.of();
         }
-        if (closed) {
+        if (state == DELIVERED) {
             return snapshot();
         }
         synchronized (this) {
@@ -947,7 +1354,8 @@ public final class MetricsRecord implements MetricsWriter {
         if (sink == null) {
             return "MetricsRecord[disabled]";
         }
-        var result = new StringBuilder("MetricsRecord[").append(closed ? "closed" : "open");
+        var result = new StringBuilder("MetricsRecord[")
+                .append(state == OPEN ? "open" : state == ENDED ? "ended" : "closed");
         for (Metric metric : metrics()) {
             result.append(", ").append(metric.name()).append('=');
             switch (metric) {
@@ -967,7 +1375,7 @@ public final class MetricsRecord implements MetricsWriter {
      *
      * @param value nanoseconds for a time, the bits of a double for a count or a level
      */
-    private void add(int kind, String name, long value, MetricUnit unit, int samples) {
+    void add(int kind, String name, long value, MetricUnit unit, int samples) {
         int hash = name.hashCode();
         int unitOrdinal = unit.ordinal();
         if (samples < 1) {
@@ -976,7 +1384,7 @@ public final class MetricsRecord implements MetricsWriter {
         int position = layout.find(kind, hash, name);
         long key = key(hash, kind);
         synchronized (this) {
-            if (closed) {
+            if (state == DELIVERED) {
                 return;
             }
             if (position >= 0) {
@@ -999,13 +1407,13 @@ public final class MetricsRecord implements MetricsWriter {
     }
 
     /** Adds to a count, a time or a level by key. */
-    private void add(MetricKey key, long value, int samples) {
+    void add(MetricKey key, long value, int samples) {
         if (samples < 1) {
             throw new IllegalArgumentException("samples must be at least 1: " + samples);
         }
         int slot = layout.slot(key);
         synchronized (this) {
-            if (closed) {
+            if (state == DELIVERED) {
                 return;
             }
             if (slot >= 0) {

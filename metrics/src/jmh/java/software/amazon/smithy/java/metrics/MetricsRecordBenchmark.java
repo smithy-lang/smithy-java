@@ -98,6 +98,7 @@ public class MetricsRecordBenchmark {
 
     // An application's own entries, written after the first of the server's and before the rest.
     private static final String APP_COUNT = "ItemsOrdered";
+    private static final MetricsGroup GROUP = MetricsGroup.of("Dependency");
     private static final String APP_TIME = "InventoryTime";
     private static final String APP_PROPERTY = "CustomerTier";
     private static final String APP_NUMBER = "Shard";
@@ -385,19 +386,78 @@ public class MetricsRecordBenchmark {
         return record;
     }
 
+    /** A child of a record that stays open: made and closed. */
     @Benchmark
-    public MetricsRecord child() {
+    public MetricsWriter child() {
         var child = open.newChild();
         child.close();
         return child;
     }
 
     @Benchmark
-    public MetricsRecord childWithOneCount() {
+    public MetricsWriter childWithOneCount() {
         var child = open.newChild();
         child.addCount(APP_COUNT, 1);
         child.close();
         return child;
+    }
+
+    /** A child of a group that the record already has. */
+    @Benchmark
+    public MetricsWriter groupChildWithOneCount() {
+        var child = open.newChild(GROUP);
+        child.addCount(APP_COUNT, 1);
+        child.close();
+        return child;
+    }
+
+    /** A unit of work of its own: a record, which is what a child was before children wrote to their parent. */
+    @Benchmark
+    public MetricsRecord unitOfWork() {
+        var unit = open.newUnitOfWork();
+        unit.close();
+        return unit;
+    }
+
+    @Benchmark
+    public MetricsRecord unitOfWorkWithOneCount() {
+        var unit = open.newUnitOfWork();
+        unit.addCount(APP_COUNT, 1);
+        unit.close();
+        return unit;
+    }
+
+    /** A whole record that has one child: opened, a count through the child, both closed. */
+    @Benchmark
+    public MetricsRecord openOneChildAndClose() {
+        var record = MetricsRecord.open(NO_OP);
+        var child = record.newChild();
+        child.addCount(APP_COUNT, 1);
+        child.close();
+        record.close();
+        return record;
+    }
+
+    /** The same with the child in a group, which the record has to make room for. */
+    @Benchmark
+    public MetricsRecord openOneGroupChildAndClose() {
+        var record = MetricsRecord.open(NO_OP);
+        var child = record.newChild(GROUP);
+        child.addCount(APP_COUNT, 1);
+        child.close();
+        record.close();
+        return record;
+    }
+
+    /** The child closes after the record's owner: the record waits, a deadline is set and cancelled. */
+    @Benchmark
+    public MetricsRecord openOneChildAndCloseTheChildLast() {
+        var record = MetricsRecord.open(NO_OP);
+        var child = record.newChild();
+        child.addCount(APP_COUNT, 1);
+        record.close();
+        child.close();
+        return record;
     }
 
     // ---- reads of a closed record

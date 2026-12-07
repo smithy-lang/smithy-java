@@ -40,6 +40,15 @@ public final class ServerSetting<T> {
             value -> value.longValue() < 0 ? "must not be negative" : null);
     public static final ServerSetting<Duration> SHUTDOWN_GRACE_PERIOD =
             new ServerSetting<>("shutdownGracePeriod", Duration.class, Duration.ofSeconds(10), false, null);
+    /**
+     * How long a request's metrics wait for a child that the application has not closed, once the request has
+     * ended. Zero is not to wait.
+     */
+    public static final ServerSetting<Duration> METRICS_CHILD_GRACE = new ServerSetting<>("metricsChildGrace",
+            Duration.class,
+            Duration.ofSeconds(5),
+            false,
+            value -> value.isNegative() ? "must not be negative" : null);
     public static final ServerSetting<Boolean> AUTHENTICATION_DISABLED =
             new ServerSetting<>("authenticationDisabled", Boolean.class, false, false, null);
     /**
@@ -61,6 +70,7 @@ public final class ServerSetting<T> {
             MAX_CONNECTIONS,
             MAX_CONCURRENT_REQUESTS,
             SHUTDOWN_GRACE_PERIOD,
+            METRICS_CHILD_GRACE,
             AUTHENTICATION_DISABLED,
             ENGINE);
 

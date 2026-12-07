@@ -349,6 +349,23 @@ public final class ServerBuilder {
     }
 
     /**
+     * How long a request's metrics wait for a child that the application made with
+     * {@link software.amazon.smithy.java.metrics.MetricsWriter#newChild()} and has not closed, once the request
+     * has ended. A request's metrics are reported when the request has ended and every child has been closed. If
+     * a child stays open they are reported anyway when this time has passed, and say that they are incomplete:
+     * a record with {@link software.amazon.smithy.java.metrics.MetricsRecord#isComplete()} false, a factory's
+     * unit of work with the property {@link ServerMetrics#INCOMPLETE}. The default is five seconds; zero is not
+     * to wait.
+     *
+     * @throws IllegalArgumentException if the duration is negative
+     */
+    public ServerBuilder metricsChildGrace(Duration grace) {
+        declared.settings.put(ServerSetting.METRICS_CHILD_GRACE,
+                ServerSetting.METRICS_CHILD_GRACE.cast(Objects.requireNonNull(grace, "grace")));
+        return this;
+    }
+
+    /**
      * Adds the authenticator of an auth scheme. A scheme has one authenticator: giving the same one again changes
      * nothing, and a second, different one for the same scheme fails when the server is built.
      */
@@ -527,6 +544,7 @@ public final class ServerBuilder {
                 slots.sinks,
                 slots.metricKeys,
                 slots.metricsFactory,
+                settings.get(ServerSetting.METRICS_CHILD_GRACE),
                 slots.authenticators,
                 settings.get(ServerSetting.AUTHENTICATION_DISABLED),
                 slots.authorizer,

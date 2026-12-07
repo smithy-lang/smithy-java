@@ -7,7 +7,9 @@ package software.amazon.smithy.java.metrics.acmeshaped;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -26,6 +28,8 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
     public static final class Factory implements AcmeMetricsFactory {
         /** The records reported so far, in the order they were completed. */
         public final List<List<String>> reported = new CopyOnWriteArrayList<>();
+        /** For each record of {@link #reported}, what its lines add up to. */
+        public final List<Map<String, Total>> totals = new CopyOnWriteArrayList<>();
         /** Every record started, reported or not, in the order they were started. */
         public final List<RecordingAcmeMetrics> started = new CopyOnWriteArrayList<>();
         /** How many contributors were closed, discards not counted. */
@@ -41,9 +45,22 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
         }
     }
 
+    /**
+     * What a record holds under one group, kind and name once everything written to it has been added up, as
+     * Acme's reporter adds up: a count and a time add the value and the repeats; a level adds the value times
+     * its repeats; a property and a date keep the last value.
+     *
+     * @param sum the sum, or 0 for a property
+     * @param samples the repeats, or 0 for a property
+     * @param text the value of a property or a date, or null
+     */
+    public record Total(double sum, int samples, String text) {}
+
     /** One record, shared by its contributors. */
     private static final class Report {
         final List<String> lines = new ArrayList<>();
+        /** From {@code "[group] kind name"} to its total, in the order first written. */
+        final Map<String, Total> totals = new LinkedHashMap<>();
         int open;
         boolean discarded;
     }
@@ -86,12 +103,36 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
     }
 
     private void line(String line) {
+        line(line, null, null, 0, 0, null);
+    }
+
+    /**
+     * @param kind what is added up, or null for a line that is not
+     * @param sum what the line adds to the sum
+     */
+    private void line(String line, String kind, String name, double sum, int samples, String text) {
         synchronized (report) {
             if (isNotOpen(line)) {
                 return;
             }
             report.lines.add(group.equals(AcmeGroup.DEFAULT_GROUP) ? line : "[" + group.name() + "] " + line);
+            if (kind != null) {
+                String key = key(group, kind, name);
+                Total total = report.totals.get(key);
+                report.totals.put(key,
+                        text != null || total == null
+                                ? new Total(sum, samples, text)
+                                : new Total(total.sum + sum, total.samples + samples, null));
+            }
         }
+    }
+
+    /** The key of a total: the group, the kind ({@code count}, {@code time}, {@code level}, {@code property}) and the name. */
+    public static String key(AcmeGroup group, String kind, String name) {
+        String prefix = group.equals(AcmeGroup.DEFAULT_GROUP)
+                ? ""
+                : "[" + group.name() + (group.attributes().isEmpty() ? "" : " " + group.attributes()) + "] ";
+        return prefix + kind + " " + name;
     }
 
     @Override
@@ -131,6 +172,7 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
             state = 1;
             factory.closes.incrementAndGet();
             if (--report.open == 0 && !report.discarded) {
+                factory.totals.add(Map.copyOf(report.totals));
                 factory.reported.add(List.copyOf(report.lines));
             }
         }
@@ -138,7 +180,7 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
 
     @Override
     public void addProperty(String name, CharSequence value) {
-        line("property " + name + "=" + value);
+        line("property " + name + "=" + value, "property", name, 0, 0, String.valueOf(value));
     }
 
     @Override
@@ -148,17 +190,17 @@ public final class RecordingAcmeMetrics extends AcmeMetrics {
 
     @Override
     public void addCount(String name, double value, AcmeUnit unit, int repeat) {
-        line("count " + name + "=" + value + " " + unit + " x" + repeat);
+        line("count " + name + "=" + value + " " + unit + " x" + repeat, "count", name, value, repeat, null);
     }
 
     @Override
     public void addLevel(String name, double value, AcmeUnit unit, int repeat) {
-        line("level " + name + "=" + value + " " + unit + " x" + repeat);
+        line("level " + name + "=" + value + " " + unit + " x" + repeat, "level", name, value * repeat, repeat, null);
     }
 
     @Override
     public void addTime(String name, double value, AcmeUnit unit, int repeat) {
-        line("time " + name + "=" + value + " " + unit + " x" + repeat);
+        line("time " + name + "=" + value + " " + unit + " x" + repeat, "time", name, value, repeat, null);
     }
 
     @Override

@@ -22,7 +22,10 @@ package software.amazon.smithy.java.metrics;
  * <li>to call {@code close()} on it exactly once, whatever happens to the request, and to call nothing on it
  *     afterwards;
  * <li>never to make two calls on it at the same time, from whatever threads the application writes;
- * <li>to treat each child it returns from {@code newChild()} in the same way, as a unit of its own;
+ * <li>to treat each child it returns from {@code newChild()} in the same way: one caller at a time, one
+ *     {@code close()}. A child that the application never closes is closed by the server once the request has
+ *     ended and the server's grace period has passed;
+ * <li>not to call {@code newUnitOfWork()} on it: for a unit of work of its own the server calls this factory;
  * <li>to keep whatever it throws away from the request.
  * </ul>
  * So a writer made here needs no lock and no memory of having been closed. What stays with the implementation:

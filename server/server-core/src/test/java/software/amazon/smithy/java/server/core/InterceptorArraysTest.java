@@ -464,6 +464,7 @@ class InterceptorArraysTest {
                 base.metricsSinks(),
                 base.metricKeys(),
                 base.metricsFactory(),
+                base.metricsChildGrace(),
                 base.authenticators(),
                 base.authenticationDisabled(),
                 base.authorizer(),

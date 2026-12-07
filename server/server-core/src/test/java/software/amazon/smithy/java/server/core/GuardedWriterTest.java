@@ -15,18 +15,24 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.LevelKey;
 import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsTimer;
 import software.amazon.smithy.java.metrics.MetricsWriter;
+import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
 
@@ -78,6 +84,10 @@ class GuardedWriterTest {
         /** What {@code newChild()} returns; made when first asked for. */
         volatile Unit child;
         volatile boolean nullChild;
+        /** Whether each {@code newChild} returns a new unit, kept in {@link #children}, instead of {@link #child}. */
+        volatile boolean freshChildren;
+        final List<Unit> children = new CopyOnWriteArrayList<>();
+        volatile Supplier<Unit> childTemplate;
 
         Unit child() {
             Unit child = this.child;
@@ -147,7 +157,31 @@ class GuardedWriterTest {
             if (nullChild) {
                 return null;
             }
-            return child();
+            return nextChild();
+        }
+
+        @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            call("newChild " + group.name());
+            if (nullChild) {
+                return null;
+            }
+            return nextChild();
+        }
+
+        /** A guard asks the factory for a unit of work of its own, never the unit. */
+        @Override
+        public MetricsWriter newUnitOfWork() {
+            throw new AssertionError("newUnitOfWork() was called on a unit");
+        }
+
+        private Unit nextChild() {
+            if (!freshChildren) {
+                return child();
+            }
+            Unit child = childTemplate.get();
+            children.add(child);
+            return child;
         }
 
         @Override
@@ -704,6 +738,9 @@ class GuardedWriterTest {
         child.close();
         child.close();
         child.addCount("Late", 1);
+        // The request's unit waits for every child, and is closed with the last of them.
+        assertThat(unit.closes).hasValue(0);
+        grandchild.close();
 
         assertThat(unit.calls).containsExactly("newChild", "close");
         assertThat(unit.child().calls).containsExactly(
@@ -1074,5 +1111,520 @@ class GuardedWriterTest {
             assertThat(System.nanoTime()).isLessThan(deadline);
             Thread.onSpinWait();
         }
+    }
+
+    // ---- the family: a request's unit waits for its children, and not for ever
+
+    private static GuardedWriter request(Unit unit, Duration grace) {
+        return request(unit, grace, null);
+    }
+
+    private static GuardedWriter request(Unit unit, Duration grace, MetricsWriterFactory factory) {
+        unit.freshChildren = true;
+        if (unit.childTemplate == null) {
+            unit.childTemplate = GuardedWriterTest::fresh;
+        }
+        return GuardedWriter.adopt(unit, false, new GuardedWriter.Settings(factory, grace.toNanos()));
+    }
+
+    /** A unit whose children, at any depth, are units of their own. */
+    private static Unit fresh() {
+        var unit = new Unit();
+        unit.freshChildren = true;
+        unit.childTemplate = GuardedWriterTest::fresh;
+        return unit;
+    }
+
+    /** Deadlines that tests before this one left running. */
+    private int waitingBefore;
+
+    @BeforeEach
+    void countTheDeadlinesAlreadyRunning() {
+        waitingBefore = GuardedWriter.waiting();
+    }
+
+    private int waiting() {
+        return GuardedWriter.waiting() - waitingBefore;
+    }
+
+    @AfterEach
+    void restoreTheFamilysHooks() {
+        GuardedWriter.timer = null;
+        GuardedWriter.starter = GuardedWriter::startExpiry;
+    }
+
+    private static void await(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        assertThat(condition.getAsBoolean()).isTrue();
+    }
+
+    private static void assertClosedOnce(Unit unit) {
+        assertThat(unit.closes).as("closes").hasValue(1);
+        unit.assertUsedProperly();
+    }
+
+    @Test
+    void aRequestWhoseChildrenHaveClosedIsClosedWhenItEnds() {
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofSeconds(30));
+        try (MetricsWriter child = writer.newChild();
+                MetricsWriter grouped = writer.newChild(MetricsGroup.of("Group"))) {
+            child.addCount("Items", 1);
+            grouped.addCount("Items", 2);
+        }
+        assertThat(unit.closes).hasValue(0);
+        writer.end();
+
+        assertClosedOnce(unit);
+        assertThat(unit.children).hasSize(2).allSatisfy(GuardedWriterTest::assertClosedOnce);
+        assertThat(unit.calls).containsExactly("newChild", "newChild Group", "close");
+        assertThat(waiting()).isZero();
+    }
+
+    @Test
+    void aRequestThatEndsWithAChildOpenIsClosedWhenTheLastChildCloses() throws Exception {
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofSeconds(30));
+        MetricsWriter first = writer.newChild();
+        MetricsWriter second = writer.newChild();
+        writer.end();
+        writer.end();
+
+        // The request has ended for the application, and its unit is still open.
+        assertThat(writer.isEnded()).isTrue();
+        writer.addCount("Late", 1);
+        assertThat(writer.newChild()).isSameAs(MetricsRecord.disabled());
+        assertThat(unit.closes).hasValue(0);
+        assertThat(waiting()).isEqualTo(1);
+
+        // A child of a child joins the same family and the deadline that is running.
+        MetricsWriter nested = first.newChild();
+        assertThat(nested).isInstanceOf(GuardedWriter.class);
+        assertThat(waiting()).isEqualTo(1);
+        first.addCount("Items", 1);
+        first.close();
+        second.close();
+        assertThat(unit.closes).hasValue(0);
+        var closer = new Thread(nested::close);
+        closer.start();
+        closer.join();
+
+        assertClosedOnce(unit);
+        assertThat(waiting()).isZero();
+        assertThat(unit.calls).containsExactly("newChild", "newChild", "close");
+        assertThat(unit.children).hasSize(2).allSatisfy(GuardedWriterTest::assertClosedOnce);
+        assertClosedOnce(unit.children.get(0).children.get(0));
+        assertThat(reports).isEmpty();
+    }
+
+    @Test
+    void aChildLeftOpenIsEndedByTheServerAndTheRequestIsMarkedIncomplete() throws Exception {
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofMillis(20));
+        MetricsWriter left = writer.newChild();
+        MetricsWriter nested = left.newChild(MetricsGroup.of("Group"));
+        MetricsWriter closed = writer.newChild();
+        left.addCount("Items", 1);
+        closed.close();
+        writer.end();
+        assertThat(unit.closes).hasValue(0);
+        await(() -> unit.closes.get() == 1);
+
+        // The mark, and only then the close.
+        assertThat(unit.calls).containsExactly("newChild", "newChild", "property Incomplete true String", "close");
+        assertClosedOnce(unit);
+        Unit leftUnit = unit.children.get(0);
+        assertClosedOnce(leftUnit);
+        assertClosedOnce(leftUnit.children.get(0));
+        assertClosedOnce(unit.children.get(1));
+        assertThat(leftUnit.calls).containsExactly("newChild Group", "count Items 1.0 ONE x1", "close");
+
+        // What comes later reaches nothing.
+        left.addCount("Late", 1);
+        nested.addCount("Late", 1);
+        left.close();
+        nested.close();
+        assertThat(left.newChild()).isSameAs(MetricsRecord.disabled());
+        assertThat(leftUnit.afterClose).hasValue(0);
+        assertThat(leftUnit.closes).hasValue(1);
+        assertThat(reports).isEmpty();
+    }
+
+    @Test
+    void withNoGracePeriodARequestDoesNotWaitForItsChildren() {
+        var unit = new Unit();
+        var writer = request(unit, Duration.ZERO);
+        MetricsWriter left = writer.newChild();
+        writer.end();
+
+        assertThat(unit.calls).containsExactly("newChild", "property Incomplete true String", "close");
+        assertClosedOnce(unit.children.get(0));
+        left.close();
+        assertClosedOnce(unit.children.get(0));
+        assertThat(waiting()).isZero();
+    }
+
+    @Test
+    void ifNoDeadlineCanBeSetTheRequestEndsAtOnce() {
+        var broken = new ScheduledThreadPoolExecutor(1);
+        broken.shutdownNow();
+        GuardedWriter.timer = broken;
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofSeconds(30));
+        writer.newChild();
+        writer.end();
+        assertThat(unit.calls).containsExactly("newChild", "property Incomplete true String", "close");
+        assertClosedOnce(unit.children.get(0));
+    }
+
+    @Test
+    void ifTheEndOfAFamilyCannotBeHandedOverItIsMadeOnTheTimersThread() throws Exception {
+        var attempts = new AtomicInteger();
+        GuardedWriter.starter = expiry -> {
+            attempts.incrementAndGet();
+            throw new OutOfMemoryError("no thread");
+        };
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofMillis(5));
+        writer.newChild();
+        writer.end();
+        await(() -> unit.closes.get() == 1);
+        assertThat(attempts).hasValue(1);
+        assertClosedOnce(unit);
+        assertClosedOnce(unit.children.get(0));
+    }
+
+    @Test
+    void aMarkThatFailsStillLeavesEveryUnitClosed() {
+        var unit = new Unit() {
+            @Override
+            public void addProperty(String name, Object value) {
+                super.addProperty(name, value);
+                throw new IllegalStateException("no properties");
+            }
+        };
+        var writer = request(unit, Duration.ZERO);
+        writer.newChild();
+        writer.end();
+        assertClosedOnce(unit);
+        assertClosedOnce(unit.children.get(0));
+        assertThat(reports).hasSize(1);
+        assertThat(reports.get(0)).contains("could not be marked incomplete").contains("no properties");
+    }
+
+    @Test
+    void aChildsCloseRacingTheDeadlineClosesEveryUnitOnce() throws Exception {
+        int incomplete = 0;
+        for (int round = 0; round < 1_000; round++) {
+            var unit = new Unit();
+            var writer = request(unit, Duration.ofMillis(1));
+            MetricsWriter child = writer.newChild();
+            MetricsWriter other = writer.newChild();
+            writer.end();
+            // From well before the deadline to well after it.
+            long until = System.nanoTime() + (round % 200) * 15_000;
+            while (System.nanoTime() < until) {
+                Thread.onSpinWait();
+            }
+            child.close();
+            other.close();
+            await(() -> unit.closes.get() == 1);
+            Thread.yield();
+            assertClosedOnce(unit);
+            // Whoever ended a child, its unit's close is on its way: the unit is closed by the time both are done.
+            for (Unit childUnit : unit.children) {
+                await(() -> childUnit.closes.get() == 1);
+                assertClosedOnce(childUnit);
+            }
+            incomplete += unit.calls.contains("property Incomplete true String") ? 1 : 0;
+        }
+        assertThat(incomplete).isBetween(1, 999);
+    }
+
+    @Test
+    void aChildAskedForOnceTheDeadlineHasComeIsRefusedAndLeavesItsParentUsable() throws Exception {
+        var claimed = new CountDownLatch(1);
+        var go = new CountDownLatch(1);
+        GuardedWriter.starter = expiry -> Thread.ofVirtual().start(() -> {
+            claimed.countDown();
+            try {
+                go.await();
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+            expiry.run();
+        });
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofMillis(5));
+        MetricsWriter child = writer.newChild();
+        writer.end();
+        assertThat(claimed.await(10, TimeUnit.SECONDS)).isTrue();
+
+        // The family has ended; the worker has not reached the child yet, which still takes writes.
+        assertThat(child.newChild()).isSameAs(MetricsRecord.disabled());
+        assertThat(child.newChild(MetricsGroup.of("Group"))).isSameAs(MetricsRecord.disabled());
+        child.addCount("Items", 1);
+        Unit childUnit = unit.children.get(0);
+        // The child's unit was not asked for a child, and the refused calls left the guard free.
+        assertThat(childUnit.calls).containsExactly("count Items 1.0 ONE x1");
+        go.countDown();
+        await(() -> unit.closes.get() == 1);
+
+        assertClosedOnce(unit);
+        assertClosedOnce(childUnit);
+        assertThat(childUnit.children).isEmpty();
+        assertThat(unit.calls).containsExactly("newChild", "property Incomplete true String", "close");
+    }
+
+    @Test
+    void aChildThatIsStillBeingMadeWhenTheRequestEndsIsWaitedForAndClosedIfItComesTooLate() throws Exception {
+        var asked = new CountDownLatch(1);
+        var answer = new CountDownLatch(1);
+        var unit = new Unit();
+        unit.childTemplate = () -> new Unit() {
+            @Override
+            public boolean isEnabled() {
+                asked.countDown();
+                try {
+                    answer.await();
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                return true;
+            }
+        };
+        var writer = request(unit, Duration.ofMillis(20));
+        var made = new AtomicReference<MetricsWriter>();
+        var maker = new Thread(() -> made.set(writer.newChild()));
+        maker.start();
+        assertThat(asked.await(10, TimeUnit.SECONDS)).isTrue();
+
+        // The child exists and has no guard yet. The request ends: its unit must wait for the child.
+        writer.end();
+        assertThat(unit.closes).hasValue(0);
+        // The deadline comes first.
+        await(() -> unit.closes.get() == 1);
+        assertThat(unit.calls).containsExactly("newChild", "property Incomplete true String", "close");
+        answer.countDown();
+        maker.join();
+
+        assertThat(made.get()).isSameAs(MetricsRecord.disabled());
+        assertClosedOnce(unit);
+        assertClosedOnce(unit.children.get(0));
+        assertThat(unit.children.get(0).calls).containsExactly("close");
+    }
+
+    @Test
+    void aChildThatComesToNothingAfterTheRequestHasEndedLetsTheRequestsUnitClose() throws Exception {
+        var asked = new CountDownLatch(1);
+        var answer = new CountDownLatch(1);
+        var unit = new Unit();
+        unit.childTemplate = () -> new Unit() {
+            @Override
+            public boolean isEnabled() {
+                asked.countDown();
+                try {
+                    answer.await();
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                return false;
+            }
+        };
+        var writer = request(unit, Duration.ofSeconds(30));
+        var made = new AtomicReference<MetricsWriter>();
+        var maker = new Thread(() -> made.set(writer.newChild()));
+        maker.start();
+        assertThat(asked.await(10, TimeUnit.SECONDS)).isTrue();
+        writer.end();
+        assertThat(unit.closes).hasValue(0);
+        answer.countDown();
+        maker.join();
+
+        // The child records nothing: it was closed, and with it the last thing the request waited for.
+        assertThat(made.get()).isSameAs(MetricsRecord.disabled());
+        assertClosedOnce(unit);
+        assertClosedOnce(unit.children.get(0));
+        assertThat(unit.calls).containsExactly("newChild", "close");
+        assertThat(waiting()).isZero();
+    }
+
+    @Test
+    void holdingTheRequestsWriterWhileAnotherThreadClosesAChildItHoldsDoesNotDeadlock() throws Exception {
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofSeconds(30));
+        MetricsWriter child = writer.newChild();
+        writer.end();
+        var bothHold = new CyclicBarrier(2);
+        var first = new Thread(() -> {
+            synchronized (writer) {
+                await(bothHold);
+                child.addCount("Items", 1);
+            }
+        });
+        var second = new Thread(() -> {
+            synchronized (child) {
+                await(bothHold);
+                // The last child: this closes the request's unit too, which must not need the request's monitor.
+                child.close();
+            }
+        });
+        first.start();
+        second.start();
+        first.join(TimeUnit.SECONDS.toMillis(10));
+        second.join(TimeUnit.SECONDS.toMillis(10));
+        assertThat(first.isAlive()).isFalse();
+        assertThat(second.isAlive()).isFalse();
+        assertClosedOnce(unit);
+        assertClosedOnce(unit.children.get(0));
+    }
+
+    @Test
+    void aRequestEndedFromInsideACallOnItsUnitWaitsForItsChildrenOnceTheCallHasReturned() {
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofSeconds(30));
+        MetricsWriter child = writer.newChild();
+        unit.during = writer::end;
+        writer.addCount("Items", 1);
+        unit.during = () -> {};
+
+        // The end came from inside the call; the unit was not closed there, and it is not closed now either.
+        assertThat(writer.isEnded()).isTrue();
+        assertThat(unit.closes).hasValue(0);
+        assertThat(waiting()).isEqualTo(1);
+        child.close();
+        assertClosedOnce(unit);
+        assertThat(waiting()).isZero();
+    }
+
+    @Test
+    void aChildClosedFromInsideACallOnTheRequestsUnitIsClosedAndCounted() {
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofSeconds(30));
+        MetricsWriter child = writer.newChild();
+        unit.during = child::close;
+        writer.addCount("Items", 1);
+        unit.during = () -> {};
+        assertClosedOnce(unit.children.get(0));
+        writer.end();
+        assertClosedOnce(unit);
+        assertThat(waiting()).isZero();
+    }
+
+    @Test
+    void aUnitOfWorkOfItsOwnComesFromTheFactoryAlsoOnceTheRequestHasEnded() {
+        var opened = new ArrayList<Unit>();
+        MetricsWriterFactory factory = () -> {
+            var unit = new Unit();
+            opened.add(unit);
+            return unit;
+        };
+        var unit = new Unit();
+        var writer = request(unit, Duration.ofSeconds(30), factory);
+        MetricsWriter child = writer.newChild();
+
+        MetricsWriter early = writer.newUnitOfWork();
+        MetricsWriter fromChild = child.newUnitOfWork();
+        child.close();
+        writer.end();
+        // The request has ended and its unit is closed. Nothing more is called on it.
+        MetricsWriter late = writer.newUnitOfWork();
+        MetricsWriter lateFromChild = child.newUnitOfWork();
+        assertThat(opened).hasSize(4);
+        assertClosedOnce(unit);
+        assertThat(unit.calls).containsExactly("newChild", "close");
+
+        for (MetricsWriter own : List.of(early, fromChild, late, lateFromChild)) {
+            assertThat(own).isInstanceOf(GuardedWriter.class);
+            own.addCount("Items", 1);
+            // Its creator closes it, and it has children and units of its own.
+            try (MetricsWriter grandchild = own.newChild()) {
+                grandchild.addCount("Items", 1);
+            }
+            own.newUnitOfWork().close();
+            own.close();
+            own.close();
+        }
+        assertThat(opened).hasSize(8).allSatisfy(GuardedWriterTest::assertClosedOnce);
+        assertThat(opened.get(0).calls).containsExactly("count Items 1.0 ONE x1", "newChild", "close");
+    }
+
+    @Test
+    void aUnitOfWorkOfItsOwnThatCannotBeOpenedRecordsNothing() {
+        var unit = new Unit();
+        // No factory: a guard that was made by hand.
+        assertThat(loaned(unit).newUnitOfWork()).isSameAs(MetricsRecord.disabled());
+
+        assertThat(request(unit, Duration.ZERO, () -> null).newUnitOfWork()).isSameAs(MetricsRecord.disabled());
+        assertThat(reports).hasSize(1);
+        assertThat(reports.get(0)).contains("returned null");
+
+        MetricsWriterFactory failing = () -> {
+            throw new IllegalStateException("closed for the day");
+        };
+        assertThat(request(unit, Duration.ZERO, failing).newUnitOfWork()).isSameAs(MetricsRecord.disabled());
+        assertThat(reports).hasSize(2);
+        assertThat(reports.get(1)).contains("closed for the day");
+
+        var nothing = new Unit();
+        nothing.enabled = false;
+        assertThat(request(unit, Duration.ZERO, () -> nothing).newUnitOfWork()).isSameAs(MetricsRecord.disabled());
+        assertClosedOnce(nothing);
+        assertThat(unit.calls).isEmpty();
+    }
+
+    @Test
+    void childrenMadeAndClosedFromManyThreadsWhileTheRequestEndsLeaveEveryUnitClosedOnce() throws Exception {
+        int threads = 6;
+        var pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int round = 0; round < 500; round++) {
+                var unit = new Unit();
+                var writer = request(unit, round % 2 == 0 ? Duration.ofNanos(50_000) : Duration.ofSeconds(30));
+                MetricsWriter seed = writer.newChild();
+                var barrier = new CyclicBarrier(threads);
+                var done = new CountDownLatch(threads);
+                for (int i = 0; i < threads; i++) {
+                    int id = i;
+                    pool.execute(() -> {
+                        try {
+                            barrier.await();
+                            if (id == 0) {
+                                writer.end();
+                            } else if (id == 1) {
+                                seed.close();
+                            } else {
+                                for (int n = 0; n < 5; n++) {
+                                    MetricsWriter child = id % 2 == 0 ? seed.newChild() : writer.newChild();
+                                    child.addCount("Items", 1);
+                                    child.close();
+                                }
+                            }
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        } finally {
+                            done.countDown();
+                        }
+                    });
+                }
+                assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+                await(() -> unit.closes.get() == 1);
+                assertClosedOnce(unit);
+                var all = new ArrayList<Unit>(unit.children);
+                for (Unit child : unit.children) {
+                    all.addAll(child.children);
+                }
+                for (Unit child : all) {
+                    await(() -> child.closes.get() == 1);
+                    assertClosedOnce(child);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(reports).isEmpty();
     }
 }

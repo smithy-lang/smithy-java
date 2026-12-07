@@ -7,13 +7,17 @@ package software.amazon.smithy.java.metrics.acmeshaped;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -21,7 +25,9 @@ import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.LevelKey;
 import software.amazon.smithy.java.metrics.Metric;
 import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
+import software.amazon.smithy.java.metrics.MetricsVisitor;
 import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
@@ -163,7 +169,7 @@ class AcmeShapedBridgeTest {
                 "time BridgeDependency=1.5 ms x1",
                 "time Dependency=3.0 ms x2",
                 "level QueueDepth=4.0  x1",
-                "level BridgeLoad=150.0 % x2");
+                "level BridgeLoad=75.0 % x2");
         assertThat(factory.reported).isEmpty();
 
         writer.close();
@@ -233,14 +239,14 @@ class AcmeShapedBridgeTest {
     }
 
     @Test
-    void aChildCanInsteadBeARecordOfItsOwn() {
+    void aUnitOfWorkOfItsOwnIsAnAcmeRecordOfItsOwn() {
         var factory = new RecordingAcmeMetrics.Factory();
-        MetricsWriter request = AcmeWriter.factory(factory, true).open();
+        MetricsWriter request = AcmeWriter.factory(factory).open();
         request.addProperty("Name", "request");
 
-        MetricsWriter child = request.newChild();
+        MetricsWriter child = request.newUnitOfWork();
         child.addProperty("Name", "child");
-        try (MetricsWriter grandchild = child.newChild()) {
+        try (MetricsWriter grandchild = child.newUnitOfWork()) {
             grandchild.addProperty("Name", "grandchild");
         }
         request.close();
@@ -320,7 +326,7 @@ class AcmeShapedBridgeTest {
                 new Metric.Time("Dependency", Duration.ofNanos(1_500_000), 3),
                 new Metric.Time("Tiny", Duration.ZERO, 1),
                 new Metric.Time("Long", Duration.ofMinutes(2), 1),
-                new Metric.Level("Load", 150, 2, MetricUnit.PERCENT),
+                new Metric.Level("Load", 300, 2, MetricUnit.PERCENT),
                 new Metric.Level("Depth", 4, 1, MetricUnit.ONE),
                 new Metric.Property("Tenant", "acme"),
                 new Metric.Property("Deadline", "1970-01-01T00:00:00.001Z"));
@@ -370,8 +376,6 @@ class AcmeShapedBridgeTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> acme.addDate("Never", Double.NaN)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> acme.addDate("FarAway", 1e18)).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> acme.newMetrics(new AcmeGroup("ServiceMetrics")))
-                .isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> acme.addMetric("TaxCalcTime", 57, 3, AcmeUnit.MILLISECOND))
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> acme.addMetric("TaxCalcTime", 57, AcmeUnit.MILLISECOND))
@@ -412,18 +416,226 @@ class AcmeShapedBridgeTest {
     }
 
     @Test
-    void aContributorThatOutlivesTheRequestWritesNothing() {
+    void aContributorThatOutlivesTheRequestHoldsItsRecordAsItHoldsAnAcmeRecord() {
         var delivered = new ArrayList<MetricsRecord>();
         var request = MetricsRecord.open(delivered::add, this);
-        AcmeMetrics contributor = new WriterBackedAcmeMetrics(request).newMetrics();
+        AcmeMetrics acme = new WriterBackedAcmeMetrics(request);
+        AcmeMetrics contributor = acme.newMetrics();
+        AcmeMetrics grouped = contributor.newMetrics(new AcmeGroup("ServiceMetrics", Map.of("Operation", "Charge")));
 
         request.close(this);
-        // The request's end is the server's. The contributor is still open, and what it writes is dropped.
+        // The request's end is the server's. The contributors are children of the record, which waits for them.
+        assertThat(delivered).isEmpty();
         contributor.addCount("Late", 1, AcmeUnit.ONE);
+        grouped.addLevel("Depth", 10, AcmeUnit.ONE, 3);
+        // The adapter itself writes to the request's own writer, which has ended.
+        acme.addCount("Late", 100, AcmeUnit.ONE);
         contributor.close();
+        assertThat(delivered).isEmpty();
+        grouped.close();
 
         assertThat(delivered).containsExactly(request);
-        assertThat(request.metrics()).isEmpty();
+        assertThat(request.metrics()).containsExactly(new Metric.Count("Late", 1, 1, MetricUnit.ONE));
+        var group = MetricsGroup.of("ServiceMetrics", Map.of("Operation", "Charge"));
+        assertThat(request.groups()).containsExactly(group);
+        assertThat(request.metrics(group)).containsExactly(new Metric.Level("Depth", 30, 3, MetricUnit.ONE));
+    }
+
+    // ---- the two directions agree
+
+    /** What a handler does with the metrics it is given, written once and run against both kinds of unit of work. */
+    private static void handle(MetricsWriter metrics) {
+        var service = MetricsGroup.of("ServiceMetrics", Map.of("ServiceName", "Payments"));
+        metrics.addCount("Items", 2);
+        metrics.addProperty("Tier", "owner");
+        try (MetricsWriter call = metrics.newChild()) {
+            call.addCount("Items", 3);
+            call.addCount("Bytes", 100, MetricUnit.BYTES, 4);
+            call.addTimeNanos("Call", 2_000_000);
+            call.addLevel("Depth", 30, MetricUnit.ONE, 3);
+            call.addProperty("Tier", "child");
+            try (MetricsWriter nested = call.newChild(service)) {
+                nested.addCount("Calls", 1);
+                nested.addLevel("Depth", 8, MetricUnit.ONE, 2);
+            }
+        }
+        MetricsWriter late = metrics.newChild(service);
+        try (MetricsWriter again = metrics.newChild(service)) {
+            again.addCount("Calls", 1);
+            again.addTimeNanos("Latency", 6_000_000, 3);
+            again.addProperty("Operation", "Charge");
+        }
+        metrics.addTimeNanos("Call", 1_000_000);
+        metrics.addLevel("Depth", 5);
+        // Closed after the owner, by the caller.
+        late.addCount("Calls", 1);
+        late.addLevel("Depth", 1);
+        HELD.set(late);
+    }
+
+    private static final ThreadLocal<MetricsWriter> HELD = new ThreadLocal<>();
+
+    /** A record, as a sink sees it, in the terms of {@link RecordingAcmeMetrics.Total}. */
+    private static Map<String, RecordingAcmeMetrics.Total> totals(MetricsRecord record) {
+        var totals = new HashMap<String, RecordingAcmeMetrics.Total>();
+        var groups = new ArrayList<MetricsGroup>();
+        groups.add(MetricsGroup.DEFAULT);
+        groups.addAll(record.groups());
+        for (MetricsGroup group : groups) {
+            AcmeGroup acme = AcmeGroup.of(group);
+            record.forEach(group, new MetricsVisitor() {
+                @Override
+                public void count(String name, double sum, int samples, MetricUnit unit) {
+                    totals.put(RecordingAcmeMetrics.key(acme, "count", name),
+                            new RecordingAcmeMetrics.Total(sum, samples, null));
+                }
+
+                @Override
+                public void time(String name, long totalNanos, int samples) {
+                    totals.put(RecordingAcmeMetrics.key(acme, "time", name),
+                            new RecordingAcmeMetrics.Total(totalNanos / 1e6, samples, null));
+                }
+
+                @Override
+                public void level(String name, double sum, int samples, MetricUnit unit) {
+                    totals.put(RecordingAcmeMetrics.key(acme, "level", name),
+                            new RecordingAcmeMetrics.Total(sum, samples, null));
+                }
+
+                @Override
+                public void property(String name, String value) {
+                    totals.put(RecordingAcmeMetrics.key(acme, "property", name),
+                            new RecordingAcmeMetrics.Total(0, 0, value));
+                }
+            });
+        }
+        return totals;
+    }
+
+    @Test
+    void theSameCodeReportsTheSameThroughARecordAndThroughAnAcmeRecord() {
+        var delivered = new ArrayList<MetricsRecord>();
+        var record = MetricsRecord.open(delivered::add);
+        handle(record);
+        record.close();
+        assertThat(delivered).isEmpty();
+        HELD.get().close();
+        assertThat(delivered).containsExactly(record);
+
+        var factory = new RecordingAcmeMetrics.Factory();
+        MetricsWriter acme = AcmeWriter.factory(factory).open();
+        handle(acme);
+        acme.close();
+        assertThat(factory.reported).isEmpty();
+        HELD.get().close();
+        assertThat(factory.reported).hasSize(1);
+
+        Map<String, RecordingAcmeMetrics.Total> ours = totals(record);
+        Map<String, RecordingAcmeMetrics.Total> theirs = factory.totals.get(0);
+        assertThat(ours.keySet()).isEqualTo(theirs.keySet());
+        assertThat(ours).hasSize(9);
+        for (var entry : ours.entrySet()) {
+            RecordingAcmeMetrics.Total a = entry.getValue();
+            RecordingAcmeMetrics.Total b = theirs.get(entry.getKey());
+            assertThat(a.samples()).as(entry.getKey()).isEqualTo(b.samples());
+            assertThat(a.text()).as(entry.getKey()).isEqualTo(b.text());
+            // A level goes through a division and a multiplication on its way to Acme and back.
+            assertThat(a.sum()).as(entry.getKey()).isCloseTo(b.sum(), within(Math.abs(b.sum()) * 1e-12));
+        }
+        // What it adds up to, spelled out for the entries that more than one writer wrote to.
+        assertThat(ours.get("count Items")).isEqualTo(new RecordingAcmeMetrics.Total(5, 2, null));
+        assertThat(ours.get("level Depth")).isEqualTo(new RecordingAcmeMetrics.Total(35, 4, null));
+        assertThat(ours.get("property Tier").text()).isEqualTo("child");
+        assertThat(ours.get("[ServiceMetrics {ServiceName=Payments}] count Calls"))
+                .isEqualTo(new RecordingAcmeMetrics.Total(3, 3, null));
+        assertThat(ours.get("[ServiceMetrics {ServiceName=Payments}] level Depth"))
+                .isEqualTo(new RecordingAcmeMetrics.Total(9, 3, null));
+    }
+
+    @Test
+    void theSameCodeAgainstTheAcmeTypeReportsTheSameOverARecordAndOverAnAcmeRecord() {
+        var delivered = new ArrayList<MetricsRecord>();
+        var record = MetricsRecord.open(delivered::add);
+        AcmeMetrics adapter = WriterBackedAcmeMetrics.factory(() -> record).newMetrics();
+        library(adapter);
+        assertThat(delivered).containsExactly(record);
+
+        var factory = new RecordingAcmeMetrics.Factory();
+        library(factory.newMetrics());
+        assertThat(factory.reported).hasSize(1);
+
+        Map<String, RecordingAcmeMetrics.Total> ours = totals(record);
+        Map<String, RecordingAcmeMetrics.Total> theirs = factory.totals.get(0);
+        assertThat(ours.keySet()).isEqualTo(theirs.keySet());
+        for (var entry : ours.entrySet()) {
+            RecordingAcmeMetrics.Total a = entry.getValue();
+            RecordingAcmeMetrics.Total b = theirs.get(entry.getKey());
+            assertThat(a.samples()).as(entry.getKey()).isEqualTo(b.samples());
+            assertThat(a.text()).as(entry.getKey()).isEqualTo(b.text());
+            assertThat(a.sum()).as(entry.getKey()).isCloseTo(b.sum(), within(Math.abs(b.sum()) * 1e-12));
+        }
+        assertThat(ours.get("level Depth")).isEqualTo(new RecordingAcmeMetrics.Total(10 * 3 + 4 * 2 + 7, 6, null));
+        assertThat(ours.get("[ServiceMetrics] level Latency")).isEqualTo(new RecordingAcmeMetrics.Total(24, 4, null));
+    }
+
+    /** What a library written against the Acme type does, closing its contributors in an order of its own. */
+    private static void library(AcmeMetrics metrics) {
+        var service = new AcmeGroup("ServiceMetrics");
+        AcmeMetrics first = metrics.newMetrics();
+        AcmeMetrics grouped = first.newMetrics(service);
+        AcmeMetrics groupedAgain = metrics.newMetrics(service);
+        metrics.addLevel("Depth", 10, AcmeUnit.ONE, 3);
+        first.addLevel("Depth", 4, AcmeUnit.ONE, 2);
+        first.addCount("Items", 2, AcmeUnit.ONE, 2);
+        grouped.addLevel("Latency", 5, AcmeUnit.MILLISECOND, 3);
+        groupedAgain.addLevel("Latency", 9, AcmeUnit.MILLISECOND, 1);
+        grouped.addCount("Calls", 1, AcmeUnit.ONE);
+        metrics.addProperty("Tier", "gold");
+        // The first contributor is closed before the record's owner, the others after it.
+        first.close();
+        metrics.addLevel("Depth", 7, AcmeUnit.ONE);
+        metrics.close();
+        groupedAgain.addCount("Calls", 1, AcmeUnit.ONE);
+        groupedAgain.close();
+        grouped.close();
+    }
+
+    @Test
+    void aLevelOfManySamplesIsItsMeanOnTheWayToAcmeAndBack() {
+        var factory = new RecordingAcmeMetrics.Factory();
+        MetricsWriter writer = AcmeWriter.factory(factory).open();
+        writer.addLevel("Depth", 30, MetricUnit.ONE, 3);
+        writer.addLevel("Third", 1, MetricUnit.ONE, 3);
+        // Too small to be divided: the mean is zero, and so is what Acme makes of it.
+        writer.addLevel("Tiny", Double.MIN_VALUE * 2, MetricUnit.ONE, 5);
+        writer.close();
+        var totals = factory.totals.get(0);
+        assertThat(factory.reported.get(0)).contains("level Depth=10.0  x3");
+        assertThat(totals.get("level Depth")).isEqualTo(new RecordingAcmeMetrics.Total(30, 3, null));
+        assertThat(totals.get("level Third").sum()).isCloseTo(1, within(1e-12));
+        assertThat(totals.get("level Tiny")).isEqualTo(new RecordingAcmeMetrics.Total(0, 5, null));
+
+        var delivered = new ArrayList<MetricsRecord>();
+        try (AcmeMetrics acme =
+                WriterBackedAcmeMetrics.factory(() -> MetricsRecord.open(delivered::add)).newMetrics()) {
+            acme.addLevel("Depth", 10, AcmeUnit.ONE, 3);
+        }
+        assertThat(delivered.get(0).find(Metric.Level.class, "Depth"))
+                .isEqualTo(new Metric.Level("Depth", 30, 3, MetricUnit.ONE));
+    }
+
+    @Test
+    void aGroupIsTheSameGroupOnBothSides() {
+        var group = MetricsGroup.of("ServiceMetrics", Map.of("b", "2", "a", "1"));
+        AcmeGroup acme = AcmeGroup.of(group);
+        assertThat(acme).isEqualTo(new AcmeGroup("ServiceMetrics", Map.of("a", "1", "b", "2")));
+        assertThat(acme.toMetricsGroup()).isEqualTo(group);
+        assertThat(AcmeGroup.of(MetricsGroup.DEFAULT)).isSameAs(AcmeGroup.DEFAULT_GROUP);
+        assertThat(AcmeGroup.DEFAULT_GROUP.toMetricsGroup()).isSameAs(MetricsGroup.DEFAULT);
+        assertThat(new AcmeGroup("G")).isEqualTo(new AcmeGroup("G", Map.of()));
+        // What a group of this library cannot be is refused, not changed into something else.
+        assertThatThrownBy(() -> new AcmeGroup("G", Map.of("", "1")).toMetricsGroup())
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -492,6 +704,8 @@ class AcmeShapedBridgeTest {
         final AtomicInteger writes = new AtomicInteger();
         final AtomicInteger closes = new AtomicInteger();
         final AtomicInteger afterClose = new AtomicInteger();
+        /** The writer and its children that are open: the unit of work ends when the last has closed. */
+        final AtomicInteger handles = new AtomicInteger(1);
         volatile CountDownLatch entered;
         volatile CountDownLatch release;
 
@@ -537,17 +751,84 @@ class AcmeShapedBridgeTest {
             call();
         }
 
+        /** A child is this writer again: the same entries, and the unit of work waits for its close. */
         @Override
         public MetricsWriter newChild() {
+            call();
+            handles.incrementAndGet();
+            return new Handle(this);
+        }
+
+        @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            return newChild();
+        }
+
+        @Override
+        public MetricsWriter newUnitOfWork() {
             throw new AssertionError("not used");
         }
 
         @Override
         public void close() {
-            if (inside.get() != 0) {
-                overlaps.incrementAndGet();
+            if (handles.decrementAndGet() == 0) {
+                if (inside.get() != 0) {
+                    overlaps.incrementAndGet();
+                }
+                closes.incrementAndGet();
             }
-            closes.incrementAndGet();
+        }
+    }
+
+    /** A child of a test writer: writes go to the writer, and its close is one of the closes the writer waits for. */
+    private static final class Handle implements MetricsWriter {
+        private final MetricsWriter writer;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        Handle(MetricsWriter writer) {
+            this.writer = writer;
+        }
+
+        @Override
+        public void addCount(String name, double sum, MetricUnit unit, int samples) {
+            writer.addCount(name, sum, unit, samples);
+        }
+
+        @Override
+        public void addTimeNanos(String name, long totalNanos, int samples) {
+            writer.addTimeNanos(name, totalNanos, samples);
+        }
+
+        @Override
+        public void addLevel(String name, double sum, MetricUnit unit, int samples) {
+            writer.addLevel(name, sum, unit, samples);
+        }
+
+        @Override
+        public void addProperty(String name, Object value) {
+            writer.addProperty(name, value);
+        }
+
+        @Override
+        public MetricsWriter newChild() {
+            return writer.newChild();
+        }
+
+        @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            return writer.newChild(group);
+        }
+
+        @Override
+        public MetricsWriter newUnitOfWork() {
+            return writer.newUnitOfWork();
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                writer.close();
+            }
         }
     }
 
@@ -702,13 +983,29 @@ class AcmeShapedBridgeTest {
             calls.add("property " + name + "=" + value);
         }
 
+        int handles = 1;
+
         @Override
         public MetricsWriter newChild() {
+            handles++;
+            return new Handle(this);
+        }
+
+        @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            return newChild();
+        }
+
+        @Override
+        public MetricsWriter newUnitOfWork() {
             throw new AssertionError("not used");
         }
 
         @Override
         public void close() {
+            if (--handles != 0) {
+                return;
+            }
             calls.add(depth == 0 ? "close" : "close inside a call");
             if (failClose != null) {
                 throw failClose;

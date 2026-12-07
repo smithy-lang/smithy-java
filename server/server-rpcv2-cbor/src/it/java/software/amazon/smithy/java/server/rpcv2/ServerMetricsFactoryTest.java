@@ -28,8 +28,10 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
@@ -46,6 +48,7 @@ import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.Metric;
 import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.metrics.MetricsWriterFactory;
@@ -126,7 +129,7 @@ class ServerMetricsFactoryTest {
     }
 
     /**
-     * A writer as a factory may make one: the six methods, no lock, no memory of having been closed. It keeps
+     * A writer as a factory may make one: the eight methods, no lock, no memory of having been closed. It keeps
      * each call as it was made and notes every way in which it is misused.
      */
     static class Unit implements MetricsWriter {
@@ -139,6 +142,8 @@ class ServerMetricsFactoryTest {
         final AtomicInteger closes = new AtomicInteger();
         volatile long closedAt;
         volatile Thread closedBy;
+        /** The group this unit was made a child with, or null. */
+        volatile MetricsGroup group;
 
         Unit(Recording factory) {
             this.factory = factory;
@@ -191,6 +196,21 @@ class ServerMetricsFactoryTest {
                 afterClose.incrementAndGet();
             }
             return factory.child(this);
+        }
+
+        @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            Unit child = (Unit) newChild();
+            if (child != null) {
+                child.group = group;
+            }
+            return child;
+        }
+
+        /** The server asks the factory for a unit of work of its own, never a unit. */
+        @Override
+        public MetricsWriter newUnitOfWork() {
+            throw new AssertionError("newUnitOfWork() was called on a factory's writer");
         }
 
         @Override
@@ -835,16 +855,142 @@ class ServerMetricsFactoryTest {
         assertThat(kept.get().newChild()).isSameAs(MetricsWriter.disabled());
         assertThat(kept.get().unwrap(Unit.class)).isNull();
         assertThat(unit.raw).hasSize(written);
-        unit.assertUsedProperly();
 
-        // A child taken while the request ran outlives it, and is closed by whoever took it.
+        // A child taken while the request ran outlives it, and is closed by whoever took it. The request's
+        // unit is kept open for it, though nothing more of the application's reaches that unit.
+        assertThat(unit.closes).hasValue(0);
         var child = unit.children.get(0);
         late.get().addProperty("Name", "after-the-request");
         assertThat(child.closes).hasValue(0);
         late.get().close();
         late.get().addProperty("Name", "too-late");
+        assertThat(unit.raw).hasSize(written);
+        unit.assertUsedProperly();
         assertThat(child.raw.stream().map(Raw::toString)).containsExactly("property Name=after-the-request x1");
         child.assertUsedProperly();
+    }
+
+    private static void await(BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        assertThat(condition.getAsBoolean()).isTrue();
+    }
+
+    @Test
+    void aChildThatIsNeverClosedIsClosedByTheServerAndTheUnitOfWorkIsMarkedIncomplete() throws Exception {
+        var factory = new Recording();
+        var left = new AtomicReference<MetricsWriter>();
+        var pipeline = pipeline(service((input, context) -> {
+            var child = context.metrics().newChild(MetricsGroup.of("Dependency"));
+            child.addCount(ITEMS, 1);
+            left.set(child);
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
+                b -> b.metricsChildGrace(Duration.ofMillis(30)).metricsFactory(factory));
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+
+        var unit = factory.only();
+        assertThat(unit.closes).hasValue(0);
+        await(() -> unit.closes.get() == 1);
+
+        unit.assertUsedProperly();
+        var child = unit.children.get(0);
+        await(() -> child.closes.get() == 1);
+        child.assertUsedProperly();
+        assertThat(child.group).isEqualTo(MetricsGroup.of("Dependency"));
+        // The server's entries, written when the request ended, and then the mark, last before the close.
+        assertThat(unit.entries().get("property Outcome")).isEqualTo(new Metric.Property("Outcome", "Success"));
+        assertThat(unit.entries().get("property Incomplete")).isEqualTo(new Metric.Property("Incomplete", "true"));
+        assertThat(unit.raw.get(unit.raw.size() - 1).name()).isEqualTo("Incomplete");
+        assertThat(child.raw.stream().map(Raw::toString))
+                .containsExactly("count ServerMetricsFactoryTest.Items=1.0 ONE x1");
+
+        // Closing the child now, or writing to it, reaches nothing.
+        left.get().addCount(ITEMS, 1);
+        left.get().close();
+        assertThat(child.closes).hasValue(1);
+        assertThat(child.afterClose).hasValue(0);
+    }
+
+    @Test
+    void anAcmeRecordIsReportedIncompleteForAChildLeftOpenButNotForAContributorMadeOnTheUnwrappedObject()
+            throws Exception {
+        var acme = new RecordingAcmeMetrics.Factory();
+        var raw = new AtomicReference<AcmeMetrics>();
+        var useTheAcmeObject = new AtomicBoolean();
+        var pipeline = pipeline(service((input, context) -> {
+            if (useTheAcmeObject.get()) {
+                // On Acme's terms: the server does not see this contributor.
+                raw.set(context.metrics().unwrap(AcmeMetrics.class).newMetrics());
+            } else {
+                context.metrics().newChild().addCount(ITEMS, 1);
+            }
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
+                b -> b.metricsChildGrace(Duration.ofMillis(30)).metricsFactory(AcmeWriter.factory(acme)));
+
+        // A child made through the writer and never closed: the record is reported after the grace period.
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+        assertThat(acme.reported).isEmpty();
+        await(() -> acme.reported.size() == 1);
+        assertThat(acme.reported.get(0)).contains("property Incomplete=true", "property Outcome=Success")
+                .anyMatch(line -> line.startsWith("count ServerMetricsFactoryTest.Items=1.0"));
+        assertThat(acme.usedAfterClose).hasValue(0);
+
+        // A contributor made on the Acme object itself: Acme's record waits for it, as Acme has it, and the
+        // server, which has closed everything it knows of, cannot end it.
+        useTheAcmeObject.set(true);
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+        Thread.sleep(150);
+        assertThat(acme.reported).hasSize(1);
+        raw.get().close();
+        assertThat(acme.reported).hasSize(2);
+        assertThat(acme.reported.get(1)).contains("property Outcome=Success")
+                .doesNotContain("property Incomplete=true");
+    }
+
+    @Test
+    void aUnitOfWorkOfItsOwnIsOpenedByTheFactoryAlsoOnceTheRequestHasEnded() {
+        var factory = new Recording();
+        var kept = new AtomicReference<MetricsWriter>();
+        var pipeline = pipeline(service((input, context) -> {
+            kept.set(context.metrics());
+            try (var own = context.metrics().newUnitOfWork()) {
+                own.addCount(ITEMS, 1);
+            }
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()), b -> b.metricsFactory(factory));
+        assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
+
+        // The request's unit and the one the handler started, each closed once, the handler's first.
+        assertThat(factory.units).hasSize(2);
+        var request = factory.units.get(0);
+        var own = factory.units.get(1);
+        request.assertUsedProperly();
+        own.assertUsedProperly();
+        assertThat(own.closedAt).isLessThan(request.closedAt);
+        assertThat(own.raw.stream().map(Raw::toString))
+                .containsExactly("count ServerMetricsFactoryTest.Items=1.0 ONE x1");
+        assertThat(request.children).isEmpty();
+        assertThat(request.entries()).doesNotContainKey("count ServerMetricsFactoryTest.Items");
+
+        // After the request: the factory is asked again, and nothing is called on the request's closed unit.
+        try (var late = kept.get().newUnitOfWork()) {
+            assertThat(late).isNotSameAs(MetricsWriter.disabled());
+            late.addCount(ITEMS, 2);
+            try (var child = late.newChild()) {
+                child.addCount(ITEMS, 3);
+            }
+        }
+        assertThat(factory.units).hasSize(3);
+        var late = factory.units.get(2);
+        late.assertUsedProperly();
+        assertThat(late.children).hasSize(1);
+        late.children.get(0).assertUsedProperly();
+        assertThat(request.afterClose).hasValue(0);
+        assertThat(request.closes).hasValue(1);
     }
 
     @Test
@@ -1087,10 +1233,11 @@ class ServerMetricsFactoryTest {
 
         assertThatThrownBy(() -> pipeline.handle(failsAfterResponding())).hasMessage("broken exchange");
 
-        // The handler's child, and the request's own.
-        assertThat(records).hasSize(2);
-        var record = records.get(1);
+        // One record: what the handler's child wrote is in it.
+        assertThat(records).hasSize(1);
+        var record = records.get(0);
         assertThat(record.parent()).isNull();
+        assertThat(record.property("Dependency")).isEqualTo("Payments");
         assertThat(record.property(ServerMetrics.ABANDONED)).isEqualTo("true");
         assertThat(record.property(ServerMetrics.REQUEST_ID)).hasSize(32);
         assertThat(record.property(ServerMetrics.OPERATION)).isEqualTo(SCALARS);
@@ -1469,9 +1616,9 @@ class ServerMetricsFactoryTest {
 
         assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
 
-        // The request has ended and its Acme object is closed, but its record waits for the child.
+        // The request has ended. Its Acme object stays open with the child, and its record waits for both.
         assertThat(acme.started).hasSize(1);
-        assertThat(acme.started.get(0).isClosed()).isTrue();
+        assertThat(acme.started.get(0).isClosed()).isFalse();
         assertThat(acme.reported).isEmpty();
         late.get().addCount("AfterTheRequest", 1);
         late.get().close();
@@ -1487,10 +1634,10 @@ class ServerMetricsFactoryTest {
     }
 
     @Test
-    void aChildCanBeAAcmeRecordOfItsOwnReportedWhenItCloses() {
+    void aUnitOfWorkOfItsOwnIsAAcmeRecordOfItsOwnReportedWhenItCloses() {
         var acme = new RecordingAcmeMetrics.Factory();
         var pipeline = pipeline(service((input, context) -> {
-            try (var child = context.metrics().newChild()) {
+            try (var child = context.metrics().newUnitOfWork()) {
                 child.addProperty("Dependency", "Payments");
                 // Nothing ties it to its request but what the application writes into it.
                 child.addProperty("RequestId", context.requestId());
@@ -1498,7 +1645,7 @@ class ServerMetricsFactoryTest {
             assertThat(acme.reported).hasSize(1);
             return SimpleScalarPropertiesOutput.builder().build();
         }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
-                b -> b.metricsFactory(AcmeWriter.factory(acme, true)));
+                b -> b.metricsFactory(AcmeWriter.factory(acme)));
 
         assertThat(InProcessExchange.call(pipeline, scalars("ok")).statusCode()).isEqualTo(200);
 

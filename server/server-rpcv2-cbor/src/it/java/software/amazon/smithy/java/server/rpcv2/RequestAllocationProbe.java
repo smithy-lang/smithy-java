@@ -26,6 +26,7 @@ import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.metrics.acmeshaped.AcmeWriter;
 import software.amazon.smithy.java.metrics.acmeshaped.SummingAcmeMetrics;
@@ -156,6 +157,16 @@ class RequestAllocationProbe {
 
         @Override
         public MetricsWriter newChild() {
+            return new NoopWriter();
+        }
+
+        @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            return new NoopWriter();
+        }
+
+        @Override
+        public MetricsWriter newUnitOfWork() {
             return new NoopWriter();
         }
 

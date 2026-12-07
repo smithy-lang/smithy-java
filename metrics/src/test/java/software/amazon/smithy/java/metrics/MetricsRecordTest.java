@@ -711,11 +711,11 @@ class MetricsRecordTest {
     }
 
     @Test
-    void childrenAreIndependentUnitsOfWorkWithAParent() {
+    void aUnitOfWorkOfItsOwnIsARecordWithAParent() {
         var root = MetricsRecord.open(sink, this);
         root.addProperty("RequestId", "r-1");
-        var first = root.newChild();
-        var nested = first.newChild();
+        var first = root.newUnitOfWork();
+        var nested = first.newUnitOfWork();
         first.addCount("Calls", 1);
         nested.close();
         first.close();
@@ -731,10 +731,10 @@ class MetricsRecordTest {
         assertThat(first.parent().property("RequestId")).isEqualTo("r-1");
         assertThat(root.metrics()).containsExactly(new Metric.Property("RequestId", "r-1"));
 
-        var late = root.newChild();
+        var late = root.newUnitOfWork();
         root.close(this);
         late.addCount("AfterParent", 1);
-        var afterClose = root.newChild();
+        var afterClose = root.newUnitOfWork();
         afterClose.close();
         late.close();
 

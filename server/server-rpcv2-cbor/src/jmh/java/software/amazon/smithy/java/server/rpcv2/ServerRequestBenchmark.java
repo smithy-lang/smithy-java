@@ -35,6 +35,7 @@ import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.CountKey;
+import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.metrics.PropertyKey;
@@ -81,6 +82,7 @@ public class ServerRequestBenchmark {
     private final AccessLog accessLog = new AccessLog();
 
     private static final CountKey ITEMS = CountKey.of("ItemsOrdered");
+    private static final MetricsGroup DEPENDENCY = MetricsGroup.of("Dependency");
     private static final TimeKey INVENTORY = TimeKey.of("InventoryTime");
     private static final PropertyKey TIER = PropertyKey.of("CustomerTier");
 
@@ -100,6 +102,8 @@ public class ServerRequestBenchmark {
     private ServerPipeline timesSomething;
     /** The handler writes one count to a child of its own. */
     private ServerPipeline writesAChild;
+    private ServerPipeline writesAGroupChild;
+    private ServerPipeline startsAUnitOfWork;
 
     private final SummingAcmeMetrics.Factory acme = new SummingAcmeMetrics.Factory();
     OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer;
@@ -121,7 +125,7 @@ public class ServerRequestBenchmark {
             return output;
         }, false);
         childReadsId = pipeline((input, context) -> {
-            context.metrics().newChild().close();
+            context.metrics().newUnitOfWork().close();
             accessLog.checksum += context.requestId().length();
             return output;
         }, false);
@@ -136,6 +140,18 @@ public class ServerRequestBenchmark {
         writesAChild = pipeline((input, context) -> {
             try (var child = context.metrics().newChild()) {
                 child.addCount(ITEMS, 1);
+            }
+            return output;
+        }, false);
+        writesAGroupChild = pipeline((input, context) -> {
+            try (var child = context.metrics().newChild(DEPENDENCY)) {
+                child.addCount(ITEMS, 1);
+            }
+            return output;
+        }, false);
+        startsAUnitOfWork = pipeline((input, context) -> {
+            try (var unit = context.metrics().newUnitOfWork()) {
+                unit.addCount(ITEMS, 1);
             }
             return output;
         }, false);
@@ -260,6 +276,18 @@ public class ServerRequestBenchmark {
         return InProcessExchange.call(writesAChild, request);
     }
 
+    /** The child writes to a group, which the request's record has to make room for. */
+    @Benchmark
+    public HttpResponse handlerWritesAGroupChild() {
+        return InProcessExchange.call(writesAGroupChild, request);
+    }
+
+    /** A unit of work of its own, delivered on its own: what a child was before children wrote to their parent. */
+    @Benchmark
+    public HttpResponse handlerStartsAUnitOfWork() {
+        return InProcessExchange.call(startsAUnitOfWork, request);
+    }
+
     /**
      * A second server in the same JVM that keeps its metrics the other way, and that has served many requests
      * with the very handler {@link #handlerWritesKeysBesideAnotherKindOfServer} is measured with: a factory if
@@ -299,7 +327,7 @@ public class ServerRequestBenchmark {
         @Override
         public void accept(MetricsRecord record) {
             if (record.parent() != null) {
-                // A child: what a sink reads to tie it to its request.
+                // A unit of work started from a request: what a sink reads to tie it to its request.
                 checksum += length(record.root().property(ServerMetrics.REQUEST_ID));
                 return;
             }

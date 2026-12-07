@@ -37,16 +37,20 @@ import java.time.Duration;
  * <li>A write after the unit of work has ended is dropped. It does not fail, so a thread that outlives the work
  *     may keep its reference.
  * <li>A writer that was handed to you is on loan: its {@link #close()} does nothing, and whoever opened it ends
- *     it. A writer you made with {@link #newChild()} is yours to close.
+ *     it. A writer you made with {@link #newChild()} or {@link #newUnitOfWork()} is yours to close.
+ * <li>A child is part of the unit of work it was made from: what it writes is reported with that unit, and the
+ *     unit is reported when it and every child have been closed. Work that goes on after the unit has ended is
+ *     not a child: start it with {@link #newUnitOfWork()}.
  * <li>{@link #disabled()} is the writer to use when nobody listens. Every method of it returns at once.
  * <li>Every addition is passed on with its number of samples. A writer that goes to another metrics library can
  *     fail to: what that library refuses or cannot take is lost, and the caller is not told.
  * </ul>
- * A server makes the first four true for the writer it gives a request, whatever is underneath.
+ * A server makes the first three and the fifth true for the writer it gives a request, whatever is underneath.
  *
  * <h2>Implementing a writer</h2>
  * An implementation writes the three additions that take a number of samples, {@link #addProperty(String, Object)},
- * {@link #newChild()} and {@link #close()}; every other method has a default that calls one of those, a key being
+ * {@link #newChild()}, {@link #newChild(MetricsGroup)}, {@link #newUnitOfWork()} and {@link #close()}; every
+ * other method has a default that calls one of those, a key being
  * its name and its unit. An implementation that can do better with a key overrides the methods that take one.
  *
  * <p>A writer made by a {@link MetricsWriterFactory} for a server needs nothing more: the server never calls it
@@ -210,18 +214,35 @@ public interface MetricsWriter extends AutoCloseable {
     // ---- lifetime
 
     /**
-     * Starts a part of the work that has an end of its own: something that should be reported separately, or
-     * that outlives this unit of work. Whoever makes a child closes it, before or after this writer ends. What
-     * a child is where the metrics go is the implementation's: a {@link MetricsRecord}'s child is a record of
-     * its own, handed to the sink when it is closed.
+     * Another writer for the same unit of work, with a close of its own: for a part of the work that is done
+     * somewhere else or ends at another time. What a child writes is part of this unit of work: in a
+     * {@link MetricsRecord}, a count added through a child is the record's count. The unit of work is reported
+     * when it and every child have been closed, so whoever makes a child closes it.
      *
-     * @return the child, never null; {@link #disabled()} if this writer is disabled, and possibly if it has
-     *         ended
+     * @return the child, never null; {@link #disabled()} if this writer is disabled or has ended
      */
     MetricsWriter newChild();
 
     /**
-     * Ends the unit of work, if it is the caller's to end: a writer made with {@link #newChild()}, or one the
+     * A child whose entries are kept under {@code group}, apart from the rest of the unit of work. Every child
+     * of an equal group writes to the same entries. {@code newChild(MetricsGroup.DEFAULT)} is {@link #newChild()}.
+     *
+     * @return the child, never null; {@link #disabled()} if this writer is disabled or has ended
+     */
+    MetricsWriter newChild(MetricsGroup group);
+
+    /**
+     * Starts a unit of work of its own, for work that goes on after this one has ended, or that is to be
+     * reported separately. It is not part of this unit of work: this one does not wait for it, and it is
+     * reported when it is closed itself. It may be started at any time, also from a writer that has ended.
+     * Whoever starts it closes it.
+     *
+     * @return the writer of the new unit of work, never null; {@link #disabled()} if this writer is disabled
+     */
+    MetricsWriter newUnitOfWork();
+
+    /**
+     * Ends what the caller made: a child, a unit of work started with {@link #newUnitOfWork()}, or one the
      * caller opened. On a writer that is on loan, such as the one a server gives a request, this does nothing.
      * Only the first call does anything.
      */

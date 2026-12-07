@@ -21,6 +21,7 @@ import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
 import software.amazon.smithy.java.server.plugins.AssemblyReport;
 import software.amazon.smithy.java.server.plugins.InterceptorOrder;
 import software.amazon.smithy.java.server.plugins.ServerLifecycles;
+import software.amazon.smithy.java.server.plugins.ServerSetting;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
@@ -31,6 +32,8 @@ import software.amazon.smithy.model.shapes.ShapeId;
  * @param metricsSinks where each request's metrics record goes when the request ends; empty for no metrics
  * @param metricKeys keys of the application's own metrics that get a fixed place in each request's record
  * @param metricsFactory what opens and ends each request's unit of work in place of a record and sinks, or null
+ * @param metricsChildGrace how long a request's metrics wait, once the request has ended, for a child that the
+ *        application has not closed
  * @param authenticators authenticators by scheme
  * @param authenticationDisabled whether operations with auth schemes may run without an authenticator
  * @param authorizer the authorizer, or null
@@ -55,6 +58,7 @@ public record ServerConfig(
         List<MetricsSink> metricsSinks,
         List<MetricKey> metricKeys,
         MetricsWriterFactory metricsFactory,
+        Duration metricsChildGrace,
         List<Authenticator> authenticators,
         boolean authenticationDisabled,
         Authorizer authorizer,
@@ -105,6 +109,7 @@ public record ServerConfig(
                 metricsSinks,
                 metricKeys,
                 metricsFactory,
+                ServerSetting.METRICS_CHILD_GRACE.defaultValue(),
                 authenticators,
                 authenticationDisabled,
                 authorizer,
@@ -218,6 +223,7 @@ public record ServerConfig(
         Objects.requireNonNull(lifecycles, "lifecycles");
         metricsSinks = List.copyOf(metricsSinks);
         metricKeys = List.copyOf(metricKeys);
+        ServerSetting.METRICS_CHILD_GRACE.cast(Objects.requireNonNull(metricsChildGrace, "metricsChildGrace"));
         if (metricsFactory != null && !metricsSinks.isEmpty()) {
             throw new IllegalArgumentException("A server has metrics sinks or a metrics factory, not both: a sink "
                     + "receives the MetricsRecord the server opens for each request, and with a metrics factory "

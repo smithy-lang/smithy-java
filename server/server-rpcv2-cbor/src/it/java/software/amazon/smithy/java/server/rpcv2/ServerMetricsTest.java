@@ -55,6 +55,7 @@ import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.Metric;
 import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.metrics.MetricsWriter;
@@ -509,7 +510,7 @@ class ServerMetricsTest {
     // ---- children
 
     @Test
-    void childrenAreDeliveredOnTheirOwnAndFindTheRequestsIdWheneverTheyClose() {
+    void unitsOfWorkOfTheirOwnAreDeliveredOnTheirOwnAndFindTheRequestsIdWheneverTheyClose() {
         // What each record's request looked like at the moment the record was delivered.
         var idAtDelivery = new ConcurrentHashMap<MetricsRecord, String>();
         var operationAtDelivery = new ConcurrentHashMap<MetricsRecord, String>();
@@ -523,19 +524,19 @@ class ServerMetricsTest {
         var interceptor = new ServerInterceptor() {
             @Override
             public void readBeforeExecution(RequestHook<?> hook) {
-                try (var child = hook.context().metrics().newChild()) {
+                try (var child = hook.context().metrics().newUnitOfWork()) {
                     child.addProperty("Name", "before-routing");
                 }
             }
         };
         var pipeline = pipeline(service((input, context) -> {
-            try (var child = context.metrics().newChild()) {
+            try (var child = context.metrics().newUnitOfWork()) {
                 child.addProperty("Name", "in-handler");
-                try (var grandchild = child.newChild()) {
+                try (var grandchild = child.newUnitOfWork()) {
                     grandchild.addProperty("Name", "grandchild");
                 }
             }
-            late.set(context.metrics().newChild());
+            late.set(context.metrics().newUnitOfWork());
             return SimpleScalarPropertiesOutput.builder().build();
         }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
                 b -> b.interceptors(interceptor).addMetricsSink(sink));
@@ -547,7 +548,7 @@ class ServerMetricsTest {
         assertComplete(root);
         assertThat(records).extracting(record -> record.property("Name"))
                 .containsExactly("before-routing", "grandchild", "in-handler", null);
-        // A child does not copy its request's entries.
+        // A unit of work of its own does not copy its request's entries.
         assertThat(records.get(0).property(ServerMetrics.REQUEST_ID)).isNull();
 
         late.get().addProperty("Name", "after-the-request");
@@ -564,6 +565,108 @@ class ServerMetricsTest {
         assertThat(operationAtDelivery.get(records.get(0))).isEmpty();
         assertThat(operationAtDelivery.get(records.get(1))).isEqualTo("SimpleScalarProperties");
         assertThat(operationAtDelivery.get(records.get(2))).isEqualTo("SimpleScalarProperties");
+    }
+
+    @Test
+    void whatAChildWritesIsInTheRequestsRecordWhichWaitsForTheChild() throws Exception {
+        var group = MetricsGroup.of("Dependency", Map.of("Name", "Payments"));
+        var late = new AtomicReference<MetricsWriter>();
+        var atCompletion = new ArrayList<String>();
+        var interceptor = new ServerInterceptor() {
+            @Override
+            public void readAfterExecution(CompletionHook hook) {
+                // Before the server closes the record: what the children have written so far is in it.
+                var record = hook.context().metrics().unwrap(MetricsRecord.class);
+                atCompletion.add("Calls=" + record.count("Calls") + " groups=" + record.groups() + " open="
+                        + record.isOpen());
+            }
+        };
+        var deliveredOn = new AtomicReference<Thread>();
+        MetricsSink sink = record -> {
+            records.add(record);
+            deliveredOn.set(Thread.currentThread());
+        };
+        var pipeline = pipeline(service((input, context) -> {
+            var metrics = context.metrics();
+            metrics.addCount("Calls", 1);
+            try (var child = metrics.newChild()) {
+                child.addCount("Calls", 2);
+                child.addProperty("Dependency", "Payments");
+            }
+            try (var grouped = metrics.newChild(group)) {
+                grouped.addCount("Calls", 5);
+            }
+            late.set(metrics.newChild());
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
+                b -> b.interceptors(interceptor).addMetricsSink(sink));
+        InProcessExchange.call(pipeline, scalars("x"));
+
+        // The request is over and a child is open: the record is not delivered yet.
+        assertThat(atCompletion).containsExactly("Calls=3.0 groups=[" + group + "] open=true");
+        assertThat(records).isEmpty();
+        late.get().addCount("Calls", 4);
+        var closer = new Thread(late.get()::close, "closes-the-child");
+        closer.start();
+        closer.join();
+
+        // Delivered by the close of the last child, on its thread, whole.
+        assertThat(deliveredOn.get()).isSameAs(closer);
+        var record = only();
+        assertComplete(record);
+        assertThat(record.isComplete()).isTrue();
+        assertThat(record.parent()).isNull();
+        assertThat(record.find(Metric.Count.class, "Calls")).isEqualTo(new Metric.Count("Calls", 7, 3, MetricUnit.ONE));
+        assertThat(record.property("Dependency")).isEqualTo("Payments");
+        assertThat(record.groups()).containsExactly(group);
+        assertThat(record.metrics(group)).containsExactly(new Metric.Count("Calls", 5, 1, MetricUnit.ONE));
+        // The request's time was fixed when the exchange ended; the record's own lasts until it was delivered.
+        assertThat(record.timeNanos(ServerMetrics.TIME)).isLessThan(record.duration().toNanos());
+        late.get().addCount("Calls", 100);
+        assertThat(record.count("Calls")).isEqualTo(7);
+    }
+
+    @Test
+    void aChildThatIsNeverClosedDoesNotKeepTheRequestsRecordPastTheGracePeriod() throws Exception {
+        var left = new AtomicReference<MetricsWriter>();
+        var deliveredOn = new AtomicReference<Thread>();
+        MetricsSink sink = record -> {
+            deliveredOn.set(Thread.currentThread());
+            records.add(record);
+        };
+        var pipeline = pipeline(service((input, context) -> {
+            var child = context.metrics().newChild();
+            child.addCount("Calls", 1);
+            left.set(child);
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
+                b -> b.metricsChildGrace(Duration.ofMillis(30)).addMetricsSink(sink));
+        long before = System.nanoTime();
+        InProcessExchange.call(pipeline, scalars("x"));
+        assertThat(records).isEmpty();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (records.isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+
+        var record = only();
+        assertThat(System.nanoTime() - before).isGreaterThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(30));
+        assertThat(record.isComplete()).isFalse();
+        assertThat(record.unclosedChildren()).isEqualTo(1);
+        // Everything the server writes is there, and what the child had written.
+        assertComplete(record);
+        assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
+        assertThat(record.count("Calls")).isEqualTo(1);
+        assertThat(deliveredOn.get().isVirtual()).isTrue();
+        // The child is closed at last: nothing more is delivered.
+        left.get().addCount("Calls", 1);
+        left.get().close();
+        assertThat(records).hasSize(1);
+        assertThat(record.count("Calls")).isEqualTo(1);
+
+        assertThatThrownBy(() -> Server.builder().metricsChildGrace(Duration.ofMillis(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> Server.builder().metricsChildGrace(null)).isInstanceOf(NullPointerException.class);
     }
 
     @Test
@@ -624,7 +727,7 @@ class ServerMetricsTest {
                 if (!childFirst) {
                     fromHandler.set(context.requestId());
                 }
-                var child = context.metrics().newChild();
+                var child = context.metrics().newUnitOfWork();
                 var thread = new Thread(child::close);
                 thread.start();
                 try {
@@ -762,8 +865,9 @@ class ServerMetricsTest {
     void aSinkThatThrowsDisturbsNeitherTheRequestNorTheOtherSinks() {
         var recorder = new Recorder();
         var pipeline = pipeline(service((input, context) -> {
-            // A child goes through the same sinks: closing it must not throw into the handler.
-            context.metrics().newChild().close();
+            // A unit of work started from the request goes through the same sinks: closing it must not throw
+            // into the handler.
+            context.metrics().newUnitOfWork().close();
             return SimpleScalarPropertiesOutput.builder().build();
         }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
                 b -> b.interceptors(recorder).addMetricsSink(record -> {
@@ -1329,8 +1433,13 @@ class ServerMetricsTest {
             metrics.addCount("Events", 1);
             body.feed(new byte[] {(byte) event});
         }
-        try (var work = metrics.newChild()) {
+        try (var work = metrics.newUnitOfWork()) {
             work.addProperty("Name", "work-during-the-stream");
+        }
+        assertThat(records).hasSize(1);
+        // A child is part of the request's record, which is not delivered for its closing.
+        try (var part = metrics.newChild()) {
+            part.addCount("Events", 1);
         }
         assertThat(records).hasSize(1);
         body.feed(new byte[0]);
@@ -1344,7 +1453,7 @@ class ServerMetricsTest {
         assertComplete(record);
         assertOutcome(record, ServerMetrics.OUTCOME_SUCCESS, "200");
         assertThat(record.find(Metric.Count.class, "Events"))
-                .isEqualTo(new Metric.Count("Events", 3, 3, MetricUnit.ONE));
+                .isEqualTo(new Metric.Count("Events", 4, 4, MetricUnit.ONE));
         assertThat(record.property("Completion")).isEqualTo("seen");
         // A streamed body has no size to report.
         assertThat(record.find(ServerMetrics.RESPONSE_BODY_BYTES)).isNull();
@@ -1353,7 +1462,7 @@ class ServerMetricsTest {
 
         // A thread that outlived the response: its write is dropped, and nothing fails.
         metrics.addCount("Events", 1);
-        assertThat(record.count("Events")).isEqualTo(3);
+        assertThat(record.count("Events")).isEqualTo(4);
     }
 
     @Test

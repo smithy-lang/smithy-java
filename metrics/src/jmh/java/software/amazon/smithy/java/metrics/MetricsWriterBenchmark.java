@@ -94,6 +94,16 @@ public class MetricsWriterBenchmark {
         }
 
         @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            return new Other();
+        }
+
+        @Override
+        public MetricsWriter newUnitOfWork() {
+            return new Other();
+        }
+
+        @Override
         public void close() {}
     }
 
@@ -133,6 +143,16 @@ public class MetricsWriterBenchmark {
         @Override
         public MetricsWriter newChild() {
             return record().newChild();
+        }
+
+        @Override
+        public MetricsWriter newChild(MetricsGroup group) {
+            return record().newChild(group);
+        }
+
+        @Override
+        public MetricsWriter newUnitOfWork() {
+            return record().newUnitOfWork();
         }
 
         @Override

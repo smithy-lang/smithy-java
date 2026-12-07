@@ -5,6 +5,7 @@
 
 package software.amazon.smithy.java.server.core;
 
+import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import software.amazon.smithy.java.core.error.ModeledException;
@@ -87,11 +88,13 @@ final class CallMeter {
      * the application registered, so that writing them searches nothing and the record is no larger than they
      * need. A key that is given more than once has the first place it was given. The layout also closes the
      * records, so that only the pipeline can.
+     *
+     * @param childGrace how long a record waits for its children once the pipeline has closed it
      */
-    static MetricsLayout layout(List<MetricKey> registered) {
+    static MetricsLayout layout(List<MetricKey> registered, Duration childGrace) {
         var keys = new LinkedHashSet<>(SERVER_KEYS);
         keys.addAll(registered);
-        return MetricsLayout.of(keys.toArray(MetricKey[]::new));
+        return MetricsLayout.of(keys.toArray(MetricKey[]::new)).childGrace(childGrace);
     }
 
     /** The text of every status code, so that recording one allocates nothing. */
@@ -147,7 +150,8 @@ final class CallMeter {
      * @return the meter, or null if the request is to run without metrics: the factory failed, or it returned a
      *         writer that records nothing
      */
-    static CallMeter open(MetricsWriterFactory factory, long startNanos) {
+    static CallMeter open(GuardedWriter.Settings settings, long startNanos) {
+        MetricsWriterFactory factory = settings.factory;
         MetricsWriter unit;
         try {
             unit = factory.open();
@@ -162,7 +166,7 @@ final class CallMeter {
         }
         // From here the unit is ours to close. A writer that records nothing is the factory's way to leave a
         // request out; it is closed like any other.
-        GuardedWriter guard = GuardedWriter.adopt(unit, false);
+        GuardedWriter guard = GuardedWriter.adopt(unit, false, settings);
         if (guard == null) {
             return null;
         }
@@ -465,8 +469,10 @@ final class CallMeter {
     }
 
     /**
-     * Ends the unit of work: hands the record to the sinks, or closes the factory's writer. Never called with a
-     * monitor held. A factory's writer is closed once, whatever it does with the call.
+     * Ends the unit of work for the server. With no child open, that hands the record to the sinks, or closes
+     * the factory's writer, here. With a child open, the record or the writer waits for the child's close, and
+     * for no longer than the grace period. Never called with a monitor held. A factory's writer is closed once,
+     * whatever it does with the call.
      */
     void close(MetricsLayout layout) {
         try {

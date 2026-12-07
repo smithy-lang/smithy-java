@@ -6,9 +6,12 @@
 package software.amazon.smithy.java.metrics.acmeshaped;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.function.Supplier;
 import software.amazon.smithy.java.metrics.MetricUnit;
+import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsWriter;
 
 /**
@@ -25,49 +28,48 @@ import software.amazon.smithy.java.metrics.MetricsWriter;
  *
  * <h2>Whose the writer is</h2>
  * An adapter made with a constructor <em>borrows</em> its writer, which somebody else ends, such as a request's:
- * closing the adapter, or a contributor made from it with {@code newMetrics()}, ends nothing. A contributor that
- * is still open when the request ends writes to a unit of work that has ended, and those writes are dropped.
+ * closing the adapter ends nothing. An adapter from {@link #factory} <em>owns</em> its writer and closes it when
+ * the adapter is closed.
  *
- * <p>An adapter from {@link #factory} <em>owns</em> its writer. It and the contributors made from it are closed
- * in any order, as Acme allows, and the writer is closed when the last of them has closed.
+ * <p>A contributor made with {@code newMetrics()} or {@code newMetrics(group)} is a child of the writer
+ * ({@link MetricsWriter#newChild()}, {@link MetricsWriter#newChild(software.amazon.smithy.java.metrics.MetricsGroup)}),
+ * and closing the contributor closes that child. So the contributors are closed in any order, as Acme allows,
+ * and the unit of work is reported when the last of them has closed, as an Acme record is: a contributor that is
+ * left open holds a request's record until the record's grace period is over.
  *
- * <p>Either way each contributor has an end of its own, and adding to one or making a contributor from it after
- * it has been closed is refused with {@code IllegalStateException}, as Acme's {@code DefaultMetrics} refuses
- * it.
+ * <p>Each contributor has an end of its own, and adding to one or making a contributor from it after it has
+ * been closed is refused with {@code IllegalStateException}, as Acme's {@code DefaultMetrics} refuses it.
  *
  * <h2>Threads and nesting</h2>
- * The contributors to one record share a state whose monitor is held for every step, so the writer is called by
- * one thread at a time and never after the last contributor has closed, whatever the writer is: an owning
- * adapter's is an ordinary object with nothing in front of it. While the writer is inside a call, a call that
- * arrives on the same thread, from the writer or from something it called, is refused with
- * {@code IllegalStateException} and does not enter the writer; and if the last contributor is closed then, the
- * writer is closed when the call under way has returned.
+ * The contributors to one record share a state whose monitor is held for every write, so the writer and its
+ * children are written to by one thread at a time, whatever the writer is: an owning adapter's is an ordinary
+ * object with nothing in front of it. While one of them is inside a call, a call that arrives on the same
+ * thread, from the writer or from something it called, is refused with {@code IllegalStateException} and does
+ * not enter the writer; and a contributor that is closed then has its writer closed when the call under way has
+ * returned. A writer is closed without the monitor, after the last call on it.
  *
  * <h2>What has no counterpart</h2>
- * A date other than the start and the end becomes a property with ISO-8601 text. Refused: a group other than the
- * default, a unit that is not one of {@link MetricUnit}, a time or a date that is not a finite number in range,
- * {@code addMetric} and {@code addRatio} (there are no dimensions). {@code discard()} is not supported and says
- * so by returning false. {@code getMetricsFactory()} returns the factory the adapter was given, if any.
+ * A date other than the start and the end becomes a property with ISO-8601 text. A level's value is multiplied
+ * by its repeats, since a {@link MetricsWriter} takes the sum. Refused: a unit that is not one of
+ * {@link MetricUnit}, a time or a date that is not a finite number in range, {@code addMetric} and
+ * {@code addRatio} (there are no dimensions). {@code discard()} is not supported and says so by returning
+ * false. {@code getMetricsFactory()} returns the factory the adapter was given, if any.
  */
 public final class WriterBackedAcmeMetrics extends AcmeMetrics {
 
     /**
      * What the contributors to one record share. Its monitor guards everything in it and each contributor's
-     * end, and is held while the writer is called.
+     * end, and is held while a writer is written to.
      */
     private static final class Shared {
-        final MetricsWriter writer;
         final boolean owned;
         final AcmeMetricsFactory factory;
-        /** How many contributors are open. */
-        int open;
-        /** The writer is inside a call. Seen true only by the thread that is inside it. */
+        /** A writer is inside a call. Seen true only by the thread that is inside it. */
         boolean busy;
-        /** The last contributor was closed while the writer was busy: the call under way closes the writer. */
-        boolean closePending;
+        /** The writers of contributors that were closed while one was busy: the call under way closes them. */
+        List<MetricsWriter> owed;
 
-        Shared(MetricsWriter writer, boolean owned, AcmeMetricsFactory factory) {
-            this.writer = writer;
+        Shared(boolean owned, AcmeMetricsFactory factory) {
             this.owned = owned;
             this.factory = factory;
         }
@@ -79,6 +81,10 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
     }
 
     private final Shared shared;
+    /** What this contributor writes to: the adapter's writer, or a child of it. */
+    private final MetricsWriter writer;
+    /** Whether closing this contributor closes {@link #writer}: a child always, the adapter's writer if owned. */
+    private final boolean closes;
     private volatile boolean closed;
 
     /** An adapter over a writer that is somebody else's to end, such as a request's. */
@@ -93,19 +99,19 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
      *        records, such as one from {@link #factory}; or null
      */
     public WriterBackedAcmeMetrics(MetricsWriter writer, AcmeMetricsFactory factory) {
-        this(new Shared(Objects.requireNonNull(writer, "writer"), false, factory));
+        this(new Shared(false, factory), Objects.requireNonNull(writer, "writer"), false);
     }
 
-    private WriterBackedAcmeMetrics(Shared shared) {
+    private WriterBackedAcmeMetrics(Shared shared, MetricsWriter writer, boolean closes) {
         this.shared = shared;
-        synchronized (shared) {
-            shared.open++;
-        }
+        this.writer = writer;
+        this.closes = closes;
     }
 
     /**
      * A factory in Acme's sense: each record it starts is a unit of work of its own, opened with
-     * {@code opener} and closed when the last contributor to it has closed.
+     * {@code opener} and closed when the adapter is; the unit of work is reported when the last contributor to
+     * it has closed.
      *
      * @param opener opens a writer that the adapter is to close, such as {@code () -> MetricsRecord.open(sink)}
      */
@@ -114,7 +120,7 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
         return new AcmeMetricsFactory() {
             @Override
             public AcmeMetrics newMetrics() {
-                return new WriterBackedAcmeMetrics(new Shared(opener.get(), true, this));
+                return new WriterBackedAcmeMetrics(new Shared(true, this), opener.get(), true);
             }
         };
     }
@@ -126,9 +132,9 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
         }
     }
 
-    /** Passes one call on to the writer, alone and only while this contributor is open. */
+    /** Passes one call on to this contributor's writer, alone and only while the contributor is open. */
     private void write(Call call) {
-        boolean close = false;
+        List<MetricsWriter> owed = null;
         Throwable failure = null;
         try {
             synchronized (shared) {
@@ -136,11 +142,11 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
                 requireNotBusy();
                 shared.busy = true;
                 try {
-                    call.on(shared.writer);
+                    call.on(writer);
                 } finally {
                     shared.busy = false;
-                    close = shared.closePending;
-                    shared.closePending = false;
+                    owed = shared.owed;
+                    shared.owed = null;
                 }
             }
         } catch (Throwable t) {
@@ -148,17 +154,19 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
             throw t;
         } finally {
             // Out of the monitor, and whether or not the call threw: a close that came during the call is owed.
-            if (close) {
-                try {
-                    shared.writer.close();
-                } catch (Throwable t) {
-                    if (failure == null) {
-                        throw t;
-                    }
-                    // What the call threw is what the caller is told; the close's failure goes with it, unless
-                    // it is the very same exception, which cannot be added to itself.
-                    if (failure != t) {
-                        failure.addSuppressed(t);
+            if (owed != null) {
+                for (MetricsWriter ended : owed) {
+                    try {
+                        ended.close();
+                    } catch (Throwable t) {
+                        if (failure == null) {
+                            throw t;
+                        }
+                        // What the call threw is what the caller is told; the close's failure goes with it,
+                        // unless it is the very same exception, which cannot be added to itself.
+                        if (failure != t) {
+                            failure.addSuppressed(t);
+                        }
                     }
                 }
             }
@@ -183,14 +191,11 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
 
     @Override
     public AcmeMetrics newMetrics(AcmeGroup group) {
-        if (!AcmeGroup.DEFAULT_GROUP.equals(group)) {
-            throw new UnsupportedOperationException("Metric groups are not supported: " + group.name());
-        }
-        synchronized (shared) {
-            requireOpen();
-            // In Acme this is another contributor to the same record, with a close of its own.
-            return new WriterBackedAcmeMetrics(shared);
-        }
+        // In Acme this is another contributor to the same record, with a close of its own: a child.
+        MetricsGroup ours = group.toMetricsGroup();
+        MetricsWriter[] child = new MetricsWriter[1];
+        write(writer -> child[0] = ours.isDefault() ? writer.newChild() : writer.newChild(ours));
+        return new WriterBackedAcmeMetrics(shared, child[0], true);
     }
 
     @Override
@@ -199,18 +204,21 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
             if (closed) {
                 return;
             }
+            // Nothing more is passed on to this contributor's writer.
             closed = true;
-            if (--shared.open != 0 || !shared.owned) {
+            if (!closes) {
                 return;
             }
-            // The last one: nothing more can be passed on to the writer.
             if (shared.busy) {
-                // This thread is inside the writer. The call it is in closes the writer on its way out.
-                shared.closePending = true;
+                // This thread is inside a writer. The call it is in closes this one on its way out.
+                if (shared.owed == null) {
+                    shared.owed = new ArrayList<>();
+                }
+                shared.owed.add(writer);
                 return;
             }
         }
-        shared.writer.close();
+        writer.close();
     }
 
     @Override
@@ -256,7 +264,7 @@ public final class WriterBackedAcmeMetrics extends AcmeMetrics {
     @Override
     public void addLevel(String name, double value, AcmeUnit unit, int repeat) {
         MetricUnit ours = unit(unit);
-        write(writer -> writer.addLevel(name, value, ours, repeat));
+        write(writer -> writer.addLevel(name, value * repeat, ours, repeat));
     }
 
     @Override
