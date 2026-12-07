@@ -4,7 +4,7 @@ Unit-of-work metrics. A unit of work is one operation, for example one request. 
 the operation writes to the same unit: counts, times, levels and properties.
 
 Code writes through a `MetricsWriter`. This module supplies one implementation, `MetricsRecord`. A
-`MetricsRecord` keeps the entries and goes to a `MetricsSink` when you close it. A different implementation can
+`MetricsRecord` keeps the entries and goes to a `MetricsSink` when you close it and each child of it. A different implementation can
 send each entry directly to a different metrics library.
 
 The API uses only JDK classes. The server uses this module for the metrics of each request. See
@@ -39,7 +39,8 @@ void order(MetricsWriter metrics, Order order) {
 }
 ```
 
-The kind and the name identify an entry. Two entries of different kinds can have the same name. There are four
+The kind and the name identify an entry in a group. Entries that you do not write through a child with a
+group are in the default group. See [Groups](#groups). Two entries of different kinds can have the same name. There are four
 kinds:
 
 | Kind | Use | A second write to the same entry |
@@ -91,7 +92,8 @@ methods that take a `String` name.
 
 ### Open a record and read it
 
-A `MetricsRecord` goes to its `MetricsSink` when you close it.
+A `MetricsRecord` with no open child goes to its `MetricsSink` when you close it. A record with an open child
+waits for the child. See [Children of a unit of work](#children-of-a-unit-of-work).
 
 ```java
 MetricsSink sink = record -> {
@@ -147,9 +149,10 @@ if (items != null) {
 Metric.Level depth = record.find(QUEUE);
 ```
 
-The sink runs one time for each record, on the thread that closed the record. The record does not change after
-that, so the sink can keep it or give it to a different thread. Many records can use one sink. Make the sink
-safe for calls from many threads at the same time.
+The sink runs one time for each record. For a record with no open child, the sink runs on the thread that
+closes the record. [When the record goes to the sink](#when-the-record-goes-to-the-sink) gives the rule for a
+record with children. The record does not change after that, so the sink can keep it or give it to a different
+thread. Many records can use one sink. Make the sink safe for calls from many threads at the same time.
 
 A `MetricsWriter` has no methods that read. Code that has only a writer uses `unwrap` to get the record, and
 can then read the record before it closes:
@@ -163,26 +166,169 @@ if (record != null) {
 
 `unwrap` returns `null` if the writer is not a record and has no record.
 
-### A part of the work that ends at a different time
+### Children of a unit of work
 
-`newChild()` creates a unit of work of its own. Use it for a part that you report separately, or for a part
-that continues after the parent closes. Close each child that you create.
+`newChild()` creates a second writer for the same unit of work. Use a child for a part of the work that a
+different component does, or that ends at a different time. Close each child that you create.
 
 ```java
 try (MetricsWriter call = metrics.newChild()) {
-    call.addProperty("Dependency", "Payments");
+    call.addCount(ITEMS, 2);
     try (MetricsTimer timer = call.startTimer("CallTime")) {
         payments.charge(order);
     }
 }
 ```
 
-The child of a `MetricsRecord` is a record with the same sink. It starts empty. Its entries do not add to the
-entries of the parent. It goes to the sink when you close it, which can be before or after the parent closes.
-The parent does not close its children.
+A child of a `MetricsRecord` has no entries of its own. A write to the child is a write to the record:
 
-In the sink, `record.parent()` returns the parent and `record.root()` returns the first record of the chain. A
-record with no parent has a `parent()` of `null`. When the sink gets a child, the parent can still be open.
+- A count, a time or a level adds to the entry of the record that has the same name.
+- A property replaces the value in the record.
+
+In the example, `ItemsOrdered` in the record increases by 2. A child does not accept writes after you close
+it.
+
+`unwrap(MetricsRecord.class)` on a child of a record returns the record, also after you close the child.
+
+Rules for `newChild`:
+
+- `newChild()` creates a child in the default group. This is also true when you call it on a child that has a
+  group.
+- You can call `newChild` on an open child, also after you closed the record, until the record goes to the
+  sink. The record waits for the new child too. The new child does not start a new grace period.
+- `newChild` on a closed child, on a closed record, or after the record went to the sink returns
+  `MetricsWriter.disabled()`, which records nothing. After you close the record, `record.newChild()` returns the disabled writer even if a child is
+  still open.
+
+#### When the record goes to the sink
+
+The record goes to the sink after you close the record and all its children. The sequence of the closes is
+not important.
+
+- If no child is open when you close the record, the thread that closes the record calls the sink.
+- If a child is open, the record waits. The thread that closes the last child calls the sink.
+- If a child stays open, the record goes to the sink without it. See
+  [A child that stays open](#a-child-that-stays-open).
+
+The `close()` that calls the sink throws the exception that the sink throws.
+
+`record.isOpen()` tells you if the record itself still accepts writes. It returns `false` after you close the
+record, also while children write to it and before the record goes to the sink.
+
+#### Groups
+
+A child can keep its entries apart from the other entries of the record. Give the child a `MetricsGroup`. A
+group has a name and, optionally, attributes:
+
+```java
+static final MetricsGroup PAYMENTS = MetricsGroup.of("Dependency", Map.of("Name", "Payments"));
+
+try (MetricsWriter call = metrics.newChild(PAYMENTS)) {
+    call.addCount("Calls", 1);
+}
+```
+
+`Calls` in the group `PAYMENTS` and `Calls` in the record are different entries. Two groups are the same group
+if the names are equal and the attributes are equal. All the children of the same group write to the same
+entries, and the entries stay in the record after a child closes. Create each group one time and keep it in a
+static field.
+
+`newChild()` creates a child without a group, also when you call it on a child that has a group. To create a
+child in a group, call `newChild(group)`.
+
+A sink reads the groups from the record:
+
+```java
+MetricsSink sink = record -> {
+    record.forEach(visitorFor(MetricsGroup.DEFAULT));    // the entries that are not in a group
+    for (MetricsGroup group : record.groups()) {
+        record.forEach(group, visitorFor(group));        // the entries of one group
+    }
+};
+```
+
+A visitor gets the name of each entry but not its group. Thus `visitorFor(group)`, which is your code, must
+create a visitor that knows the group. If the sink sends the entries to a different system, keep the name
+and the attributes of the group. If you do not, entries of different groups can become one entry.
+
+`record.metrics(group)` returns the entries of a group as a list. All the other methods that read a record
+read only the default group. This includes `forEach(visitor)` and `metrics()`.
+
+#### A child that stays open
+
+The record waits for its children. If you close the record while a child is open, the record sets a deadline.
+The time to the deadline is the grace period. The default grace period is 5 seconds. If the deadline comes
+before you close the last child, the record goes to the sink without the open children. If you close the last
+child first, the record goes to the sink complete.
+
+Such a record is incomplete:
+
+- `record.isComplete()` returns `false`.
+- `record.unclosedChildren()` returns the number of children that were open at that time.
+- The record contains the entries that the children wrote before that time. Writes that come later have no
+  effect.
+
+These methods describe the record at the time it went to the sink. Before that time, `isComplete()` returns
+`true` and `unclosedChildren()` returns 0, also when children are open. After that time, the values do not
+change when you close a child.
+
+The sink for an incomplete record usually runs on a new virtual thread. An exception from the sink then goes
+to the handler for uncaught exceptions of that thread. There are three exceptions to this rule:
+
+- With a grace period of zero, the record does not wait. The thread that closes the record calls the sink.
+- If the library cannot start the timer for the grace period, the result is the same as for a grace period of
+  zero.
+- If the library cannot start the virtual thread, the timer thread of the library calls the sink.
+
+The grace period sets the earliest time for the deadline. The deadline and the sink can run later, for
+example when the timer thread is busy.
+
+To set the grace period, open the record with a `MetricsLayout`. The layout owns the record, so close the
+record with the layout:
+
+```java
+private static final MetricsLayout LAYOUT = MetricsLayout.of().childGrace(Duration.ofSeconds(1));
+
+MetricsRecord record = LAYOUT.open(sink);
+try {
+    handler.handle(input, record);
+} finally {
+    LAYOUT.close(record);
+}
+```
+
+`Duration.ZERO` means that the record does not wait. A negative duration causes an
+`IllegalArgumentException`.
+
+To find the code that created a child and did not close it, start the JVM with
+`-Dsmithy.java.metrics.traceChildren=true`. Then `record.unclosedChildSites()` returns one `Throwable` for
+each child that was open when the record went to the sink. The stack trace of the `Throwable` shows where your
+code created the child. This option records a stack trace for each child, so use it only to find the problem.
+
+### Work that continues after the unit of work
+
+A child delays the record of its unit of work. If the child stays open after the grace period, the record is
+incomplete. For work that has its own end, call `newUnitOfWork()`. It starts a new unit of work:
+
+```java
+executor.submit(() -> {
+    try (MetricsWriter background = metrics.newUnitOfWork()) {
+        background.addCount("Refreshed", refresh());
+    }
+});
+```
+
+The first unit of work does not wait for the new one. You can call `newUnitOfWork()` at any time, also after
+the first unit of work ended. Thus the example starts the new unit of work in the task that closes it.
+
+The new unit of work obeys the same rules as the first one. It can have children, and it waits for them.
+
+For a `MetricsRecord`, the new unit of work is a new record. It starts empty. It has the same sink and the same
+grace period as the first record. It goes to the sink when you close it and its children.
+
+In the sink, `record.parent()` returns the record that the unit of work came from, and `record.root()` returns
+the first record of the chain. A record that did not come from `newUnitOfWork()` has a `parent()` of `null`.
+The parent can be open or closed when the sink gets the new record.
 
 ### A writer that is on loan
 
@@ -206,8 +352,9 @@ try {
 
 ### When no one reads the metrics
 
-`MetricsWriter.disabled()` is a writer that records nothing. Each method returns immediately, so the code that
-writes metrics does not have to do a check. But the JVM still calculates the arguments of a call. If an
+`MetricsWriter.disabled()` is a writer that records nothing. Each method that writes returns immediately, so
+the code that writes metrics does not have to do a check. `newChild` and `newUnitOfWork` return the same
+disabled writer. But the JVM still calculates the arguments of a call. If an
 argument costs much to calculate, call `isEnabled()` first:
 
 ```java
@@ -217,7 +364,7 @@ if (metrics.isEnabled()) {
 ```
 
 `isEnabled()` does not tell you if a record is closed. A `MetricsRecord` with a sink stays enabled after you
-close it. Use `isOpen()` to see if the record still accepts writes.
+close it. Use `isOpen()` to see if the record itself still accepts writes.
 
 ### Many records with the same metrics
 
@@ -254,8 +401,9 @@ receive the result of each unit of work.
 **A writer of your own.** Implement `MetricsWriter` when the unit of work must be an object of the other
 library. Other code can then write to that object directly.
 
-Six methods have no default: `addCount`, `addTimeNanos` and `addLevel` in the form that takes a number of
-samples, and `addProperty`, `newChild` and `close`. The other methods that write call one of these six. The
+Eight methods have no default: `addCount`, `addTimeNanos` and `addLevel` in the form that takes a number of
+samples, `addProperty`, `newChild()`, `newChild(group)`, `newUnitOfWork` and `close`. The other methods that
+write call one of these. The
 default `isEnabled()` returns `true`. The default `unwrap()` returns the writer if the writer has the type.
 
 ```java
@@ -294,6 +442,16 @@ final class LibraryWriter implements MetricsWriter {
     }
 
     @Override
+    public MetricsWriter newChild(MetricsGroup group) {
+        return new LibraryWriter(unit.child(group.name(), group.attributes()));
+    }
+
+    @Override
+    public MetricsWriter newUnitOfWork() {
+        return new LibraryWriter(library.newUnitOfWork());
+    }
+
+    @Override
     public void close() {
         unit.end();
     }
@@ -305,8 +463,14 @@ final class LibraryWriter implements MetricsWriter {
 }
 ```
 
-`LibraryUnit` and `libraryUnit(...)` are placeholders for the object of the other library and for the
-conversion of a `MetricUnit` to a unit of that library. They are not part of this module.
+`LibraryUnit`, `library` and `libraryUnit(...)` are placeholders for the object of the other library, for the
+library and for the conversion of a `MetricUnit` to a unit of that library. They are not part of this module.
+
+Make each child write to the same unit of work. Make the other library wait until the application closes the
+unit of work and each child. Then the same application code gives the same result with a record and with your
+writer. Keep the name and the attributes of a `MetricsGroup`, because the two together identify the group. `addLevel` gets the sum of the samples and the
+number of samples. If the other library expects one sample value and a number of repeats, divide the sum by
+the number of samples.
 
 A `MetricsWriterFactory` opens one such writer for each unit of work. A server calls the factory one time for
 each request:
@@ -329,7 +493,8 @@ Rules for the factory and its writers:
 - Different writers get calls at the same time. Make the data that they share safe for that.
 
 The server calls each writer from a factory, and each child, from one thread at a time. It calls `close()`
-one time and calls nothing after that. An exception from the factory or from a writer does not fail the
+one time and calls nothing after that. The server does not call `newUnitOfWork()` on a writer from a factory.
+When the application asks for a new unit of work, the server calls the factory. An exception from the factory or from a writer does not fail the
 request. A writer that you give directly to application code does not have this protection. Make such a
 writer safe for calls from many threads. Make it ignore a write that comes after `close()`. Make only the
 first `close()` have an effect.
@@ -341,7 +506,9 @@ LibraryUnit unit = metrics.unwrap(LibraryUnit.class);    // null if there is no 
 ```
 
 The server does not protect calls that you make directly to that object. Obey the rules of the other library
-for threads and for the end of the unit.
+for threads and for the end of the unit. The server does not know the children that you create on that
+object. If you do not close such a child, the grace period of the server does not help, and the other library
+can keep the metrics of the request.
 
 ### Threads and errors
 
@@ -352,12 +519,16 @@ for threads and for the end of the unit.
   unit for the same entry causes an `IllegalArgumentException`. More than `Integer.MAX_VALUE` samples, or a
   total time that a `long` cannot hold, causes an `ArithmeticException`.
 - A number of samples must be 1 or more. A smaller number causes an `IllegalArgumentException`.
-- Do not hold the monitor of a `MetricsRecord` when you close the record. `close()` and `close(key)` throw an
-  `IllegalStateException` if they close an open record while you hold the monitor.
-  `MetricsLayout.close(record)` does not do this check.
-- Do not hold the monitor when you call `forEach`. An open record throws an `IllegalStateException` if you
-  hold it. A closed record does not do this check.
-- Do not hold the monitor when you add a property that is an object of your own. The record calls
-  `toString()` on the object during the write, and throws an `IllegalStateException` if you hold the monitor.
+- Do not hold the monitor of a `MetricsRecord` when you close the record or a child of the record. `close()`
+  and `close(key)` on the record, and `close()` on an open child, throw an `IllegalStateException` if you hold
+  the monitor. `MetricsLayout.close(record)` does not do this check.
+- Do not hold the monitor when you call `forEach`. A record that did not go to the sink throws an
+  `IllegalStateException` if you hold it. A record that went to the sink does not do this check.
+- Do not hold the monitor when you add a property that is an object of your own, to the record or to a child.
+  The write calls `toString()` on the object, and throws an `IllegalStateException` if you hold the monitor.
   Strings and boxed primitives are safe.
-- `close()` throws the exception that the sink throws.
+- The `close()` that sends the record to the sink throws the exception that the sink throws. This is the
+  `close()` of the record or the `close()` of the last child.
+- After the grace period, the sink usually runs on a virtual thread. On that thread, or on the timer thread,
+  an exception from the sink goes to the handler for uncaught exceptions of the thread. See
+  [A child that stays open](#a-child-that-stays-open).

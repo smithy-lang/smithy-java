@@ -25,7 +25,7 @@ import java.time.Duration;
  * metrics library of its own. {@link #unwrap} reaches what is underneath.
  *
  * <h2>Entries</h2>
- * A kind and a name identify an entry. Every write takes a name or a {@link MetricKey}, a constant that carries
+ * A kind and a name identify an entry, within a group. Every write takes a name or a {@link MetricKey}, a constant that carries
  * the name, the kind and the unit; the two reach the same entry. What becomes of two writes to one entry is the
  * rule of where they go. In a {@link MetricsRecord}, adding a count, a time or a level to an entry that exists
  * adds to its sum and to its number of samples, and adding a property replaces its value; a writer that goes
@@ -36,22 +36,27 @@ import java.time.Duration;
  * <li>Every method may be called from any thread.
  * <li>A write after the unit of work has ended is dropped. It does not fail, so a thread that outlives the work
  *     may keep its reference.
- * <li>A writer that was handed to you is on loan: its {@link #close()} does nothing, and whoever opened it ends
- *     it. A writer you made with {@link #newChild()} or {@link #newUnitOfWork()} is yours to close.
+ * <li>A writer you made with {@link #newChild()} or {@link #newUnitOfWork()}, or opened, is yours to close. One
+ *     you were given is whoever's opened it. The writer a server gives a request is on loan: its
+ *     {@link #close()} does nothing. Other writers are protected from a borrower's close only if their owner saw
+ *     to it, as {@link MetricsRecord#open(MetricsSink, Object)} does.
  * <li>A child is part of the unit of work it was made from: what it writes is reported with that unit, and the
- *     unit is reported when it and every child have been closed. Work that goes on after the unit has ended is
- *     not a child: start it with {@link #newUnitOfWork()}.
+ *     unit is reported when it and every child have been closed. Work with an end of its own is not a child:
+ *     start it with {@link #newUnitOfWork()}.
  * <li>{@link #disabled()} is the writer to use when nobody listens. Every method of it returns at once.
  * <li>Every addition is passed on with its number of samples. A writer that goes to another metrics library can
  *     fail to: what that library refuses or cannot take is lost, and the caller is not told.
  * </ul>
- * A server makes the first three and the fifth true for the writer it gives a request, whatever is underneath.
+ * A server makes these true for the writer it gives a request, whatever is underneath: any thread may write,
+ * late writes are dropped, the request's writer is on loan, and what the writer underneath throws does not reach
+ * the caller.
  *
  * <h2>Implementing a writer</h2>
  * An implementation writes the three additions that take a number of samples, {@link #addProperty(String, Object)},
  * {@link #newChild()}, {@link #newChild(MetricsGroup)}, {@link #newUnitOfWork()} and {@link #close()}; every
- * other method has a default that calls one of those, a key being
- * its name and its unit. An implementation that can do better with a key overrides the methods that take one.
+ * other method that writes has a default that calls one of those, a key being its name and its unit. An
+ * implementation that can do better with a key overrides the methods that take one. The default
+ * {@link #isEnabled()} is true, and the default {@link #unwrap} gives the writer itself if it is of the type.
  *
  * <p>A writer made by a {@link MetricsWriterFactory} for a server needs nothing more: the server never calls it
  * from two threads at once and never after its {@code close()}, which it calls once. See
@@ -219,6 +224,10 @@ public interface MetricsWriter extends AutoCloseable {
      * {@link MetricsRecord}, a count added through a child is the record's count. The unit of work is reported
      * when it and every child have been closed, so whoever makes a child closes it.
      *
+     * <p>The child is in the default group, also when this writer is a child with a group. A child that is
+     * open may make another child after the owner of the unit of work has closed it, for as long as the unit
+     * of work has not been reported; the unit of work waits for that one too, until the same deadline.
+     *
      * @return the child, never null; {@link #disabled()} if this writer is disabled or has ended
      */
     MetricsWriter newChild();
@@ -232,10 +241,10 @@ public interface MetricsWriter extends AutoCloseable {
     MetricsWriter newChild(MetricsGroup group);
 
     /**
-     * Starts a unit of work of its own, for work that goes on after this one has ended, or that is to be
-     * reported separately. It is not part of this unit of work: this one does not wait for it, and it is
-     * reported when it is closed itself. It may be started at any time, also from a writer that has ended.
-     * Whoever starts it closes it.
+     * Starts a unit of work of its own, for work with an end of its own, or that is to be reported separately.
+     * It is not part of this unit of work: this one does not wait for it. It follows the same rules as this
+     * one: it is reported when it and its own children have been closed. It may be started at any time, also
+     * from a writer that has ended. Whoever starts it closes it.
      *
      * @return the writer of the new unit of work, never null; {@link #disabled()} if this writer is disabled
      */
@@ -257,7 +266,12 @@ public interface MetricsWriter extends AutoCloseable {
      * MetricsRecord record = context.metrics().unwrap(MetricsRecord.class);
      * }</pre>
      *
-     * @return the object, or null if there is nothing of that type underneath
+     * <p>What is done with the object is done on its own terms, past this writer and past whoever stands in
+     * front of it. In particular a server does not know of a child that is made on another library's object,
+     * cannot close it, and cannot report the unit of work for it if it is left open.
+     *
+     * @return the object, or null if there is nothing of that type underneath, or, for the writer of a
+     *         server's metrics factory, once the unit of work has ended
      */
     default <T> T unwrap(Class<T> type) {
         return type.isInstance(this) ? type.cast(this) : null;

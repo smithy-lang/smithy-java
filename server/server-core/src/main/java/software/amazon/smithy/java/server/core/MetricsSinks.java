@@ -13,8 +13,9 @@ import software.amazon.smithy.java.metrics.MetricsSink;
 
 /**
  * The server's metrics sinks as one sink that never throws: a sink that fails is logged, and the others still get
- * the record. Every record of a request, and every child the application makes from it, is delivered through this,
- * so closing a child never throws a sink's failure into application code.
+ * the record. Every request's record, and every record the application starts from one with
+ * {@code newUnitOfWork()}, is delivered through this. The close of a request's last child may be what delivers
+ * the request's record, so it matters that this never throws a sink's failure into application code.
  */
 final class MetricsSinks implements MetricsSink {
 

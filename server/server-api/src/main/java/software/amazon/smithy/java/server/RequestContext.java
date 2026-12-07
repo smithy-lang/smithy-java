@@ -80,9 +80,9 @@ public interface RequestContext {
      * <p>A part of the request's work that is done elsewhere, or that ends at another time, takes a child:
      * {@code metrics().newChild()}. What a child writes is the request's, and the request's metrics are reported
      * when the request has ended and every child has been closed, so close each child you make. A child that
-     * is left open holds the request's metrics back for the server's grace period at the most
-     * ({@link ServerBuilder#metricsChildGrace}, five seconds unless set), after which they are reported as
-     * incomplete.
+     * is left open holds the request's metrics back until the server's grace period is over
+     * ({@link ServerBuilder#metricsChildGrace}, five seconds unless set, from when the server closes the
+     * request's unit); then they are reported as incomplete.
      *
      * <p>For work that goes on after the response, such as a thread that outlives an event stream, start a unit
      * of work of its own with {@code metrics().newUnitOfWork()}, and close it when the work is done. It is
@@ -91,7 +91,9 @@ public interface RequestContext {
      * <p>A writer cannot be read. With metrics sinks, what is underneath is a
      * {@link software.amazon.smithy.java.metrics.MetricsRecord}, which can:
      * {@code metrics().unwrap(MetricsRecord.class)}. With a metrics factory, {@code unwrap} gives the object of
-     * the library the factory writes to, for code that wants that object itself.
+     * the library the factory writes to, for code that wants that object itself. What is done with that object
+     * does not pass the server: in particular the server does not know of, and cannot close, a child that is
+     * made on it, and the grace period does nothing for one that is left open.
      *
      * <p>The names in {@link ServerMetrics} are written by the server and reserved for it.
      */

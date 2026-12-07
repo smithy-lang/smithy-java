@@ -23,8 +23,10 @@ package software.amazon.smithy.java.metrics;
  *     afterwards;
  * <li>never to make two calls on it at the same time, from whatever threads the application writes;
  * <li>to treat each child it returns from {@code newChild()} in the same way: one caller at a time, one
- *     {@code close()}. A child that the application never closes is closed by the server once the request has
- *     ended and the server's grace period has passed;
+ *     {@code close()}. A child that the application has not closed when the request has ended and the server's
+ *     grace period is over is closed by the server, which first tries to write the property
+ *     {@code Incomplete} with the value {@code "true"} to the request's unit. This reaches the children made through the writer, not what the application makes on an object it
+ *     got from {@code unwrap};
  * <li>not to call {@code newUnitOfWork()} on it: for a unit of work of its own the server calls this factory;
  * <li>to keep whatever it throws away from the request.
  * </ul>
@@ -39,7 +41,9 @@ public interface MetricsWriterFactory {
 
     /**
      * Opens a unit of work: a new writer each time, never one that another unit of work has. A server calls
-     * this once for each request, on the thread that runs the request, before it does anything else for it.
+     * this once for each request, on the thread that runs the request, before it does anything else for it; and
+     * once more whenever the application asks for a unit of work of its own
+     * ({@link MetricsWriter#newUnitOfWork()}), on the thread that asks, during a request or after it.
      *
      * <p>Once this has returned, the writer is the caller's to close, even one that records nothing. To leave
      * a unit of work out, return {@link MetricsWriter#disabled()}, or a writer whose

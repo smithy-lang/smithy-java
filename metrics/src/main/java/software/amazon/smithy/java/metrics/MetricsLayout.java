@@ -107,7 +107,7 @@ public final class MetricsLayout {
     /**
      * A layout with the same keys whose records wait this long for their children. A record goes to its sink
      * when its owner and every child have closed it. If the owner has and a child has not, the record waits,
-     * and when this time has passed since the owner's close it is delivered as it is, with
+     * and when this time has passed since the owner's close its delivery is started, as it is, with
      * {@link MetricsRecord#isComplete()} false. Zero means not to wait at all. The default is five seconds.
      *
      * <p>The new layout is another owner: it does not close the records of this one.
@@ -139,8 +139,9 @@ public final class MetricsLayout {
     }
 
     /**
-     * Ends a record this layout opened and hands it to its sink, on the calling thread. Only the first call does
-     * anything, and nothing happens for a record this layout did not open.
+     * Ends a record this layout opened, for its owner. If no child of it is open, that hands it to its sink, on
+     * the calling thread; otherwise the record waits for its children ({@link #childGrace}). Only the first
+     * call does anything, and nothing happens for a record this layout did not open.
      *
      * <p>The caller must not hold the record's monitor: the sink is not to run under it. Unlike
      * {@link MetricsRecord#close()}, this method does not check, because the check costs more than the rest of

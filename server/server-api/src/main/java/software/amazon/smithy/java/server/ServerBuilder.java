@@ -319,7 +319,8 @@ public final class ServerBuilder {
      * {@link software.amazon.smithy.java.metrics.MetricsRecord} handed to sinks: the server opens a unit of work
      * with the factory when a request starts, the application writes to it through
      * {@link RequestContext#metrics()} as the request runs, the server adds its own entries when the request is
-     * over, and then closes it. This is how a service whose metrics are another library's makes the request's
+     * over, and then closes it (once every child the application made of it has been closed, or the grace period
+     * of {@link #metricsChildGrace} is over). This is how a service whose metrics are another library's makes the request's
      * unit of work that library's own object, with nothing kept in between.
      *
      * <pre>{@code
@@ -353,7 +354,8 @@ public final class ServerBuilder {
      * How long a request's metrics wait for a child that the application made with
      * {@link software.amazon.smithy.java.metrics.MetricsWriter#newChild()} and has not closed, once the request
      * has ended. A request's metrics are reported when the request has ended and every child has been closed. If
-     * a child stays open they are reported anyway when this time has passed, and say that they are incomplete:
+     * a child is still open when this time has passed since the server closed the request's unit, they are
+     * reported anyway, and say that they are incomplete:
      * a record with {@link software.amazon.smithy.java.metrics.MetricsRecord#isComplete()} false, a factory's
      * unit of work with the property {@link ServerMetrics#INCOMPLETE}. The default is five seconds; zero is not
      * to wait.

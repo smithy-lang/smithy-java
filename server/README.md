@@ -613,7 +613,7 @@ Every request is one unit of work. The handler and the interceptors write to it 
 goes is the server's configuration:
 
 - **Sinks** (`addMetricsSink`). The unit of work is a `MetricsRecord`, which keeps what is written to it and
-  goes to the sinks when the request ends. Access logs, metrics and tracing are sinks. This is most of this
+  goes to the sinks when the request has ended and no child of it is open. Access logs, metrics and tracing are sinks. This is most of this
   section.
 - **A factory** (`metricsFactory`). The unit of work is whatever the factory opens, and everything is written
   straight through to it: the way to make a request's metrics another library's own object. See
@@ -633,8 +633,8 @@ metrics.addProperty(TIER, tier);                              // the last value 
 try (var timer = metrics.startTimer(INVENTORY)) {             // times add up
     inventory.reserve(input.items());
 }
-try (var call = metrics.newChild()) {                         // a unit of work of its own, delivered on its own
-    call.addProperty("Dependency", "Payments");               // a name works wherever a key does
+try (var call = metrics.newChild()) {                         // a second writer for the request's own unit
+    call.addCount("PaymentCalls", 1);                         // a name works wherever a key does
     payments.charge(input);
 }
 ```
@@ -652,7 +652,7 @@ far asks for the record: `context.metrics().unwrap(MetricsRecord.class)`.
 ```java
 MetricsSink accessLog = record -> {
     if (record.parent() != null || record.find(ServerMetrics.TIME) == null) {
-        return;                                               // a child, or a request the pipeline gave up on
+        return;                                               // not a request, or one the pipeline gave up on
     }
     log.info("{} {} {} {} {} {}us {}",
             record.property(ServerMetrics.REMOTE_ADDRESS),
@@ -667,11 +667,15 @@ Server.builder()
         .addService(service)
         .addMetricsSink(accessLog)
         .addMetricKeys(ITEMS, INVENTORY, TIER)                // optional, see below
+        .build();
 ```
 
 A sink reads single entries by key or by name, as above, or all of them with `record.forEach(visitor)` or
-`record.metrics()`; that is all a bridge to another metrics system has to do. The visitor is given names:
-the server's entries first, then the registered keys, then everything else in the order it was first written.
+`record.metrics()`. The visitor is given names: the server's entries first, then the registered keys, then
+everything else in the order it was first written. These read the record's default group, which is everything
+unless the application made a child with a group. A bridge to another metrics system also walks
+`record.groups()` and reads each with `record.forEach(group, visitor)`, keeping the group's name and
+attributes: a visitor is not told the group, so the bridge gives each group a visitor that knows it.
 
 `addMetricKeys` is only for speed. Every request's record has a place set aside for each of the server's own
 metrics; a registered key gets one too, so writing it is a store and the record does not have to grow to hold
@@ -691,8 +695,8 @@ and the names are reserved for the server:
 
 A phase is there if the request reached it, and a phase that failed lasts until it failed: a request refused by
 the concurrency limit has no `HandlerTime`. `RequestId` is written when the request starts and `Service`,
-`Operation` and `Protocol` once it is routed, so a sink given a child can find them on `record.root()` while the
-request is still running.
+`Operation` and `Protocol` once it is routed, so a sink given a record that the application started with
+`newUnitOfWork()` can find them on `record.root()` while the request is still running.
 
 Things to know:
 
@@ -706,16 +710,45 @@ Things to know:
 - **Reserved names.** A property written under one of the server's names is overwritten when the request ends. A
   count or a time adds to the server's, which is then wrong. A count in another unit than the server's is
   refused with an `IllegalArgumentException` where it is written.
-- **Event streams.** The record stays open for as long as the response lasts: it closes when the output stream
-  has ended and the exchange is over, so a thread that writes events may record as it goes. The life of the
-  stream is in `TransmitTime`, not `HandlerTime`. A thread that carries on after the response has ended takes a
-  record of its own with `context.metrics().newChild()` while the request is running, and closes it when it is
-  done. (`InProcessExchange` hands a streamed response over unread, so there the record closes at that point.)
-- **A sink gets a request's record on the request's thread**, after the exchange has ended. It gets a child on
-  whichever thread closes the child, whenever that is, which can be while the request is still running. A sink
-  that throws is logged and does not affect the request or the other sinks.
-- **`Time` is the exchange**, from its start to its termination. It does not include `readAfterExecution`;
-  `record.duration()`, from the record's opening to its closing, does.
+- **Children.** `context.metrics().newChild()` gives a second writer for the request's unit, with a close of
+  its own, for a part of the work that is done elsewhere or ends at another time. What a child writes is the
+  request's: a count added through a child adds to the request's count of that name, and a property replaces
+  it. `newChild(group)` keeps the child's entries apart under a `MetricsGroup`; a sink reads them with
+  `record.groups()` and `record.forEach(group, visitor)`. The request's unit is reported when the request has
+  ended **and every child has been closed**, so close each child you make.
+- **A child that is left open** holds the report back until the grace period is over: `metricsChildGrace` on
+  the builder, 5 seconds by default; zero is not to wait. The grace period starts when the server closes the
+  record, which is after the exchange has ended and `readAfterExecution` has run. When it is over the record
+  is delivered as it is, with `record.isComplete()` false and `record.unclosedChildren()` saying how many were
+  open, and the server logs a warning (one for all such records of ten seconds). The delivery is started
+  then; a timer that is late or a sink that is slow adds to it. Run the JVM with
+  `-Dsmithy.java.metrics.traceChildren=true` and the warning carries the stack trace of where a child was
+  made; that costs every child a stack trace, so it is for finding the place.
+- **Work with an end of its own** is not a child. `context.metrics().newUnitOfWork()` starts a unit of work of
+  its own, at any time, also after the request has ended. The request does not wait for it. It follows the
+  same rules as the request's: it is reported when it and its own children have been closed, with the same
+  grace period. With sinks it is a record whose `parent()` is the request's.
+- **Event streams.** The record stays open for as long as the response lasts: the server closes it when the
+  output stream has ended and the exchange is over, so a thread that writes events may record as it goes, on
+  the request's writer or on a child. The life of the stream is in `TransmitTime`, not `HandlerTime`. A thread
+  that carries on after the response has ended starts a unit of work of its own with
+  `context.metrics().newUnitOfWork()`, and closes it when it is done.
+  (`InProcessExchange` hands a streamed response over unread, so there the record closes at that point.)
+- **A sink gets a request's record after the exchange has ended**: on the request's thread if every child has
+  been closed by then, which is every request that makes no child; otherwise on the thread that closes the
+  last child; or, when the grace period runs out, on a virtual thread of its own. (With a grace period of
+  zero, or if no deadline can be set, an incomplete record is delivered on the request's thread; and if the
+  virtual thread cannot be started, on the metrics timer's thread.) So a sink may run on an application's
+  thread, inside its `close()` of a child. The same rules hold for a unit of work started with
+  `newUnitOfWork()`, whose owner is whoever started it. A sink that throws is logged and does not affect the request, the thread
+  that closed the child, or the other sinks.
+- **`readAfterExecution` runs before the server closes the record**, so through
+  `context.metrics().unwrap(MetricsRecord.class)` an interceptor reads the record as it is then: what children
+  have written so far is in it, and a child may still be writing. The access log, being a sink, is written
+  when the record is delivered: an open child delays it until the child is closed or the grace period is
+  over.
+- **`Time` is the exchange**, from its start to its termination. It does not include `readAfterExecution`, nor
+  the wait for a child; `record.duration()`, from the record's opening to its delivery, does.
 - **An abandoned record.** If something fails outside the pipeline's error handling, the request's record is
   still delivered, with the property `Abandoned` and without outcome, status or times; if it failed before it
   had a request id, without that too.
@@ -730,15 +763,25 @@ object. The server then keeps nothing itself: what the handler and the server wr
 and a library that wants the object itself is handed it.
 
 ```java
-// One writer: six methods over the library's object. No lock, no memory of having been closed.
+// One writer: eight methods over the library's object. No lock, no memory of having been closed.
 final class LibraryWriter implements MetricsWriter {
     private final LibraryMetrics metrics;
 
-    public void addCount(String name, double sum, MetricUnit unit, int samples) { metrics.count(name, sum, samples); }
+    LibraryWriter(LibraryMetrics metrics) { this.metrics = metrics; }
+
+    public void addCount(String name, double sum, MetricUnit unit, int samples) {
+        metrics.count(name, sum, samples, libraryUnit(unit));
+    }
     public void addTimeNanos(String name, long totalNanos, int samples) { metrics.time(name, totalNanos, samples); }
-    public void addLevel(String name, double sum, MetricUnit unit, int samples) { metrics.level(name, sum, samples); }
+    public void addLevel(String name, double sum, MetricUnit unit, int samples) {
+        metrics.level(name, sum, samples, libraryUnit(unit));
+    }
     public void addProperty(String name, Object value) { metrics.property(name, value.toString()); }
     public MetricsWriter newChild() { return new LibraryWriter(metrics.child()); }
+    public MetricsWriter newChild(MetricsGroup group) {
+        return new LibraryWriter(metrics.child(group.name(), group.attributes()));    // both identify the group
+    }
+    public MetricsWriter newUnitOfWork() { return new LibraryWriter(library.newMetrics()); }
     public void close() { metrics.close(); }
     public <T> T unwrap(Class<T> type) { return type.isInstance(metrics) ? type.cast(metrics) : null; }
 }
@@ -746,24 +789,33 @@ final class LibraryWriter implements MetricsWriter {
 Server.builder()
         .addService(service)
         .metricsFactory(() -> new LibraryWriter(library.newMetrics()))
+        .build();
 
 // In a handler: write as always, or take the library's object for code that wants it.
 context.metrics().addCount(ITEMS, input.items().size());
 LibraryMetrics metrics = context.metrics().unwrap(LibraryMetrics.class);
 ```
 
+`LibraryMetrics`, `library` and `libraryUnit(...)` stand for the other library's object, the library, and the
+conversion of a `MetricUnit` to one of its units.
+
 The server stands between the application and the factory's writer, so that each side can be promised
 something whatever the other does:
 
 - **To the application**, everything under "Things to know" that is not about records: the request's unit is
-  on loan, any thread may write, late writes are dropped, event streams keep it open.
+  on loan, any thread may write, late writes are dropped, event streams keep it open, a child is the
+  application's to close, and a child that is left open is closed by the server once the grace period is over.
 - **To the writer:** it is never called by two threads at once, never from inside one of its own calls, and
   never after its `close()`, which the server calls exactly once for every unit `open()` returned, whatever
   happens to the request. A child it returns from `newChild()` is treated the same way and is closed when the
-  application closes it. A property value arrives as a `String` or a boxed primitive.
+  application closes it, or by the server when the grace period is over. `newUnitOfWork()` is never called on
+  it: for a unit of work of its own the server calls the factory. A property value arrives as a `String` or a
+  boxed primitive.
 - **A factory or a writer that fails costs the request nothing but its metrics.** What it throws, to the
-  server or to the application's own calls, is logged (once for each unit of work) and goes no further. So in
-  this mode an argument a writer cannot take is a log line, not an exception in the handler.
+  server or to the application's own calls, is logged and goes no further: the first failure of a unit's
+  calls, and separately a `close()` or an `Incomplete` mark that fails. So in this mode an argument a writer
+  cannot take is a log line, not an exception in the handler. What the application's own code throws while an
+  argument is prepared, a property value's `toString()` for one, is still the caller's.
 
 What stays with the implementation: two requests, or a unit and its child, are written at the same time, so
 whatever they share must be safe for that; a write must return promptly and must not call back into a writer
@@ -778,9 +830,27 @@ What is different from a record:
   context.requestId())`).
 - **What becomes of two writes under one name is the library's rule.** The server writes last; where a
   property replaces, its value stands.
-- **What a child is, is the writer's choice**: a part of the request's own report, or a report of its own. If
-  it is a part, the report may wait for the last child to be closed, and a child's names are the request's.
-- **`newChild()` on a unit that has ended gives the writer that records nothing.**
+- **What a child is, is the writer's rule.** Make it the rule of a record, so that the same handler reports
+  the same either way: a child writes to the request's own report, and the report is made when the request's
+  unit and every child have been closed. A library in which a report waits for its contributors does this by
+  itself.
+- **The request's unit stays open while a child is open.** The server writes its entries when the request has
+  ended, as always, but does not call `close()` on the request's unit until the last child has been closed.
+  The application's own writes to the request's unit are dropped from the end of the request, as with a
+  record.
+- **A child that is left open** is ended by the server once the grace period is over (at once, with a grace
+  period of zero). The server first tries to write the property `Incomplete` = `true`
+  (`ServerMetrics.INCOMPLETE`) to the request's unit; then it ends the children that are still open, one
+  after the other, and closes the request's unit. This is not one moment for all of them: a child takes
+  writes until the server ends it, a call that is under way finishes, and a child's own `close()` may finish
+  after the request's unit has been closed. The mark means that a child's unit had not finished closing when
+  the server gave up waiting. With
+  sinks a record says the same with `isComplete()`.
+- **This reaches children made through the writer.** A contributor the application makes on the library's own
+  object, the one `unwrap` gave it, never passes the server. If that is left open, the library does what it
+  does; with one in which a report waits for its contributors, the report is not made.
+- **`newChild()` on a unit that has ended gives the writer that records nothing**, and so it does once the
+  grace period is over. `newUnitOfWork()` works at any time.
 - **An abandoned unit** has the property `Abandoned` and what the application wrote, and no request id.
 - **`unwrap(MetricsRecord.class)` is null**, unless a record is what the factory's writer has underneath.
 - A server has sinks or a factory, not both: the builder refuses the two together. `addMetricKeys` means

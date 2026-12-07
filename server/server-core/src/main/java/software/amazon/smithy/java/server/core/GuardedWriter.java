@@ -34,8 +34,9 @@ import software.amazon.smithy.java.server.ServerMetrics;
  *
  * <p>To the application, what {@link MetricsWriter} says: any thread may write; a write after the unit of work
  * has ended is dropped without a look at its arguments; the request's writer is on loan and its {@code close()}
- * does nothing; and nothing the factory's writer throws reaches the caller (it is logged, the first time for
- * each unit).
+ * does nothing; and nothing the factory's writer throws reaches the caller (it is logged: the first failure of
+ * a unit's calls, and separately a close or a mark that fails). What the application's own code throws while an
+ * argument is prepared, a property value's {@code toString()}, is the caller's.
  *
  * <p>To the factory's writer, {@link #unit}: no two calls on it overlap or nest; nothing is called on it after
  * its {@code close()}; {@code close()} is called once, and not from inside another call; a property value is a
@@ -52,10 +53,11 @@ import software.amazon.smithy.java.server.ServerMetrics;
  * <p>The end marks {@link #ended} under the monitor. If the unit is not busy, no call is under way and none can
  * start, and the unit is closed once the monitor has been let go. If it is busy, the end came from inside one of
  * its calls: that call closes the unit on its way out. Either way {@code close()} is called once, after the last
- * call has returned.
+ * call has returned. (A request's unit that has children open is closed later still: see Children.)
  *
- * <p>No code of the application runs with the monitor held: a property value is turned into text before it is
- * taken, as {@link MetricsRecord} does. The logger is not called with it held either.
+ * <p>The unit is called with the monitor held; that is what keeps its calls apart. Nothing else of the
+ * application's runs under it: a property value is turned into text before it is taken, as
+ * {@link MetricsRecord} does. The logger is not called with it held either.
  *
  * <p>The monitor is the guard's own, as a record's is, so application code may hold it around several calls. The
  * pipeline does for its own batch, which it admits with {@link #begin} and {@link #finish} and writes to

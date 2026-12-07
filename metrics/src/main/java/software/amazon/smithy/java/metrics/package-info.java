@@ -20,6 +20,14 @@
  *     {@link software.amazon.smithy.java.metrics.MetricsWriter#unwrap} gives a caller that library's own object.
  * </ul>
  *
+ * <p>A part of the work that is done elsewhere, or that ends at another time, writes through a child
+ * ({@link software.amazon.smithy.java.metrics.MetricsWriter#newChild()}): another writer for the same unit of
+ * work, which is reported when it and every child have been closed, or, if a child is left open, when a grace
+ * period is over. A child with a
+ * {@link software.amazon.smithy.java.metrics.MetricsGroup} keeps its entries apart from the rest. Work that goes
+ * on by itself starts a unit of work of its own
+ * ({@link software.amazon.smithy.java.metrics.MetricsWriter#newUnitOfWork()}).
+ *
  * <p>A metric is written by name or by a {@link software.amazon.smithy.java.metrics.MetricKey}, a constant that
  * carries the name, the kind and the unit: {@link software.amazon.smithy.java.metrics.CountKey},
  * {@link software.amazon.smithy.java.metrics.TimeKey}, {@link software.amazon.smithy.java.metrics.LevelKey} and

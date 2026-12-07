@@ -91,12 +91,16 @@ public final class ServerMetrics {
     public static final PropertyKey ABANDONED = PropertyKey.of("Abandoned");
 
     /**
-     * Present, with the value {@code true}, only on a unit of work from a metrics factory that the server ended
-     * while a child of it was still open: the application made the child with {@code newChild} and had not
-     * closed it when the request had ended and the grace period had passed
-     * ({@link ServerBuilder#metricsChildGrace}). What the child had written by then is reported; what it would
-     * have written later is not. A record says the same with
-     * {@link software.amazon.smithy.java.metrics.MetricsRecord#isComplete()} and does not have this property.
+     * With a metrics factory: the server tries to write this, with the value {@code true}, to a request's unit
+     * of work if a child that the application made of it with {@code newChild} had not finished closing when
+     * the server gave up waiting for it: when the request had ended and the grace period was over
+     * ({@link ServerBuilder#metricsChildGrace}), or at once if there is no grace period. The server then ends
+     * the children that are still open, one after the other, and closes the request's unit. This is not one
+     * moment for all of them: a child takes writes until the server ends it, a call that is under way
+     * finishes, and a child's own close may finish after the request's unit has been closed.
+     *
+     * <p>With metrics sinks the server does not write this property: the request's record says the same with
+     * {@link software.amazon.smithy.java.metrics.MetricsRecord#isComplete()}.
      */
     public static final PropertyKey INCOMPLETE = PropertyKey.of("Incomplete");
 
