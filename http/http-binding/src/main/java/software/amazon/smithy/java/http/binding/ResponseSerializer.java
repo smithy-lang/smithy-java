@@ -19,6 +19,7 @@ import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
 import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.HeaderUtils;
 import software.amazon.smithy.java.http.api.HttpResponse;
+import software.amazon.smithy.java.io.datastream.DataStream;
 
 /**
  * Serializes HTTP responses.
@@ -173,8 +174,7 @@ public final class ResponseSerializer {
 
         int status = serializer.getResponseStatus();
         String method = operationBinding.httpTrait().getMethod();
-        var builder = HttpResponse.create().setStatusCode(status);
-
+        DataStream body = null;
         var eventStream = serializer.getEventStream();
         long bodyLength;
         if (!HeaderUtils.canContainContent(status, method)) {
@@ -186,21 +186,20 @@ public final class ResponseSerializer {
                 eventStream.closeWithError(new IllegalStateException(
                         "A " + method + " response with status " + status + " cannot contain content"));
             } else if (serializer.hasBody()) {
-                var body = serializer.getBody();
-                bodyLength = body.contentLength();
-                body.close();
+                var dropped = serializer.getBody();
+                bodyLength = dropped.contentLength();
+                dropped.close();
             }
         } else if (eventStream != null && operation.outputEventBuilderSupplier() != null) {
             ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
                     ProtocolEventStreamWriter.of(eventStream);
             writer.setEventEncoderFactory(eventEncoderFactory);
             writer.activate();
-            builder.setBody(writer.toDataStream());
+            body = writer.toDataStream();
             serializer.setContentType(eventEncoderFactory.contentType());
             bodyLength = -1;
         } else if (serializer.hasBody()) {
-            var body = serializer.getBody();
-            builder.setBody(body);
+            body = serializer.getBody();
             bodyLength = body.contentLength();
         } else {
             bodyLength = 0;
@@ -214,8 +213,9 @@ public final class ResponseSerializer {
             serializer.setContentLength(contentLength);
         }
 
-        // setBody only provides the body here: setHeaders replaces the headers it derived, because the serializer's
-        // headers are authoritative. Content-Length is set above from HeaderUtils.responseContentLength.
-        return builder.setHeaders(serializer.getHeaders());
+        // The serializer's headers go first, so setBody only adds what they lack: a streaming blob's own Content-Type
+        // when none is modeled or set.
+        var response = HttpResponse.create().setStatusCode(status).setHeaders(serializer.getHeaders());
+        return body == null ? response : response.setBody(body);
     }
 }

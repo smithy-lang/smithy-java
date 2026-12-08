@@ -566,6 +566,54 @@ public class HttpBindingWriterTest {
     }
 
     @Test
+    public void streamingPayloadUsesItsOwnContentTypeWhenModeledContentTypeIsUnset() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var body = DataStream.ofString("payload", "text/plain");
+            var request = request(WithStreamPayload.OPERATION, new WithStreamPayload(null, body), codegen);
+
+            assertThat("codegen=" + codegen, request.headers().allValues("content-type"), contains("text/plain"));
+            assertThat("codegen=" + codegen, request.headers().allValues("content-length"), contains("7"));
+        }
+    }
+
+    @Test
+    public void untypedStreamingPayloadHasNoContentTypeWhenModeledContentTypeIsUnset() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var body = DataStream.ofBytes("payload".getBytes(StandardCharsets.UTF_8));
+            var request = request(WithStreamPayload.OPERATION, new WithStreamPayload(null, body), codegen);
+
+            // No generic default is added for an unset modeled Content-Type.
+            assertThat("codegen=" + codegen, request.headers().allValues("content-type"), empty());
+        }
+    }
+
+    @Test
+    public void modeledContentTypeWinsOverStreamingPayloadContentType() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var body = DataStream.ofString("payload", "text/plain");
+            var request = request(WithStreamPayload.OPERATION, new WithStreamPayload("image/png", body), codegen);
+
+            assertThat("codegen=" + codegen, request.headers().allValues("content-type"), contains("image/png"));
+        }
+    }
+
+    @Test
+    public void responseStreamingPayloadContentTypeFollowsTheSameRules() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var unset = response(WithStreamPayload.OPERATION,
+                    new WithStreamPayload(null, DataStream.ofString("payload", "text/plain")),
+                    codegen);
+            var modeled = response(WithStreamPayload.OPERATION,
+                    new WithStreamPayload("image/png", DataStream.ofString("payload", "text/plain")),
+                    codegen);
+
+            assertThat("codegen=" + codegen, unset.headers().allValues("content-type"), contains("text/plain"));
+            assertThat("codegen=" + codegen, modeled.headers().allValues("content-type"), contains("image/png"));
+            assertThat("codegen=" + codegen, modeled.headers().allValues("content-length"), contains("7"));
+        }
+    }
+
+    @Test
     public void requestCarriesContentLengthOfBody() {
         for (boolean codegen : new boolean[] {true, false}) {
             var request = request(Bound.OPERATION, fullyPopulated(), codegen);
@@ -1555,6 +1603,40 @@ public class HttpBindingWriterTest {
         public <T> T getMemberValue(Schema member) {
             return switch (member.memberName()) {
                 case "code" -> (T) code;
+                case "body" -> (T) body;
+                default -> null;
+            };
+        }
+    }
+
+    public record WithStreamPayload(String contentType, DataStream body) implements SerializableStruct {
+        static final Schema SCHEMA = Schema.structureBuilder(ShapeId.from("smithy.example#WithStreamPayload"))
+                .shapeClass(WithStreamPayload.class)
+                .putMember("contentType", PreludeSchemas.STRING, new HttpHeaderTrait("Content-Type"))
+                .putMember("body", STREAMING_BLOB, new HttpPayloadTrait())
+                .build();
+        static final ApiOperation<?, ?> OPERATION = operation("StreamPayloadOperation", SCHEMA, "/stream-payload");
+
+        @Override
+        public Schema schema() {
+            return SCHEMA;
+        }
+
+        @Override
+        public void serializeMembers(ShapeSerializer serializer) {
+            if (contentType != null) {
+                serializer.writeString(SCHEMA.member("contentType"), contentType);
+            }
+            if (body != null) {
+                serializer.writeDataStream(SCHEMA.member("body"), body);
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T getMemberValue(Schema member) {
+            return switch (member.memberName()) {
+                case "contentType" -> (T) contentType;
                 case "body" -> (T) body;
                 default -> null;
             };
