@@ -200,20 +200,26 @@ final class DefaultHttpClient implements HttpClient {
     /**
      * Reconcile a request's Content-Length with the body this client sends, which is always {@code request.body()}.
      *
-     * <p>When the body's length is known it's authoritative, so Content-Length values that don't all equal it are
-     * replaced with it, keeping a stale value from truncating the body or stalling the server. Values that already
-     * equal it numerically are left as written, since a custom signer may have signed them. Requests using
-     * Transfer-Encoding, or with a body of unknown length, are left to the transport.
+     * <p>Content-Length values must be valid and agree (RFC 9110 Section 8.6), whatever the body, so a malformed request
+     * fails here, before a connection is acquired. When the body's length is known it's authoritative, so a valid
+     * value that doesn't equal it is replaced with it, keeping a stale value from truncating the body or stalling the
+     * server. Values that already equal it numerically are left as written, since a custom signer may have signed
+     * them. Requests using Transfer-Encoding are left to the transport.
+     *
+     * @throws IllegalArgumentException if the Content-Length values are invalid or conflict.
      */
     static HttpRequest withBodyContentLength(HttpRequest request) {
         var headers = request.headers();
         DataStream body = request.body();
         long bodyLength = body == null ? 0 : body.contentLength();
-        if (bodyLength < 0 || headers.hasHeader(HeaderName.TRANSFER_ENCODING)) {
+        List<String> values = headers.allValues(HeaderName.CONTENT_LENGTH);
+        if (values.isEmpty() || headers.hasHeader(HeaderName.TRANSFER_ENCODING)) {
             return request;
         }
-        List<String> values = headers.allValues(HeaderName.CONTENT_LENGTH);
-        if (values.isEmpty() || HeaderUtils.parseContentLength(values) == bodyLength) {
+        long declared = HeaderUtils.parseContentLength(values);
+        if (declared < 0) {
+            throw new IllegalArgumentException("Invalid or conflicting Content-Length values: " + values);
+        } else if (bodyLength < 0 || declared == bodyLength) {
             return request;
         }
         // A copy, so the caller's request isn't changed even if it's modifiable.
