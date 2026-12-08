@@ -8,6 +8,7 @@ package software.amazon.smithy.java.http.api;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
+import java.util.List;
 import software.amazon.smithy.java.codecs.commons.CompactStringAccess;
 
 /**
@@ -32,6 +33,63 @@ public final class HeaderUtils {
     }
 
     private HeaderUtils() {}
+
+    /**
+     * Parses the values of a Content-Length header (RFC 9110 Section 8.6).
+     *
+     * <p>Each value may be a comma-separated list, as when repeated headers are combined. Every element must be
+     * {@code 1*DIGIT}, optionally surrounded by SP or HTAB, and all elements must be the same number. Leading zeros
+     * are allowed.
+     *
+     * @param values the Content-Length header values
+     * @return the length, or -1 if there are no values, or any element is empty, not a number, larger than
+     *         {@link Long#MAX_VALUE}, or different from another element
+     */
+    public static long parseContentLength(List<String> values) {
+        long result = -1;
+        for (String value : values) {
+            int start = 0;
+            while (true) {
+                int comma = value.indexOf(',', start);
+                int end = comma < 0 ? value.length() : comma;
+                long parsed = parseContentLengthElement(value, start, end);
+                if (parsed < 0 || (result >= 0 && parsed != result)) {
+                    return -1;
+                }
+                result = parsed;
+                if (comma < 0) {
+                    break;
+                }
+                start = comma + 1;
+            }
+        }
+        return result;
+    }
+
+    private static long parseContentLengthElement(String value, int start, int end) {
+        while (start < end && isOws(value.charAt(start))) {
+            start++;
+        }
+        while (end > start && isOws(value.charAt(end - 1))) {
+            end--;
+        }
+        if (start == end) {
+            return -1;
+        }
+        long result = 0;
+        for (int i = start; i < end; i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9' || result > (Long.MAX_VALUE - (c - '0')) / 10) {
+                return -1;
+            }
+            result = result * 10 + (c - '0');
+        }
+        return result;
+    }
+
+    private static boolean isOws(char c) {
+        return c == ' ' || c == '\t';
+    }
 
     /**
      * Normalizes an HTTP header name by trimming OWS (SP/HTAB), converting ASCII uppercase to lowercase, and

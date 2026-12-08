@@ -15,6 +15,7 @@ import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import software.amazon.smithy.java.http.api.HeaderName;
+import software.amazon.smithy.java.http.api.HeaderUtils;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpVersion;
@@ -593,44 +594,15 @@ final class H1Exchange implements HttpExchange {
 
     /**
      * Validate Content-Length values, each possibly a comma-separated list, that must all be the same non-negative
-     * integer (RFC 9110 Section 8.6). Returns the first value as written, so a signed value is sent unchanged.
+     * integer (RFC 9110 Section 8.6). Returns the first value as written, so a padded value is sent unchanged.
      */
     private static String validatedContentLength(List<String> values) {
-        String first = null;
-        long expected = -1;
-        for (String value : values) {
-            for (String part : value.split(",", -1)) {
-                String token = part.strip();
-                long parsed = parseDigits(token);
-                if (parsed < 0 || (expected >= 0 && parsed != expected)) {
-                    throw new IllegalArgumentException("Invalid or conflicting Content-Length values: " + values);
-                }
-                if (first == null) {
-                    first = token;
-                    expected = parsed;
-                }
-            }
+        if (HeaderUtils.parseContentLength(values) < 0) {
+            throw new IllegalArgumentException("Invalid or conflicting Content-Length values: " + values);
         }
-        return first;
-    }
-
-    /**
-     * Parse a Content-Length value (1*DIGIT), returning -1 if it isn't valid.
-     */
-    static long parseDigits(String value) {
-        if (value.isEmpty()) {
-            return -1;
-        }
-        // Leading zeros are valid in any number; only the value has to fit in a long.
-        long result = 0;
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < '0' || c > '9' || result > (Long.MAX_VALUE - (c - '0')) / 10) {
-                return -1;
-            }
-            result = result * 10 + (c - '0');
-        }
-        return result;
+        String first = values.get(0);
+        int comma = first.indexOf(',');
+        return (comma < 0 ? first : first.substring(0, comma)).strip();
     }
 
     private void ensureRequestComplete() throws IOException {
