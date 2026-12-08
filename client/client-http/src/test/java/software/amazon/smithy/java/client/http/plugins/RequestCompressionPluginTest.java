@@ -77,6 +77,46 @@ public class RequestCompressionPluginTest {
     }
 
     @Test
+    public void compressedRequestAdvertisesCompressedLength() throws Exception {
+        var interceptor = new RequestCompressionPlugin.RequestCompressionInterceptor();
+        var context = Context.create();
+        String largeBody = REQUEST_BODY.repeat(10);
+        context.put(HttpContext.REQUEST_MIN_COMPRESSION_SIZE_BYTES, 10);
+        var req = HttpRequest.create()
+                .setUri(new URI("/"))
+                .setMethod("POST")
+                .setBody(DataStream.ofString(largeBody))
+                .toUnmodifiable();
+        assertThat(req.headers().allValues("Content-Length"), contains(Integer.toString(largeBody.length())));
+
+        var result = interceptor.modifyBeforeRetryLoop(
+                new RequestHook<>(createOperationWithCompressionTrait(), context, new TestInput(), req));
+
+        long compressedLength = result.body().asByteBuffer().remaining();
+        assertThat(result.headers().allValues("Content-Length"), contains(Long.toString(compressedLength)));
+    }
+
+    @Test
+    public void streamingCompressionDropsOriginalContentLength() throws Exception {
+        var interceptor = new RequestCompressionPlugin.RequestCompressionInterceptor();
+        var context = Context.create();
+        String largeBody = REQUEST_BODY.repeat(10);
+        context.put(HttpContext.REQUEST_MIN_COMPRESSION_SIZE_BYTES, 10);
+        var req = HttpRequest.create()
+                .setUri(new URI("/"))
+                .setMethod("POST")
+                .setHeader("Content-Length", Integer.toString(largeBody.length()))
+                .setBody(DataStream.ofInputStream(new ByteArrayInputStream(largeBody.getBytes(StandardCharsets.UTF_8))))
+                .toUnmodifiable();
+
+        var result = interceptor.modifyBeforeRetryLoop(
+                new RequestHook<>(createOperationWithStreamingInput(), context, new TestInput(), req));
+
+        assertThat(result.headers().allValues("Content-Encoding"), contains("gzip"));
+        assertThat(result.headers().allValues("Content-Length"), empty());
+    }
+
+    @Test
     public void doesNotCompressWhenBodyBelowMinSize() throws Exception {
         var interceptor = new RequestCompressionPlugin.RequestCompressionInterceptor();
         var context = Context.create();

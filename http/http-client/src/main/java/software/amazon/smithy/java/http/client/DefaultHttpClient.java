@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpResponse;
@@ -91,6 +92,7 @@ final class DefaultHttpClient implements HttpClient {
             long exchangeId,
             AtomicBoolean requestEnded
     ) throws IOException {
+        request = withBodyContentLength(request);
         var target = request.uri();
         List<ProxyConfiguration> proxies = proxySelector.select(target);
         if (proxies.isEmpty()) {
@@ -192,6 +194,58 @@ final class DefaultHttpClient implements HttpClient {
             // proxy, and send() owns the single terminal failure event.
             throw e;
         }
+    }
+
+    /**
+     * Reconcile a request's Content-Length with the body this client sends, which is always {@code request.body()}.
+     *
+     * <p>When the body's length is known it's authoritative, so Content-Length values that don't all equal it are
+     * replaced with it, keeping a stale value from truncating the body or stalling the server. Values that already
+     * equal it numerically are left as written, since a custom signer may have signed them. Requests using
+     * Transfer-Encoding, or with a body of unknown length, are left to the transport.
+     */
+    static HttpRequest withBodyContentLength(HttpRequest request) {
+        var headers = request.headers();
+        DataStream body = request.body();
+        long bodyLength = body == null ? 0 : body.contentLength();
+        if (bodyLength < 0 || headers.hasHeader(HeaderName.TRANSFER_ENCODING)) {
+            return request;
+        }
+        List<String> values = headers.allValues(HeaderName.CONTENT_LENGTH);
+        if (values.isEmpty() || allEqual(values, bodyLength)) {
+            return request;
+        }
+        var modified = request.toModifiableCopy();
+        modified.setHeader(HeaderName.CONTENT_LENGTH, Long.toString(bodyLength));
+        return modified.toUnmodifiable();
+    }
+
+    private static boolean allEqual(List<String> values, long expected) {
+        for (String value : values) {
+            for (String part : value.split(",", -1)) {
+                if (parseContentLength(part.strip()) != expected) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Content-Length = 1*DIGIT; returns -1 if not a valid value.
+    private static long parseContentLength(String value) {
+        if (value.isEmpty()) {
+            return -1;
+        }
+        // Leading zeros are valid in any number; only the value has to fit in a long.
+        long result = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9' || result > (Long.MAX_VALUE - (c - '0')) / 10) {
+                return -1;
+            }
+            result = result * 10 + (c - '0');
+        }
+        return result;
     }
 
     private static boolean shouldWriteH2BodyInline(DataStream body) {

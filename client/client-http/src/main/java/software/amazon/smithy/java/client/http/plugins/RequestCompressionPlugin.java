@@ -55,10 +55,18 @@ public final class RequestCompressionPlugin implements AutoClientPlugin {
                     for (var algorithm : supportedAlgorithms) {
                         if (algorithmId.equals(algorithm.algorithmId())) {
                             var compressed = algorithm.compress(req.body());
-                            return hook.asRequestType(
-                                    req.toModifiable()
-                                            .setBody(compressed)
-                                            .addHeader(HeaderName.CONTENT_ENCODING, algorithmId));
+                            var modified = req.toModifiable()
+                                    .setBody(compressed)
+                                    .addHeader(HeaderName.CONTENT_ENCODING, algorithmId);
+                            // Compression changes the bytes, so the original Content-Length no longer describes
+                            // them. setBody only fills a missing length, so update it here.
+                            if (compressed.hasKnownLength()) {
+                                modified.setHeader(HeaderName.CONTENT_LENGTH,
+                                        Long.toString(compressed.contentLength()));
+                            } else {
+                                modified.removeHeader(HeaderName.CONTENT_LENGTH);
+                            }
+                            return hook.asRequestType(modified);
                         }
                     }
                 }

@@ -92,6 +92,10 @@ public final class H1Connection implements HttpConnection {
         } catch (IOException e) {
             releaseExchange();
             throw e;
+        } catch (IllegalArgumentException e) {
+            // The request was rejected by validation before anything was written, so the connection is still clean.
+            releaseExchange();
+            throw e;
         }
     }
 
