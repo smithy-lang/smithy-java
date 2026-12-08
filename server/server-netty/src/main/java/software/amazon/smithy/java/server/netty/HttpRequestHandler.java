@@ -122,7 +122,7 @@ final class HttpRequestHandler extends ChannelDuplexHandler {
      *
      * <p>When the response carries content, the bytes written are authoritative. Otherwise (RFC 9110): it is removed
      * where forbidden (1xx, 204, 2xx to CONNECT), set to 0 for 205, and on 304 and HEAD responses, where it describes
-     * the representation, the protocol's value is kept. Methods are case-sensitive (RFC 9110 Section 9.1), matching
+     * the representation, the protocol's value is kept, or else a non-empty body's length is used. Methods are case-sensitive (RFC 9110 Section 9.1), matching
      * how Netty's codec decides whether to send the body.
      */
     static void setContentLength(
@@ -137,6 +137,10 @@ final class HttpRequestHandler extends ChannelDuplexHandler {
         } else if (status == 205) {
             headers.set("content-length", 0);
         } else if (status != 304 && !"HEAD".equals(method)) {
+            headers.set("content-length", bodyLength);
+        } else if (bodyLength > 0 && !headers.contains("content-length")) {
+            // The serialized body is the representation Netty won't send, so its length is the representation length.
+            // An empty body doesn't say what that length is, so Content-Length stays omitted.
             headers.set("content-length", bodyLength);
         }
     }

@@ -43,6 +43,16 @@ class ResponseFramingTest {
     }
 
     @Test
+    void notModifiedAndHeadFallBackToSerializedRepresentationLength() {
+        // A protocol that serializes the representation without setting Content-Length still gets its length.
+        assertEquals("8", frame(304, "GET", null, 8).get("content-length"));
+        assertEquals("8", frame(200, "HEAD", null, 8).get("content-length"));
+        // A Content-Length the protocol set takes precedence.
+        assertEquals("42", frame(304, "GET", "42", 8).get("content-length"));
+        assertEquals("42", frame(200, "HEAD", "42", 8).get("content-length"));
+    }
+
+    @Test
     void noContentLengthWhereForbidden() {
         assertNull(frame(204, "GET", "42", 0).get("content-length"));
         assertNull(frame(103, "GET", "42", 0).get("content-length"));
