@@ -13,6 +13,7 @@ import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SchemaExtensionKey;
 import software.amazon.smithy.java.core.schema.SchemaExtensionProvider;
 import software.amazon.smithy.java.core.schema.TraitKey;
+import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.TimestampFormatter;
 import software.amazon.smithy.model.shapes.ShapeType;
 import software.amazon.smithy.model.traits.DiscriminatedTrait;
@@ -117,11 +118,37 @@ public final class JsonSchemaExtensions implements SchemaExtensionProvider<JsonS
             serializedValues[m.memberIndex()] = new SerializedString(m.memberName());
         }
         // The union schema already looks up its members by name, which is the discriminator value.
+        rejectCollidingMembers(schema, discriminatorFieldName);
         return new DiscriminatedData(
                 discriminatorFieldName,
                 new SerializedString(discriminatorFieldName),
                 serializedValues,
                 schema);
+    }
+
+    /**
+     * Rejects a discriminated union with a variant that has a member named like the discriminator field, whether by
+     * member name or by {@code @jsonName}. The variant's members are written next to the discriminator, so the
+     * field would be written twice. The model validator reports this as an error when it holds under every
+     * protocol, and as a suppressible event when it holds only under some. The codec does not know which protocol
+     * the model is used with, so it rejects both.
+     *
+     * @param union the schema of the discriminated union
+     * @param discriminator the name of the discriminator field
+     * @throws SerializationException if a member of a variant collides with the discriminator
+     */
+    public static void rejectCollidingMembers(Schema union, String discriminator) {
+        for (Schema variant : union.members()) {
+            for (Schema field : variant.memberTarget().members()) {
+                var jsonNameTrait = field.getTrait(TraitKey.JSON_NAME_TRAIT);
+                String jsonName = jsonNameTrait != null ? jsonNameTrait.getValue() : field.memberName();
+                if (field.memberName().equals(discriminator) || jsonName.equals(discriminator)) {
+                    throw new SerializationException("Discriminated union " + union.id() + " cannot be used: member "
+                            + field.memberName() + " of " + variant.memberTarget().id()
+                            + " has the same serialized name as the discriminator field '" + discriminator + "'");
+                }
+            }
+        }
     }
 
     private static MemberLookup buildMemberLookup(List<Schema> members) {

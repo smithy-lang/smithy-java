@@ -11,6 +11,7 @@ import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SchemaExtensionKey;
 import software.amazon.smithy.java.core.schema.SchemaExtensionProvider;
 import software.amazon.smithy.java.core.schema.TraitKey;
+import software.amazon.smithy.java.json.JsonSchemaExtensions;
 import software.amazon.smithy.model.shapes.ShapeType;
 import software.amazon.smithy.model.traits.DiscriminatedTrait;
 
@@ -43,6 +44,7 @@ public final class DiscriminatedUnionSchemaExtensions
      *                                     member, e.g. {@code "circle"} (encode side)
      * @param discriminatorRawNameBytes the raw UTF-8 bytes of the discriminator field name, e.g. {@code type},
      *                                  for matching the field name during decode (decode side)
+     * @param discriminatorName the discriminator field name, for error reporting and duplicate detection (decode side)
      * @param valueLookup member lookup keyed by discriminator value (member name) for resolving the active
      *                    variant during decode (decode side)
      */
@@ -50,6 +52,7 @@ public final class DiscriminatedUnionSchemaExtensions
             byte[] discriminatorFieldNameBytes,
             byte[][] discriminatorValueBytesTable,
             byte[] discriminatorRawNameBytes,
+            String discriminatorName,
             SmithyMemberLookup valueLookup) {}
 
     @Override
@@ -80,6 +83,8 @@ public final class DiscriminatedUnionSchemaExtensions
             discriminatorValueBytesTable[m.memberIndex()] = JsonWriteUtils.encodeQuotedValueToken(m.memberName());
         }
 
+        JsonSchemaExtensions.rejectCollidingMembers(schema, discriminatorName);
+
         // Discriminator values use member names, regardless of @jsonName.
         SmithyMemberLookup valueLookup = schema.getExtension(SmithyJsonSchemaExtensions.KEY).memberNameLookup();
 
@@ -87,6 +92,7 @@ public final class DiscriminatedUnionSchemaExtensions
                 discriminatorFieldNameBytes,
                 discriminatorValueBytesTable,
                 discriminatorRawNameBytes,
+                discriminatorName,
                 valueLookup);
     }
 }

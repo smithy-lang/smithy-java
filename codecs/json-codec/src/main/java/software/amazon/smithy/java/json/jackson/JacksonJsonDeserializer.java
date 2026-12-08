@@ -41,6 +41,8 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
     // When set, the next readStruct call reads the variant's fields from the still-open union object, where
     // the parser sits on the discriminator value, rather than from an object of its own.
     private boolean flatStructContinuation;
+    // The discriminator field name of the union whose variant is about to read the flat object.
+    private String continuationDiscriminator;
 
     // Fields that preceded the discriminator, read as documents and replayed into the variant before it reads
     // the rest of the object from the parser. Allocated on first use, since most input puts the discriminator
@@ -69,10 +71,42 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
         }
     }
 
+    // The bytes the parser reads, which lets a discriminated union re-read the fields in front of its discriminator
+    // through the typed readers. Offsets reported by the parser are relative to sourceOffset.
+    private final byte[] source;
+    private final int sourceOffset;
+    private final int sourceLength;
+
+    // Bytes that discriminated unions may still re-read, shared with the deserializers of those fields so that
+    // nested unions cannot multiply the work. Null until a union needs it.
+    private int[] rescanBudget;
+
+    // The fields in front of the discriminator, ready to be read into the variant. Set together with
+    // flatStructContinuation when the fields were not captured as documents.
+    private JacksonJsonDeserializer prefix;
+
     JacksonJsonDeserializer(
             JsonParser parser,
-            JsonSettings settings
+            JsonSettings settings,
+            byte[] source,
+            int sourceOffset,
+            int sourceLength
     ) {
+        this(parser, settings, source, sourceOffset, sourceLength, null);
+    }
+
+    private JacksonJsonDeserializer(
+            JsonParser parser,
+            JsonSettings settings,
+            byte[] source,
+            int sourceOffset,
+            int sourceLength,
+            int[] rescanBudget
+    ) {
+        this.source = source;
+        this.sourceOffset = sourceOffset;
+        this.sourceLength = sourceLength;
+        this.rescanBudget = rescanBudget;
         this.parser = parser;
         this.settings = settings;
         try {
@@ -274,7 +308,7 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
                 }
                 default -> throw new SerializationException("Unexpected token: " + describeToken());
             };
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             throw new SerializationException(e);
         }
     }
@@ -300,11 +334,15 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
     @Override
     public <T> void readStruct(Schema schema, T state, StructMemberConsumer<T> structMemberConsumer) {
         try {
+            String discriminatorField = null;
             if (flatStructContinuation) {
                 // The parser sits on the discriminator value inside the union's object. Replay any fields that
                 // preceded the discriminator, then read the rest of the object below.
                 flatStructContinuation = false;
-                if (pending != null && pending.count > 0) {
+                discriminatorField = continuationDiscriminator;
+                if (prefix != null) {
+                    readPrefix(schema, state, structMemberConsumer);
+                } else if (pending != null && pending.count > 0) {
                     replayPendingFields(schema, state, structMemberConsumer);
                 }
             } else {
@@ -316,6 +354,12 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
             }
             var fieldToMember = settings.fieldMapper().fieldToMember(schema);
             for (var memberName = parser.nextName(); memberName != null; memberName = parser.nextName()) {
+                if (discriminatorField != null && memberName.equals(discriminatorField)) {
+                    // The discriminator was already found, and no member of the variant has its name. A repeat is an
+                    // error whatever its value.
+                    throw new SerializationException(
+                            "Discriminated union has more than one discriminator field '" + memberName + "'");
+                }
                 if (parser.nextToken() != VALUE_NULL) {
                     var member = fieldToMember.member(memberName);
                     if (member != null) {
@@ -359,20 +403,40 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
                     + describeToken());
         }
         String fieldName = discriminated.discriminatorFieldName();
+        // Offsets of the first field and of the discriminator, when the fields between them are skipped to be read
+        // again through the typed readers. Otherwise they are captured as documents.
+        long firstFieldOffset = -1;
+        long discriminatorOffset = -1;
+        boolean captureDocuments = false;
         try {
             for (var name = parser.nextName(); name != null; name = parser.nextName()) {
-                var token = parser.nextToken();
                 if (!name.equals(fieldName)) {
-                    // Null fields are skipped, as in the regular struct loop.
-                    if (token != VALUE_NULL) {
-                        if (pending == null) {
-                            pending = new PendingFields();
+                    if (firstFieldOffset < 0 && !captureDocuments) {
+                        firstFieldOffset = rereadableOffset();
+                        captureDocuments = firstFieldOffset < 0;
+                    }
+                    var fieldToken = parser.nextToken();
+                    if (captureDocuments) {
+                        // Null fields are skipped, as in the regular struct loop.
+                        if (fieldToken != VALUE_NULL) {
+                            if (pending == null) {
+                                pending = new PendingFields();
+                            }
+                            // A document keeps one value per key, so a repeated key in a captured field keeps its
+                            // last value, as in every other document.
+                            pending.add(name, readDocument());
                         }
-                        pending.add(name, readDocument());
+                    } else {
+                        // The syntax is checked now. The values are read, and so validated, when re-read.
+                        parser.skipChildren();
                     }
                     continue;
                 }
 
+                if (firstFieldOffset >= 0) {
+                    discriminatorOffset = parser.currentTokenLocation().getByteOffset();
+                }
+                var token = parser.nextToken();
                 if (token != JsonToken.VALUE_STRING) {
                     if (token == VALUE_NULL) {
                         throw missingDiscriminator(fieldName);
@@ -396,7 +460,11 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
                     return;
                 }
 
+                if (firstFieldOffset >= 0) {
+                    prefix = newPrefix(firstFieldOffset, discriminatorOffset);
+                }
                 flatStructContinuation = true;
+                continuationDiscriminator = fieldName;
                 structMemberConsumer.accept(state, variant, this);
                 if (flatStructContinuation) {
                     throw new SerializationException("Discriminated union variant " + variant.memberName()
@@ -411,7 +479,95 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
             // continuation or captured fields.
             flatStructContinuation = false;
             clearPending();
+            closePrefix();
             throw e;
+        }
+    }
+
+    /**
+     * Returns the offset in the source of the field name the parser is on, or -1 when the fields in front of a
+     * discriminator cannot be re-read from the source: the rescan budget is spent, or the parser does not report
+     * byte offsets that point at the field name. The second cannot happen for input that is read as UTF-8, which is
+     * all of it, since other encodings are converted first. The check keeps a wrong offset from corrupting a read.
+     */
+    private long rereadableOffset() {
+        if (rescanBudget == null) {
+            rescanBudget = new int[] {sourceLength > Integer.MAX_VALUE / 2 ? Integer.MAX_VALUE : sourceLength * 2};
+        }
+        if (rescanBudget[0] <= 0) {
+            return -1;
+        }
+        long offset = parser.currentTokenLocation().getByteOffset();
+        return offset >= 0 && offset < sourceLength && source[sourceOffset + (int) offset] == '"' ? offset : -1;
+    }
+
+    /**
+     * Creates the deserializer that reads the fields in front of the discriminator, which are the bytes from the
+     * first field to the comma in front of the discriminator, as an object of their own.
+     */
+    private JacksonJsonDeserializer newPrefix(long firstFieldOffset, long discriminatorOffset) {
+        if (discriminatorOffset <= firstFieldOffset || discriminatorOffset >= sourceLength) {
+            throw new SerializationException("Unexpected position of a discriminator in the input");
+        }
+        int from = sourceOffset + (int) firstFieldOffset;
+        int to = sourceOffset + (int) discriminatorOffset;
+        // The bytes in between end with the comma that separates them from the discriminator.
+        int comma = to - 1;
+        while (comma > from && source[comma] != ',') {
+            comma--;
+        }
+        if (source[comma] != ',') {
+            throw new SerializationException("Unexpected position of a discriminator in the input");
+        }
+        byte[] bytes = new byte[to - from + 1];
+        bytes[0] = '{';
+        System.arraycopy(source, from, bytes, 1, to - from);
+        bytes[comma - from + 1] = '}';
+        rescanBudget[0] -= bytes.length;
+        return new JacksonJsonDeserializer(
+                JacksonJsonSerdeProvider.newParser(bytes, 0, bytes.length),
+                settings,
+                bytes,
+                0,
+                bytes.length,
+                rescanBudget);
+    }
+
+    /**
+     * Reads the fields in front of the discriminator into the variant, with the same rules as the fields that
+     * follow it.
+     */
+    private <T> void readPrefix(Schema schema, T state, StructMemberConsumer<T> structMemberConsumer) {
+        var reader = prefix;
+        prefix = null;
+        try {
+            reader.readStruct(schema, state, structMemberConsumer);
+            reader.close();
+        } finally {
+            reader.closeQuietly();
+        }
+    }
+
+    // Visible for testing. The bytes that unions may still re-read, or -1 before any union needed the budget.
+    int remainingRescanBudget() {
+        return rescanBudget == null ? -1 : rescanBudget[0];
+    }
+
+    private void closePrefix() {
+        if (prefix != null) {
+            prefix.closeQuietly();
+            prefix = null;
+        }
+    }
+
+    private void closeQuietly() {
+        try {
+            if (parser != null) {
+                parser.close();
+                parser = null;
+            }
+        } catch (Exception ignored) {
+            // Releasing the parser after an error must not hide that error.
         }
     }
 
@@ -434,7 +590,7 @@ final class JacksonJsonDeserializer implements ShapeDeserializer {
             if (member == null) {
                 structMemberConsumer.unknownMember(state, name);
             } else if (value != null) {
-                structMemberConsumer.accept(state, member, value.createDeserializer());
+                structMemberConsumer.accept(state, member, JsonDocuments.strictDeserializer(value, settings, false));
             }
         }
     }

@@ -832,7 +832,8 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
             T state,
             StructMemberConsumer<T> structMemberConsumer,
             boolean first,
-            int skipPos
+            int skipPos,
+            String discriminatorName
     ) {
         final byte[] localBuf = this.buf;
         final int localEnd = this.end;
@@ -986,6 +987,10 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
                 }
                 this.pos = p;
 
+                if (fieldName.equals(discriminatorName)) {
+                    // The discriminator was already found, and no member of the variant has its name.
+                    throw duplicateDiscriminator(discriminatorName);
+                }
                 if (schema.type() == ShapeType.STRUCTURE) {
                     structMemberConsumer.unknownMember(state, fieldName);
                     skipValue();
@@ -1010,6 +1015,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
         boolean first;
         boolean pending;
         int rescanBudget;
+        String discriminatorName;
 
         @Override
         public <T> void readStruct(Schema schema, T state, StructMemberConsumer<T> consumer) {
@@ -1017,7 +1023,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
                 throw new SerializationException("Discriminated union variant was already read");
             }
             pending = false;
-            readVariantFields(schema, state, consumer, first, skipPos);
+            readVariantFields(schema, state, consumer, first, skipPos, discriminatorName);
         }
 
         @Override
@@ -1187,6 +1193,8 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
         int savedSkipPos = view.skipPos;
         boolean savedFirst = view.first;
         boolean savedPending = view.pending;
+        String savedDiscriminatorName = view.discriminatorName;
+        view.discriminatorName = ext.discriminatorName();
         if (fieldsBefore) {
             view.rescanBudget -= discriminatorPos - objectStart;
             this.pos = objectStart + 1;
@@ -1206,6 +1214,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
             view.skipPos = savedSkipPos;
             view.first = savedFirst;
             view.pending = savedPending;
+            view.discriminatorName = savedDiscriminatorName;
         }
         if (notReadAsStructure) {
             throw new SerializationException("Discriminated union variant " + variant.memberName()
@@ -1280,7 +1289,16 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
             T state,
             StructMemberConsumer<T> structMemberConsumer
     ) {
-        readDocument().createDeserializer().readStruct(unionSchema, state, structMemberConsumer);
+        // A document keeps one value per key, so a key that is repeated in the object keeps its last value, as in
+        // every other document. That includes a repeated discriminator, which the readers that read the bytes
+        // themselves reject.
+        var document = readDocument();
+        JsonDocuments.strictDeserializer(document, settings, true).readStruct(unionSchema, state, structMemberConsumer);
+    }
+
+    private static SerializationException duplicateDiscriminator(String discriminatorName) {
+        return new SerializationException(
+                "Discriminated union has more than one discriminator field '" + discriminatorName + "'");
     }
 
     // Visible for testing.

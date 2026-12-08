@@ -23,6 +23,7 @@ import software.amazon.smithy.java.core.serde.ShapeSerializer;
 import software.amazon.smithy.java.core.serde.SpecificShapeSerializer;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.io.ByteBufferUtils;
+import software.amazon.smithy.java.json.DiscriminatedUnionDocuments;
 import software.amazon.smithy.java.json.JsonFieldMapper;
 import software.amazon.smithy.java.json.JsonSchemaExtensions;
 import software.amazon.smithy.java.json.JsonSettings;
@@ -1041,6 +1042,12 @@ final class JacksonJsonSerializer implements ShapeSerializer {
 
         @Override
         public void writeStruct(Schema schema, SerializableStruct struct) {
+            // A discriminated union keeps its flat encoding when it is the document's content.
+            if (discriminatedData(schema) != null) {
+                var unionSchema = schema.isMember() ? schema.memberTarget() : schema;
+                parent.writeStruct(schema, DiscriminatedUnionDocuments.restoreMembers(unionSchema, struct));
+                return;
+            }
             try {
                 parent.generator.writeStartObject();
                 if (parent.settings.serializeTypeInDocuments()) {

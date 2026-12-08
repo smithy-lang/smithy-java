@@ -30,6 +30,7 @@ import software.amazon.smithy.java.core.serde.TimestampFormatter;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.io.ByteBufferUtils;
 import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.json.DiscriminatedUnionDocuments;
 import software.amazon.smithy.java.json.JsonFieldMapper;
 import software.amazon.smithy.java.json.JsonSettings;
 import software.amazon.smithy.model.shapes.ShapeType;
@@ -1778,6 +1779,14 @@ final class SmithyJsonSerializer implements ShapeSerializer {
 
         @Override
         public void writeStruct(Schema schema, SerializableStruct struct) {
+            // A discriminated union keeps its flat encoding when it is the document's content.
+            if (schema.type() == ShapeType.UNION) {
+                var unionSchema = schema.isMember() ? schema.memberTarget() : schema;
+                if (unionSchema.getExtension(DiscriminatedUnionSchemaExtensions.KEY) != null) {
+                    parent.writeStruct(schema, DiscriminatedUnionDocuments.restoreMembers(unionSchema, struct));
+                    return;
+                }
+            }
             parent.ensureCapacity(2);
             parent.buf[parent.pos++] = '{';
             parent.depth++;

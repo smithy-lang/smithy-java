@@ -14,12 +14,15 @@ import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.UnaryOperator;
+import org.hamcrest.Matchers;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -29,6 +32,7 @@ import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.ShapeDeserializer;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
+import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.traits.DiscriminatedTrait;
 import software.amazon.smithy.model.traits.JsonNameTrait;
@@ -53,10 +57,6 @@ public class DiscriminatedUnionEdgeCaseTest extends ProviderTestBase {
     // Renamed := @discriminated("type") union { renamed: Named @jsonName("R") }
     // Named := structure { name: String @jsonName("Name"), count: Integer @jsonName("Count") }
     private static final Schema RENAMED;
-
-    // Clash := @discriminated("type") union { v: Clashing }
-    // Clashing := structure { type: String @jsonName("kind"), size: String }
-    private static final Schema CLASH;
 
     // Holder := structure { event: Event }
     private static final Schema HOLDER;
@@ -100,12 +100,6 @@ public class DiscriminatedUnionEdgeCaseTest extends ProviderTestBase {
         renamed.putMember("renamed", named, new JsonNameTrait("R"));
         RENAMED = renamed.build();
 
-        var clashing = Schema.structureBuilder(ShapeId.from(NS + "Clashing"));
-        clashing.putMember("type", PreludeSchemas.STRING, new JsonNameTrait("kind"));
-        clashing.putMember("size", PreludeSchemas.STRING);
-        var clash = Schema.unionBuilder(ShapeId.from(NS + "Clash"), new DiscriminatedTrait("type"));
-        clash.putMember("v", clashing);
-        CLASH = clash.build();
     }
 
     // ----- Member types other than strings, in front of and behind the discriminator -----
@@ -171,6 +165,294 @@ public class DiscriminatedUnionEdgeCaseTest extends ProviderTestBase {
         assertThat(json, read(provider, HOLDER, json), equalTo(Map.of("event", expectedRecord())));
     }
 
+    // The fields in front of the discriminator are read with the same rules as the fields behind it.
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void fieldsInFrontOfTheDiscriminatorAreValidatedLikeTheOnesBehindIt(JsonSerdeProvider provider) {
+        UnaryOperator<JsonCodec.Builder> forbid = builder -> builder.forbidUnknownUnionMembers(true);
+        for (var field : List.of(
+                "\"i\":2147483648",
+                "\"i\":-2147483649",
+                "\"b\":300",
+                "\"d\":9007199254740993",
+                "\"d\":1.00000000000000000000000001",
+                "\"choice\":{\"future\":\"x\"}")) {
+            var expected = outcome(provider, "{\"type\":\"record\"," + field + "}", forbid);
+            for (var json : List.of(
+                    "{" + field + ",\"type\":\"record\"}",
+                    "{\"s\":\"a\"," + field + ",\"type\":\"record\"}",
+                    "{\"s\":\"a\"," + field + ",\"flag\":true,\"type\":\"record\",\"i\":5}")) {
+                var actual = outcome(provider, json, forbid);
+                if (expected instanceof Map<?, ?> m && actual instanceof Map<?, ?> a) {
+                    // Fields that differ between the inputs are not under test.
+                    var inner = new LinkedHashMap<>((Map<?, ?>) a.get("record"));
+                    inner.keySet().retainAll(((Map<?, ?>) m.get("record")).keySet());
+                    assertThat(json, inner, equalTo(((Map<?, ?>) m.get("record"))));
+                } else {
+                    assertThat(json, actual.getClass(), equalTo(expected.getClass()));
+                }
+            }
+        }
+    }
+
+    private static Object outcome(JsonSerdeProvider provider, String json, UnaryOperator<JsonCodec.Builder> configure) {
+        try {
+            return read(provider, EVENT, json, configure);
+        } catch (RuntimeException e) {
+            return e;
+        }
+    }
+
+    // The fields in front of the discriminator are re-read from the input by byte offset. Input in other encodings is
+    // converted to UTF-8 first, and must read the same.
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void inputWithAByteOrderMarkOrInUtf16ReadsTheSameWhereverTheDiscriminatorIs(JsonSerdeProvider provider) {
+        var json = recordJson(RECORD_FIELDS.size());
+        var bom = new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+        var utf8 = json.getBytes(StandardCharsets.UTF_8);
+        var withBom = new byte[bom.length + utf8.length];
+        System.arraycopy(bom, 0, withBom, 0, bom.length);
+        System.arraycopy(utf8, 0, withBom, bom.length, utf8.length);
+        for (var bytes : List
+                .of(withBom, json.getBytes(StandardCharsets.UTF_16LE), json.getBytes(StandardCharsets.UTF_16BE))) {
+            try (var codec = codec(provider)) {
+                var de = codec.createDeserializer(bytes);
+                assertThat(readValue(de, EVENT), equalTo(expectedRecord()));
+                de.close();
+            } catch (SerializationException e) {
+                // Only Jackson detects the encoding of its input, so only it must read every one of them.
+                if (provider.getName().equals("jackson")) {
+                    throw e;
+                }
+                assertThat(e.getMessage(), Matchers.not(containsString("Unexpected position")));
+            }
+        }
+    }
+
+    // Node := @discriminated("kind") union { wrap: Wrap, leaf: Leaf }
+    // Wrap := structure { inner: Node, extra: String }
+    // Leaf := structure { value: String }
+    private static Schema nodeSchema() {
+        var node = Schema.unionBuilder(ShapeId.from(NS + "Node"), new DiscriminatedTrait("kind"));
+        var wrap = Schema.structureBuilder(ShapeId.from(NS + "Wrap"));
+        wrap.putMember("inner", node);
+        wrap.putMember("extra", PreludeSchemas.STRING);
+        var leaf = Schema.structureBuilder(ShapeId.from(NS + "Leaf"));
+        leaf.putMember("value", PreludeSchemas.STRING);
+        leaf.putMember("count", PreludeSchemas.INTEGER);
+        leaf.putMember("big", PreludeSchemas.BIG_DECIMAL);
+        leaf.putMember("bi", PreludeSchemas.BIG_INTEGER);
+        leaf.putMember("f", PreludeSchemas.FLOAT);
+        leaf.putMember("d", PreludeSchemas.DOUBLE);
+        node.putMember("wrap", wrap);
+        node.putMember("leaf", leaf);
+        return node.build();
+    }
+
+    // Each level re-reads the fields in front of its discriminator, which hold all the levels below it. The
+    // re-reading is bounded, and the input that exhausts the bound is read the same as the input that does not.
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void deeplyNestedUnionsWithTheDiscriminatorLastReadTheSameAsWithItFirst(JsonSerdeProvider provider) {
+        var node = nodeSchema();
+        int levels = 300;
+        var first = new StringBuilder();
+        var last = new StringBuilder();
+        for (int i = 0; i < levels; i++) {
+            first.append("{\"kind\":\"wrap\",\"inner\":");
+            last.append("{\"inner\":");
+        }
+        first.append("{\"kind\":\"leaf\",\"value\":\"bottom\"}");
+        last.append("{\"value\":\"bottom\",\"kind\":\"leaf\"}");
+        for (int i = 0; i < levels; i++) {
+            first.append(",\"extra\":\"level\"}");
+            last.append(",\"extra\":\"level\",\"kind\":\"wrap\"}");
+        }
+        var expected = read(provider, node, first.toString());
+        assertThat(read(provider, node, last.toString()), equalTo(expected));
+    }
+
+    // Input nested deeply enough to spend the rescan budget is read through documents, which must apply the same
+    // rules as the typed readers.
+    private static String deepNodeJson(int levels, String leafFields, boolean discriminatorFirst) {
+        var json = new StringBuilder();
+        for (int i = 0; i < levels; i++) {
+            json.append(discriminatorFirst ? "{\"kind\":\"wrap\",\"inner\":" : "{\"inner\":");
+        }
+        json.append(discriminatorFirst
+                ? "{\"kind\":\"leaf\"," + leafFields + "}"
+                : "{" + leafFields + ",\"kind\":\"leaf\"}");
+        for (int i = 0; i < levels; i++) {
+            json.append(discriminatorFirst ? ",\"extra\":\"level\"}" : ",\"extra\":\"level\",\"kind\":\"wrap\"}");
+        }
+        return json.toString();
+    }
+
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void documentFallbackRejectsOutOfRangeNumbers(JsonSerdeProvider provider) {
+        var node = nodeSchema();
+        for (var leaf : List.of("\"count\":2147483648", "\"count\":-2147483649")) {
+            for (int levels : new int[] {1, 300}) {
+                var json = deepNodeJson(levels, leaf, false);
+                assertThrows(SerializationException.class, () -> read(provider, node, json), leaf + " x" + levels);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void documentFallbackKeepsTheFullPrecisionOfNumbers(JsonSerdeProvider provider) {
+        var node = nodeSchema();
+        for (var leaf : List.of(
+                "\"big\":9007199254740993",
+                "\"big\":1.00000000000000000000000001",
+                "\"count\":2147483647")) {
+            var expected = read(provider, node, deepNodeJson(300, leaf, true));
+            assertThat(leaf, read(provider, node, deepNodeJson(300, leaf, false)), equalTo(expected));
+        }
+    }
+
+    // What the fallback must read like the typed readers do, for every leaf field that has a rule of its own.
+    private static final List<String> FALLBACK_LEAVES = List.of(
+            "\"f\":\"NaN\"",
+            "\"d\":\"-Infinity\"",
+            "\"f\":1.5",
+            "\"bi\":123456789012345678901234567890",
+            "\"big\":0.10",
+            "\"big\":1e100000000",
+            "\"count\":7,\"unk\":null",
+            "\"count\":7,\"unk\":1");
+
+    // The outcome of reading the same leaf where the typed readers read it, and where the document fallback does,
+    // must be the same: the same value, or both an error.
+    private static void assertFallbackReadsLikeTypedReaders(
+            JsonSerdeProvider provider,
+            UnaryOperator<JsonCodec.Builder> configure,
+            List<String> leaves
+    ) {
+        var node = nodeSchema();
+        for (var leaf : leaves) {
+            var typedUnknown = new ArrayList<String>();
+            var fallbackUnknown = new ArrayList<String>();
+            var typed = outcome(provider, node, deepNodeJson(1, leaf, true), configure, typedUnknown);
+            var fallback = outcome(provider, node, deepNodeJson(300, leaf, false), configure, fallbackUnknown);
+            if (typed instanceof Throwable) {
+                assertThat(leaf, fallback instanceof Throwable, equalTo(true));
+            } else {
+                assertThat(leaf, fallback instanceof Throwable, equalTo(false));
+                assertThat(leaf, leafOf(fallback), equalTo(leafOf(typed)));
+                assertThat(leaf, fallbackUnknown, equalTo(typedUnknown));
+            }
+        }
+    }
+
+    // The leaf of a chain of wraps, or the value itself.
+    @SuppressWarnings("unchecked")
+    private static Object leafOf(Object value) {
+        var map = (Map<String, Object>) value;
+        var wrap = map.get("wrap");
+        return wrap == null ? map : leafOf(((Map<String, Object>) wrap).get("inner"));
+    }
+
+    private static Object outcome(
+            JsonSerdeProvider provider,
+            Schema schema,
+            String json,
+            UnaryOperator<JsonCodec.Builder> configure,
+            List<String> unknown
+    ) {
+        try (var codec = configure.apply(codecBuilder(provider)).build()) {
+            var de = codec.createDeserializer(json.getBytes(StandardCharsets.UTF_8));
+            var result = readValue(de, schema, unknown);
+            de.close();
+            return result;
+        } catch (RuntimeException e) {
+            return e;
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void documentFallbackReadsLikeTheTypedReaders(JsonSerdeProvider provider) {
+        assertFallbackReadsLikeTypedReaders(provider, UnaryOperator.identity(), FALLBACK_LEAVES);
+    }
+
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void documentFallbackReadsStringEncodedNumbersLikeTheTypedReaders(JsonSerdeProvider provider) {
+        assertFallbackReadsLikeTypedReaders(
+                provider,
+                builder -> builder.useStringForArbitraryPrecision(true),
+                List.of(
+                        "\"big\":\"1.5\"",
+                        "\"bi\":\"15\"",
+                        "\"bi\":15",
+                        "\"big\":0.10",
+                        "\"big\":\"not a number\""));
+    }
+
+    // Input that cannot be bounded in size must be rejected, and quickly, on every path.
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void documentFallbackLimitsTheSizeOfBigNumbers(JsonSerdeProvider provider) {
+        var node = nodeSchema();
+        for (var leaf : List.of("\"bi\":1e100000000", "\"bi\":1e-100000000")) {
+            for (var json : List.of(deepNodeJson(1, leaf, true), deepNodeJson(300, leaf, false))) {
+                var result = Assertions.assertTimeoutPreemptively(
+                        Duration.ofSeconds(10),
+                        () -> outcome(provider, node, json, UnaryOperator.identity(), null),
+                        leaf);
+                assertThat(leaf, result instanceof Throwable, equalTo(true));
+            }
+        }
+    }
+
+    // The document fallback reads an integer field from a number that is whole and in range, however it is written,
+    // and rejects the others. The typed readers differ from each other on these inputs: Jackson reads 1.5 as 1, and
+    // native rejects 1.0 and 1e2. The fallback never loses a part of the number, which is why it is the same on
+    // both backends.
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void documentFallbackReadsIntegersFromWholeNumbersOnly(JsonSerdeProvider provider) {
+        var node = nodeSchema();
+        for (var accepted : Map.of("1.0", 1, "1e2", 100, "-3.000", -3, "2147483647", Integer.MAX_VALUE).entrySet()) {
+            var json = deepNodeJson(300, "\"count\":" + accepted.getKey(), false);
+            var leaf = (Map<?, ?>) ((Map<?, ?>) leafOf(read(provider, node, json))).get("leaf");
+            assertThat(accepted.getKey(), leaf.get("count"), equalTo(accepted.getValue()));
+        }
+        for (var rejected : List.of("1.5", "-0.1", "2147483648", "1e10")) {
+            var json = deepNodeJson(300, "\"count\":" + rejected, false);
+            assertThrows(SerializationException.class, () -> read(provider, node, json), rejected);
+        }
+    }
+
+    // ----- A repeated discriminator whose value is null -----
+
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void aRepeatedNullDiscriminatorIsRejected(JsonSerdeProvider provider) {
+        for (var json : List.of(
+                "{\"type\":\"other\",\"type\":null}",
+                "{\"type\":\"other\",\"v\":\"x\",\"type\":null}",
+                "{\"v\":\"x\",\"type\":\"other\",\"type\":null}")) {
+            var e = assertThrows(SerializationException.class, () -> read(provider, EVENT, json), json);
+            assertThat(json, e.getMessage(), containsString("more than one discriminator field 'type'"));
+        }
+    }
+
+    // The document fallback keeps the last value of a repeated key, as every document does, including a repeated
+    // discriminator of a union nested in the fields in front of the discriminator of another union.
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void aRepeatedKeyKeepsItsLastValueInTheFallback(JsonSerdeProvider provider) {
+        var node = nodeSchema();
+        var repeated = deepNodeJson(300, "\"value\":\"bottom\",\"kind\":\"wrap\"", false);
+        var plain = deepNodeJson(300, "\"value\":\"bottom\"", false);
+        assertThat(read(provider, node, repeated), equalTo(read(provider, node, plain)));
+    }
+
     // ----- Codec settings -----
 
     @ParameterizedTest
@@ -203,32 +485,18 @@ public class DiscriminatedUnionEdgeCaseTest extends ProviderTestBase {
                 equalTo(Map.of("other", Map.of("v", "x"))));
     }
 
-    // ----- A member whose serialized name collides with the discriminator -----
-
-    // A suppressible collision: the member is named like the discriminator but renamed with @jsonName, so the
-    // names only collide when the codec ignores @jsonName. The discriminator must never be read as the member.
+    // ----- A repeated discriminator -----
 
     @ParameterizedTest
     @MethodSource("providers")
-    public void collidingMemberDoesNotReceiveTheDiscriminator(JsonSerdeProvider provider) {
+    public void aRepeatedDiscriminatorIsRejectedWhereverItIs(JsonSerdeProvider provider) {
         for (var json : List.of(
-                "{\"type\":\"v\",\"size\":\"1\"}",
-                "{\"size\":\"1\",\"type\":\"v\"}")) {
-            assertThat(json, read(provider, CLASH, json), equalTo(Map.of("v", Map.of("size", "1"))));
-            assertThat(json, readThroughDocument(provider, CLASH, json), equalTo(Map.of("v", Map.of("size", "1"))));
-        }
-    }
-
-    @ParameterizedTest
-    @MethodSource("providers")
-    public void renamedMemberIsReadWhenTheCodecUsesJsonName(JsonSerdeProvider provider) {
-        UnaryOperator<JsonCodec.Builder> useJsonName = builder -> builder.useJsonName(true);
-        for (var json : List.of(
-                "{\"type\":\"v\",\"kind\":\"k\",\"size\":\"1\"}",
-                "{\"kind\":\"k\",\"size\":\"1\",\"type\":\"v\"}")) {
-            assertThat(json,
-                    read(provider, CLASH, json, useJsonName),
-                    equalTo(Map.of("v", Map.of("type", "k", "size", "1"))));
+                "{\"type\":\"other\",\"type\":\"record\",\"v\":\"x\"}",
+                "{\"type\":\"other\",\"v\":\"x\",\"type\":\"record\"}",
+                "{\"s\":\"x\",\"type\":\"record\",\"type\":\"other\"}",
+                "{\"s\":\"x\",\"type\":\"record\",\"i\":1,\"type\":\"record\"}")) {
+            var e = assertThrows(SerializationException.class, () -> read(provider, EVENT, json), json);
+            assertThat(json, e.getMessage(), containsString("more than one discriminator field 'type'"));
         }
     }
 
@@ -334,6 +602,73 @@ public class DiscriminatedUnionEdgeCaseTest extends ProviderTestBase {
         assertThat(e.getMessage(), containsString("only one member of a union can be set"));
     }
 
+    // A member of a variant that has the discriminator's serialized name would be written twice, and read as the
+    // discriminator, in whichever naming mode the codec uses. The union is rejected as soon as it is used.
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void aVariantMemberNamedLikeTheDiscriminatorIsRejected(JsonSerdeProvider provider) {
+        var byMemberName = collidingUnion("ByMemberName", "type", null);
+        var byJsonName = collidingUnion("ByJsonName", "kind", "type");
+        var byBoth = collidingUnion("ByBoth", "type", "type");
+        var renamedAway = collidingUnion("RenamedAway", "type", "kind");
+
+        for (var schema : List.of(byMemberName, byJsonName, byBoth, renamedAway)) {
+            for (boolean useJsonName : List.of(false, true)) {
+                UnaryOperator<JsonCodec.Builder> configure = builder -> builder.useJsonName(useJsonName);
+                Map<String, Object> value = Map.of("v", Map.of("kind", "k", "type", "t"));
+                var writeFailure =
+                        assertThrows(RuntimeException.class, () -> write(provider, schema, value, configure));
+                assertThat(describe(writeFailure), containsString("same serialized name as the discriminator"));
+                var readFailure = assertThrows(RuntimeException.class,
+                        () -> read(provider, schema, "{\"type\":\"v\"}", configure));
+                assertThat(describe(readFailure), containsString("same serialized name as the discriminator"));
+            }
+        }
+    }
+
+    // A union with the discriminator "type" and one variant with a member that is called memberName and, when
+    // jsonName is not null, renamed with @jsonName.
+    private static Schema collidingUnion(String name, String memberName, String jsonName) {
+        var variant = Schema.structureBuilder(ShapeId.from(NS + name + "Variant"));
+        if (jsonName == null) {
+            variant.putMember(memberName, PreludeSchemas.STRING);
+        } else {
+            variant.putMember(memberName, PreludeSchemas.STRING, new JsonNameTrait(jsonName));
+        }
+        var union = Schema.unionBuilder(ShapeId.from(NS + name), new DiscriminatedTrait("type"));
+        union.putMember("v", variant.build());
+        return union.build();
+    }
+
+    private static String describe(Throwable e) {
+        var message = new StringBuilder();
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            message.append(t.getMessage()).append(' ');
+        }
+        return message.toString();
+    }
+
+    // ----- Typed documents -----
+
+    @ParameterizedTest
+    @MethodSource("providers")
+    public void aTypedDocumentHoldingAUnionKeepsTheFlatEncoding(JsonSerdeProvider provider) {
+        Map<String, Object> event = Map.of("other", Map.of("v", "x"));
+        var expected = write(provider, EVENT, event);
+        try (
+                var codec = codecBuilder(provider).build();
+                var output = new ByteArrayOutputStream();
+                var serializer = codec.createSerializer(output)) {
+            serializer.writeDocument(
+                    PreludeSchemas.DOCUMENT,
+                    Document.of(new MapStruct(EVENT, event)));
+            serializer.flush();
+            assertThat(output.toString(StandardCharsets.UTF_8), equalTo(expected));
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     // ----- Schema-driven reading and writing of plain maps -----
 
     private static Object read(JsonSerdeProvider provider, Schema schema, String json) {
@@ -364,30 +699,49 @@ public class DiscriminatedUnionEdgeCaseTest extends ProviderTestBase {
     }
 
     private static Object readValue(ShapeDeserializer de, Schema schema) {
+        return readValue(de, schema, null);
+    }
+
+    // Reads a value into maps and lists, adding the names of the members that no member of the schema reads to
+    // unknown when it is not null.
+    private static Object readValue(ShapeDeserializer de, Schema schema, List<String> unknown) {
         return switch (schema.type()) {
             case STRING -> de.readString(schema);
             case BYTE -> de.readByte(schema);
             case INTEGER -> de.readInteger(schema);
             case BOOLEAN -> de.readBoolean(schema);
             case BIG_DECIMAL -> de.readBigDecimal(schema);
+            case BIG_INTEGER -> de.readBigInteger(schema);
+            case FLOAT -> de.readFloat(schema);
+            case DOUBLE -> de.readDouble(schema);
             case TIMESTAMP -> de.readTimestamp(schema);
             case BLOB -> de.readBlob(schema);
             case LIST -> {
                 List<Object> result = new ArrayList<>();
-                de.readList(schema, result, (state, d) -> state.add(readValue(d, schema.listMember())));
+                de.readList(schema, result, (state, d) -> state.add(readValue(d, schema.listMember(), unknown)));
                 yield result;
             }
             case MAP -> {
                 Map<String, Object> result = new LinkedHashMap<>();
                 de.readStringMap(schema,
                         result,
-                        (state, key, d) -> state.put(key, readValue(d, schema.mapValueMember())));
+                        (state, key, d) -> state.put(key, readValue(d, schema.mapValueMember(), unknown)));
                 yield result;
             }
             case STRUCTURE, UNION -> {
                 Map<String, Object> result = new LinkedHashMap<>();
-                de.readStruct(schema, result, (state, member, memberDe) -> {
-                    state.put(member.memberName(), readValue(memberDe, member));
+                de.readStruct(schema, result, new ShapeDeserializer.StructMemberConsumer<Map<String, Object>>() {
+                    @Override
+                    public void accept(Map<String, Object> state, Schema member, ShapeDeserializer memberDe) {
+                        state.put(member.memberName(), readValue(memberDe, member, unknown));
+                    }
+
+                    @Override
+                    public void unknownMember(Map<String, Object> state, String memberName) {
+                        if (unknown != null) {
+                            unknown.add(memberName);
+                        }
+                    }
                 });
                 yield result;
             }

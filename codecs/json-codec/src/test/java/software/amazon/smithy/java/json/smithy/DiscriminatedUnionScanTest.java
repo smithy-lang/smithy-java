@@ -143,6 +143,29 @@ final class DiscriminatedUnionScanTest {
         assertThat(reached.value).isEqualTo("bottom");
     }
 
+    // Once the rescan budget is spent the object is read through a document, which keeps the last value of a key
+    // that is repeated, including a repeated discriminator.
+    @Test
+    void aRepeatedKeyKeepsItsLastValueAfterTheRescanBudgetIsSpent() {
+        int levels = 300;
+        var json = new StringBuilder();
+        for (int i = 0; i < levels; i++) {
+            json.append("{\"inner\":");
+        }
+        json.append("{\"value\":\"bottom\",\"kind\":\"wrap\",\"kind\":\"leaf\"}");
+        for (int i = 0; i < levels; i++) {
+            json.append(",\"extra\":\"level\",\"kind\":\"wrap\"}");
+        }
+        byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);
+
+        var reached = new Reached();
+        var de = new SmithyJsonDeserializer(bytes, 0, bytes.length, JsonSettings.builder().build());
+        readNode(de, NODE, reached, 0);
+        assertThat(de.rescanBudget()).isLessThanOrEqualTo(0);
+        assertThat(reached.depth).isEqualTo(levels);
+        assertThat(reached.value).isEqualTo("bottom");
+    }
+
     private static final class Reached {
         int depth;
         String value;
