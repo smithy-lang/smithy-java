@@ -354,8 +354,9 @@ public final class ServerBuilder {
      * How long a request's metrics wait for a child that the application made with
      * {@link software.amazon.smithy.java.metrics.MetricsWriter#newChild()} and has not closed, once the request
      * has ended. A request's metrics are reported when the request has ended and every child has been closed. If
-     * a child is still open when this time has passed since the server closed the request's unit, they are
-     * reported anyway, and say that they are incomplete:
+     * a child is open when the server closes the request's unit, a deadline is set this long from then. If
+     * the deadline comes before the last child is closed, they are reported anyway, and say that they are
+     * incomplete:
      * a record with {@link software.amazon.smithy.java.metrics.MetricsRecord#isComplete()} false, a factory's
      * unit of work with the property {@link ServerMetrics#INCOMPLETE}. The default is five seconds; zero is not
      * to wait.

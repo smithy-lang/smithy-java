@@ -225,8 +225,8 @@ public interface MetricsWriter extends AutoCloseable {
      * when it and every child have been closed, so whoever makes a child closes it.
      *
      * <p>The child is in the default group, also when this writer is a child with a group. A child that is
-     * open may make another child after the owner of the unit of work has closed it, for as long as the unit
-     * of work has not been reported; the unit of work waits for that one too, until the same deadline.
+     * open may make another child after the owner of the unit of work has closed it, until the unit of work
+     * stops waiting for its children; the unit of work waits for that one too, until the same deadline.
      *
      * @return the child, never null; {@link #disabled()} if this writer is disabled or has ended
      */

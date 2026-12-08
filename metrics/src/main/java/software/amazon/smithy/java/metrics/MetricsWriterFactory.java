@@ -24,7 +24,8 @@ package software.amazon.smithy.java.metrics;
  * <li>never to make two calls on it at the same time, from whatever threads the application writes;
  * <li>to treat each child it returns from {@code newChild()} in the same way: one caller at a time, one
  *     {@code close()}. A child that the application has not closed when the request has ended and the server's
- *     grace period is over is closed by the server, which first tries to write the property
+ *     grace period is over (or at once, if there is no grace period or no deadline can be set) is closed by the
+ *     server, which first tries to write the property
  *     {@code Incomplete} with the value {@code "true"} to the request's unit. This reaches the children made through the writer, not what the application makes on an object it
  *     got from {@code unwrap};
  * <li>not to call {@code newUnitOfWork()} on it: for a unit of work of its own the server calls this factory;

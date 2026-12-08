@@ -552,27 +552,27 @@ class MetricsChildrenTest {
             var written = new CountDownLatch(2);
             var stop = new AtomicBoolean();
             var failures = new CopyOnWriteArrayList<Throwable>();
-            for (MetricsWriter writer : List.of(plain, grouped)) {
-                // Each writes until the record has been delivered, and then some.
-                var thread = new Thread(() -> {
-                    try {
-                        writer.addCount(ITEMS, 1);
-                        written.countDown();
-                        while (!stop.get()) {
-                            writer.addCount(ITEMS, 1);
-                        }
-                        for (int i = 0; i < 1_000; i++) {
-                            writer.addCount(ITEMS, 1);
-                        }
-                    } catch (Throwable t) {
-                        failures.add(t);
-                    }
-                });
-                writers.add(thread);
-                thread.start();
-            }
             boolean wasDelivered;
             try {
+                for (MetricsWriter writer : List.of(plain, grouped)) {
+                    // Each writes until the record has been delivered, and then some.
+                    var thread = new Thread(() -> {
+                        try {
+                            writer.addCount(ITEMS, 1);
+                            written.countDown();
+                            while (!stop.get()) {
+                                writer.addCount(ITEMS, 1);
+                            }
+                            for (int i = 0; i < 1_000; i++) {
+                                writer.addCount(ITEMS, 1);
+                            }
+                        } catch (Throwable t) {
+                            failures.add(t);
+                        }
+                    });
+                    writers.add(thread);
+                    thread.start();
+                }
                 // Both are writing before the grace period starts.
                 assertThat(written.await(10, TimeUnit.SECONDS)).isTrue();
                 layout.close(record);
@@ -584,6 +584,7 @@ class MetricsChildrenTest {
                     writer.join(TimeUnit.SECONDS.toMillis(10));
                 }
             }
+            assertThat(writers).noneMatch(Thread::isAlive);
             assertThat(failures).isEmpty();
             assertThat(wasDelivered).isTrue();
 

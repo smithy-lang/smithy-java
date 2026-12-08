@@ -194,10 +194,10 @@ Rules for `newChild`:
 
 - `newChild()` creates a child in the default group. This is also true when you call it on a child that has a
   group.
-- You can call `newChild` on an open child, also after you closed the record, until the record goes to the
-  sink. The record waits for the new child too. The new child does not start a new grace period.
-- `newChild` on a closed child, on a closed record, or after the record went to the sink returns
-  `MetricsWriter.disabled()`, which records nothing. After you close the record, `record.newChild()` returns the disabled writer even if a child is
+- You can call `newChild` on an open child, also after you closed the record, until the deadline. The record
+  waits for the new child too. The new child does not start a new grace period.
+- `newChild` on a closed child, on a closed record, or after the deadline returns
+  `MetricsWriter.disabled()`, which records nothing. This is also true if the sink did not run yet. After you close the record, `record.newChild()` returns the disabled writer even if a child is
   still open.
 
 #### When the record goes to the sink
@@ -261,7 +261,7 @@ The time to the deadline is the grace period. The default grace period is 5 seco
 before you close the last child, the record goes to the sink without the open children. If you close the last
 child first, the record goes to the sink complete.
 
-Such a record is incomplete:
+If the deadline comes first, the record is incomplete:
 
 - `record.isComplete()` returns `false`.
 - `record.unclosedChildren()` returns the number of children that were open at that time.
@@ -307,8 +307,8 @@ code created the child. This option records a stack trace for each child, so use
 
 ### Work that continues after the unit of work
 
-A child delays the record of its unit of work. If the child stays open after the grace period, the record is
-incomplete. For work that has its own end, call `newUnitOfWork()`. It starts a new unit of work:
+A child delays the record of its unit of work. If the deadline comes before you close the child, the record
+is incomplete. For work that has its own end, call `newUnitOfWork()`. It starts a new unit of work:
 
 ```java
 executor.submit(() -> {

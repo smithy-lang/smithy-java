@@ -94,7 +94,8 @@ public final class ServerMetrics {
      * With a metrics factory: the server tries to write this, with the value {@code true}, to a request's unit
      * of work if a child that the application made of it with {@code newChild} had not finished closing when
      * the server gave up waiting for it: when the request had ended and the grace period was over
-     * ({@link ServerBuilder#metricsChildGrace}), or at once if there is no grace period. The server then ends
+     * ({@link ServerBuilder#metricsChildGrace}), or at once if there is no grace period or no deadline can be
+     * set. The server then ends
      * the children that are still open, one after the other, and closes the request's unit. This is not one
      * moment for all of them: a child takes writes until the server ends it, a call that is under way
      * finishes, and a child's own close may finish after the request's unit has been closed.
