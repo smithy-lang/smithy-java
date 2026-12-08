@@ -18,6 +18,7 @@ import io.netty.handler.codec.http.LastHttpContent;
 import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import software.amazon.smithy.java.framework.model.UnknownOperationException;
+import software.amazon.smithy.java.http.api.HeaderUtils;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.server.core.CorsHeaders;
@@ -118,12 +119,8 @@ final class HttpRequestHandler extends ChannelDuplexHandler {
     }
 
     /**
-     * Set Content-Length for a response whose written body is {@code bodyLength} bytes.
-     *
-     * <p>When the response carries content, the bytes written are authoritative. Otherwise (RFC 9110): it is removed
-     * where forbidden (1xx, 204, 2xx to CONNECT), set to 0 for 205, and on 304 and HEAD responses, where it describes
-     * the representation, the protocol's value is kept, or else a non-empty body's length is used. Methods are case-sensitive (RFC 9110 Section 9.1), matching
-     * how Netty's codec decides whether to send the body.
+     * Set Content-Length for a response whose written body is {@code bodyLength} bytes, following
+     * {@link HeaderUtils#responseContentLength}.
      */
     static void setContentLength(
             io.netty.handler.codec.http.HttpHeaders headers,
@@ -131,17 +128,12 @@ final class HttpRequestHandler extends ChannelDuplexHandler {
             String method,
             long bodyLength
     ) {
-        boolean successfulConnect = status >= 200 && status < 300 && "CONNECT".equals(method);
-        if (status < 200 || status == 204 || successfulConnect) {
+        long declared = HeaderUtils.parseContentLength(headers.getAll("content-length"));
+        long contentLength = HeaderUtils.responseContentLength(status, method, declared, bodyLength);
+        if (contentLength < 0) {
             headers.remove("content-length");
-        } else if (status == 205) {
-            headers.set("content-length", 0);
-        } else if (status != 304 && !"HEAD".equals(method)) {
-            headers.set("content-length", bodyLength);
-        } else if (bodyLength > 0 && !headers.contains("content-length")) {
-            // The serialized body is the representation Netty won't send, so its length is the representation length.
-            // An empty body doesn't say what that length is, so Content-Length stays omitted.
-            headers.set("content-length", bodyLength);
+        } else {
+            headers.set("content-length", contentLength);
         }
     }
 }

@@ -17,6 +17,7 @@ import software.amazon.smithy.java.core.serde.event.EventEncoderFactory;
 import software.amazon.smithy.java.core.serde.event.Frame;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
 import software.amazon.smithy.java.http.api.HeaderName;
+import software.amazon.smithy.java.http.api.HeaderUtils;
 import software.amazon.smithy.java.http.api.HttpResponse;
 
 /**
@@ -175,32 +176,20 @@ public final class ResponseSerializer {
         var builder = HttpResponse.create().setStatusCode(status);
 
         var eventStream = serializer.getEventStream();
-        if (!canContainContent(status, method)) {
+        long bodyLength;
+        if (!HeaderUtils.canContainContent(status, method)) {
             // The body is dropped, so release what the output carried: close a payload stream, and fail an event
-            // stream so its producer stops instead of waiting for an activation that won't happen.
+            // stream so its producer stops instead of waiting for an activation that won't happen. A payload's length
+            // can still describe the representation of a HEAD or 304 response.
+            bodyLength = -1;
             if (eventStream != null) {
                 eventStream.closeWithError(new IllegalStateException(
                         "A " + method + " response with status " + status + " cannot contain content"));
             } else if (serializer.hasBody()) {
                 var body = serializer.getBody();
-                // On HEAD and 304 responses, Content-Length describes the representation (RFC 9110 Sections 9.3.2
-                // and 15.4.5), so a payload the handler returned still provides it when none is modeled, as before.
-                if (("HEAD".equals(method) || status == 304)
-                        && body.hasKnownLength()
-                        && !serializer.getHeaders().hasHeader(HeaderName.CONTENT_LENGTH)) {
-                    serializer.setContentLength(body.contentLength());
-                }
+                bodyLength = body.contentLength();
                 body.close();
             }
-            if (status < 200 || status == 204 || isSuccessfulConnect(status, method)) {
-                // RFC 9110 Section 8.6: Content-Length is forbidden on 1xx, 204, and 2xx responses to CONNECT, even
-                // if modeled. This takes precedence over 205 below.
-                serializer.removeContentLength();
-            } else if (status == 205) {
-                // RFC 9110 Section 15.3.6: a 205 indicates its empty content with Content-Length: 0.
-                serializer.setContentLength(0);
-            }
-            // On 304 and HEAD responses Content-Length describes the representation, so a modeled value stays.
         } else if (eventStream != null && operation.outputEventBuilderSupplier() != null) {
             ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
                     ProtocolEventStreamWriter.of(eventStream);
@@ -208,28 +197,23 @@ public final class ResponseSerializer {
             writer.activate();
             builder.setBody(writer.toDataStream());
             serializer.setContentType(eventEncoderFactory.contentType());
+            bodyLength = -1;
         } else if (serializer.hasBody()) {
-            builder.setBody(serializer.getBody());
+            var body = serializer.getBody();
+            builder.setBody(body);
+            bodyLength = body.contentLength();
+        } else {
+            bodyLength = 0;
+        }
+
+        long declared = HeaderUtils.parseContentLength(serializer.getHeaders().allValues(HeaderName.CONTENT_LENGTH));
+        long contentLength = HeaderUtils.responseContentLength(status, method, declared, bodyLength);
+        if (contentLength < 0) {
+            serializer.removeContentLength();
+        } else {
+            serializer.setContentLength(contentLength);
         }
 
         return builder.setHeaders(serializer.getHeaders());
-    }
-
-    /**
-     * Whether a response with this status, to a request with this method, can contain content. RFC 9110 forbids it
-     * on 1xx (Section 15.2), 204 (15.3.5), 205 (15.3.6) and 304 (15.4.5) responses, on responses to HEAD (9.3.2),
-     * and on 2xx responses to CONNECT (9.3.6).
-     */
-    static boolean canContainContent(int status, String method) {
-        return status >= 200
-                && status != 204
-                && status != 205
-                && status != 304
-                && !"HEAD".equals(method)
-                && !isSuccessfulConnect(status, method);
-    }
-
-    private static boolean isSuccessfulConnect(int status, String method) {
-        return status >= 200 && status < 300 && "CONNECT".equals(method);
     }
 }
