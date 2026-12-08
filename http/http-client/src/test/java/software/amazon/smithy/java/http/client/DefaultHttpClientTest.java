@@ -517,12 +517,20 @@ class DefaultHttpClientTest {
         assertEquals(List.of("5"),
                 sentRequest(post(DataStream.ofString("hello"), "99")).headers()
                         .allValues("content-length"));
-        assertEquals(List.of("5"),
-                sentRequest(post(DataStream.ofString("hello"), "5", "99")).headers()
-                        .allValues("content-length"));
         assertEquals(List.of("0"),
                 sentRequest(post(DataStream.ofEmpty(), "42")).headers()
                         .allValues("content-length"));
+    }
+
+    @Test
+    void rejectsInvalidOrConflictingContentLengthWhateverTheBody() {
+        // Rejected before a connection is acquired, the same for known- and unknown-length bodies.
+        var unknown = DataStream.ofInputStream(new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8)));
+        assertThrows(IllegalArgumentException.class,
+                () -> sentRequest(post(DataStream.ofString("hello"), "5", "99")));
+        assertThrows(IllegalArgumentException.class,
+                () -> sentRequest(post(DataStream.ofString("hello"), "abc")));
+        assertThrows(IllegalArgumentException.class, () -> sentRequest(post(unknown, "abc")));
     }
 
     @Test

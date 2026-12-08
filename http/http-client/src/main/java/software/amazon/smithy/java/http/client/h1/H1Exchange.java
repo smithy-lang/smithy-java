@@ -73,7 +73,7 @@ final class H1Exchange implements HttpExchange {
 
     private static final HttpHeaders.HeaderWithValueConsumer<UnsyncBufferedOutputStream> WRITE_NON_LENGTH_HEADER =
             (out, name, value) -> {
-                if (!HeaderName.CONTENT_LENGTH.name().equalsIgnoreCase(name)) {
+                if (!HeaderName.CONTENT_LENGTH.name().equals(name)) {
                     writeHeader(out, name, value);
                 }
             };
@@ -560,36 +560,57 @@ final class H1Exchange implements HttpExchange {
      * Resolve how the request body is framed (RFC 9112 Section 6.3), so exactly one validated framing is sent.
      *
      * <ul>
-     *   <li>Transfer-Encoding is used as-is; it overrides Content-Length, and a sender must not send both.</li>
+     *   <li>Transfer-Encoding is sent as-is and its final coding must be chunked (RFC 9112 Section 6.1), which frames
+     *   the body. It overrides Content-Length, and a sender must not send both.</li>
      *   <li>The caller's Content-Length is honored, since the body may be supplied through
      *   {@link #writeRequestBody} or {@link #requestBody()} rather than {@code request.body()}. Its values, including
      *   comma-separated lists, must all be the same non-negative integer (RFC 9110 Section 8.6), and the first is sent
      *   once as written. {@code DefaultHttpClient} reconciles it with the body it sends.</li>
      *   <li>Without either, Content-Length is added for a body of known length, and chunked encoding is used for one
-     *   of unknown length.</li>
+     *   of unknown length. An empty POST, PUT, or PATCH gets Content-Length: 0.</li>
      * </ul>
      *
-     * @throws IllegalArgumentException if the request has conflicting or invalid Content-Length values.
+     * @throws IllegalArgumentException if the request has conflicting or invalid Content-Length values, or a
+     *     Transfer-Encoding whose final coding isn't chunked.
      */
     private void resolveRequestFraming(HttpRequest request) {
         var headers = request.headers();
         List<String> contentLengths = headers.allValues(HeaderName.CONTENT_LENGTH);
-        String transferEncoding = headers.firstValue(HeaderName.TRANSFER_ENCODING);
+        List<String> transferEncodings = headers.allValues(HeaderName.TRANSFER_ENCODING);
         DataStream body = request.body();
         long bodyLength = body == null ? 0 : body.contentLength();
 
         replaceContentLength = !contentLengths.isEmpty();
         requestContentLength = null;
         requestChunked = false;
-        if (transferEncoding != null) {
-            requestChunked = "chunked".equalsIgnoreCase(transferEncoding);
+        if (!transferEncodings.isEmpty()) {
+            // Anything else leaves the body unframed, since Content-Length is dropped with Transfer-Encoding.
+            if (!endsWithChunked(transferEncodings)) {
+                throw new IllegalArgumentException(
+                        "Request Transfer-Encoding must end with chunked: " + transferEncodings);
+            }
+            requestChunked = true;
         } else if (!contentLengths.isEmpty()) {
             requestContentLength = validatedContentLength(contentLengths);
         } else if (bodyLength > 0) {
             requestContentLength = Long.toString(bodyLength);
         } else if (bodyLength < 0) {
             requestChunked = true;
+        } else if (definesContent(request.method())) {
+            // RFC 9110 Section 8.6: send Content-Length when the method defines a meaning for content, even if empty.
+            // Some servers reject such a request without it (411 Length Required).
+            requestContentLength = "0";
         }
+    }
+
+    private static boolean endsWithChunked(List<String> transferEncodings) {
+        String last = transferEncodings.get(transferEncodings.size() - 1);
+        return "chunked".equalsIgnoreCase(last.substring(last.lastIndexOf(',') + 1).strip());
+    }
+
+    // Methods are case-sensitive (RFC 9110 Section 9.1).
+    private static boolean definesContent(String method) {
+        return "POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method);
     }
 
     /**

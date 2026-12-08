@@ -545,6 +545,75 @@ class H1ExchangeTest {
         assertTrue(written.endsWith("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), written);
     }
 
+    private static HttpRequest withTransferEncodings(DataStream body, String... values) {
+        var request = HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setBody(body);
+        for (var value : values) {
+            request.addHeader("Transfer-Encoding", value);
+        }
+        return request.toUnmodifiable();
+    }
+
+    @Test
+    void chunksBodyWhenFinalTransferCodingIsChunked() throws IOException {
+        // RFC 9112 Section 6.1: chunked must be the final coding, and it frames the body.
+        for (var request : new HttpRequest[] {
+                withTransferEncodings(DataStream.ofString("hello"), "gzip, chunked"),
+                withTransferEncodings(DataStream.ofString("hello"), "gzip", "chunked"),
+                withTransferEncodings(DataStream.ofString("hello"), "Chunked")}) {
+            var written = sendAndCapture(request);
+
+            assertFalse(headerBlock(written).contains("content-length"), written);
+            assertTrue(written.endsWith("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), written);
+        }
+    }
+
+    @Test
+    void rejectsTransferEncodingWhoseFinalCodingIsNotChunked() throws IOException {
+        // Without chunked last the body can't be framed, and Content-Length must not be sent with Transfer-Encoding.
+        assertRejectedBeforeWriting(withTransferEncodings(DataStream.ofString("hello"), "gzip"));
+        assertRejectedBeforeWriting(withTransferEncodings(DataStream.ofString("hello"), "chunked, gzip"));
+        assertRejectedBeforeWriting(withTransferEncodings(DataStream.ofString("hello"), "chunked", "gzip"));
+        var withLength = withTransferEncodings(DataStream.ofString("hello"), "gzip")
+                .toModifiable()
+                .setHeader("Content-Length", "5")
+                .toUnmodifiable();
+        assertRejectedBeforeWriting(withLength);
+    }
+
+    @Test
+    void sendsZeroContentLengthForEmptyRequestWhoseMethodDefinesContent() throws IOException {
+        // RFC 9110 Section 8.6: a user agent should send Content-Length when the method defines a meaning for content.
+        for (var method : new String[] {"POST", "PUT", "PATCH"}) {
+            var request = HttpRequest.create()
+                    .setMethod(method)
+                    .setUri(SmithyUri.of("https://example.com/test"))
+                    .toUnmodifiable();
+
+            var headers = headerBlock(sendAndCapture(request));
+
+            assertTrue(headers.contains("\r\ncontent-length: 0\r\n"), method + ": " + headers);
+            assertFalse(headers.contains("transfer-encoding"), method + ": " + headers);
+        }
+    }
+
+    @Test
+    void sendsNoContentLengthForEmptyRequestWhoseMethodDoesNotDefineContent() throws IOException {
+        // Methods are case-sensitive (RFC 9110 Section 9.1), so "post" isn't POST.
+        for (var method : new String[] {"GET", "DELETE", "HEAD", "post"}) {
+            var request = HttpRequest.create()
+                    .setMethod(method)
+                    .setUri(SmithyUri.of("https://example.com/test"))
+                    .toUnmodifiable();
+
+            var headers = headerBlock(sendAndCapture(request));
+
+            assertFalse(headers.contains("content-length"), method + ": " + headers);
+        }
+    }
+
     @Test
     void contentLengthIsKeptForUnknownLengthBody() throws IOException {
         // The caller knows the length when the stream doesn't (e.g. a modeled Content-Length with an InputStream).
