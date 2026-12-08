@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 public class HeaderUtilsTest {
@@ -103,5 +104,63 @@ public class HeaderUtilsTest {
     @Test
     void normalizeValue_rejectsCharactersOutsideLatin1() {
         assertThrows(IllegalArgumentException.class, () -> HeaderUtils.normalizeValue("not-http-\u20ac"));
+    }
+
+    private static long contentLength(String... values) {
+        return HeaderUtils.parseContentLength(List.of(values));
+    }
+
+    @Test
+    void parseContentLength_parsesDigits() {
+        assertEquals(0, contentLength("0"));
+        assertEquals(42, contentLength("42"));
+        assertEquals(Long.MAX_VALUE, contentLength(Long.toString(Long.MAX_VALUE)));
+    }
+
+    @Test
+    void parseContentLength_allowsLeadingZerosAndOws() {
+        assertEquals(5, contentLength("0005"));
+        assertEquals(5, contentLength("0".repeat(30) + "5"));
+        assertEquals(5, contentLength(" \t5\t "));
+    }
+
+    @Test
+    void parseContentLength_acceptsEqualListsAndRepeatedValues() {
+        assertEquals(5, contentLength("5, 5"));
+        assertEquals(5, contentLength("5,5", "05"));
+        assertEquals(5, contentLength("5", "5"));
+    }
+
+    @Test
+    void parseContentLength_rejectsMissingOrEmptyValues() {
+        assertEquals(-1, HeaderUtils.parseContentLength(List.of()));
+        assertEquals(-1, contentLength(""));
+        assertEquals(-1, contentLength(" "));
+        assertEquals(-1, contentLength("5,"));
+        assertEquals(-1, contentLength(",5"));
+        assertEquals(-1, contentLength("5,,5"));
+    }
+
+    @Test
+    void parseContentLength_rejectsNonDigits() {
+        assertEquals(-1, contentLength("+5"));
+        assertEquals(-1, contentLength("-5"));
+        assertEquals(-1, contentLength("5.0"));
+        assertEquals(-1, contentLength("0x5"));
+        assertEquals(-1, contentLength("5 5"));
+        assertEquals(-1, contentLength("\u0665")); // ARABIC-INDIC DIGIT FIVE
+    }
+
+    @Test
+    void parseContentLength_rejectsOverflow() {
+        assertEquals(-1, contentLength("9223372036854775808"));
+        assertEquals(-1, contentLength("99999999999999999999"));
+    }
+
+    @Test
+    void parseContentLength_rejectsConflictingValues() {
+        assertEquals(-1, contentLength("5, 6"));
+        assertEquals(-1, contentLength("5", "6"));
+        assertEquals(-1, contentLength("5", "abc"));
     }
 }
