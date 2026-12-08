@@ -20,6 +20,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
@@ -363,11 +365,15 @@ public class DiscriminatedUnionEdgeCaseTest extends ProviderTestBase {
             UnaryOperator<JsonCodec.Builder> configure,
             List<String> unknown
     ) {
-        try (var codec = configure.apply(codecBuilder(provider)).build()) {
-            var de = codec.createDeserializer(json.getBytes(StandardCharsets.UTF_8));
-            var result = readValue(de, schema, unknown);
-            de.close();
-            return result;
+        try {
+            return onLargeStack(() -> {
+                try (var codec = configure.apply(codecBuilder(provider)).build()) {
+                    var de = codec.createDeserializer(json.getBytes(StandardCharsets.UTF_8));
+                    var result = readValue(de, schema, unknown);
+                    de.close();
+                    return result;
+                }
+            });
         } catch (RuntimeException e) {
             return e;
         }
@@ -681,12 +687,48 @@ public class DiscriminatedUnionEdgeCaseTest extends ProviderTestBase {
             String json,
             UnaryOperator<JsonCodec.Builder> configure
     ) {
-        try (var codec = configure.apply(codecBuilder(provider)).build()) {
-            var de = codec.createDeserializer(json.getBytes(StandardCharsets.UTF_8));
-            var result = readValue(de, schema);
-            de.close();
-            return result;
+        return onLargeStack(() -> {
+            try (var codec = configure.apply(codecBuilder(provider)).build()) {
+                var de = codec.createDeserializer(json.getBytes(StandardCharsets.UTF_8));
+                var result = readValue(de, schema);
+                de.close();
+                return result;
+            }
+        });
+    }
+
+    // Tests read inputs nested hundreds of levels deep, and both the codec and readValue recurse once or more per
+    // level. How many levels fit in a thread's default stack depends on the platform and on how the JIT has compiled
+    // these methods, so it overflowed intermittently on Linux x64 CI. Read on a thread with an explicit stack size so
+    // the outcome doesn't depend on the test runner.
+    private static final long DEEP_READ_STACK_SIZE = 64L * 1024 * 1024;
+
+    private static <T> T onLargeStack(Supplier<T> read) {
+        var result = new AtomicReference<T>();
+        var failure = new AtomicReference<Throwable>();
+        var thread = new Thread(null, () -> {
+            try {
+                result.set(read.get());
+            } catch (Throwable e) {
+                failure.set(e);
+            }
+        }, "deep-json-read", DEEP_READ_STACK_SIZE);
+        thread.start();
+        try {
+            thread.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
         }
+        var e = failure.get();
+        if (e instanceof RuntimeException re) {
+            throw re;
+        } else if (e instanceof Error err) {
+            throw err;
+        } else if (e != null) {
+            throw new IllegalStateException(e);
+        }
+        return result.get();
     }
 
     private static Object readThroughDocument(JsonSerdeProvider provider, Schema schema, String json) {
