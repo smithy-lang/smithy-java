@@ -13,6 +13,7 @@ import java.net.SocketTimeoutException;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import software.amazon.smithy.java.http.api.HeaderName;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
@@ -62,6 +63,19 @@ final class H1Exchange implements HttpExchange {
     private static final byte[] CRLF = "\r\n".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] COLON_SPACE = ": ".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] HOST_HEADER = "Host: ".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] CONTENT_LENGTH_HEADER = "content-length: ".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] CHUNKED_HEADER = "transfer-encoding: chunked\r\n"
+            .getBytes(StandardCharsets.US_ASCII);
+
+    private static final HttpHeaders.HeaderWithValueConsumer<UnsyncBufferedOutputStream> WRITE_HEADER =
+            H1Exchange::writeHeader;
+
+    private static final HttpHeaders.HeaderWithValueConsumer<UnsyncBufferedOutputStream> WRITE_NON_LENGTH_HEADER =
+            (out, name, value) -> {
+                if (!HeaderName.CONTENT_LENGTH.name().equalsIgnoreCase(name)) {
+                    writeHeader(out, name, value);
+                }
+            };
 
     // RFC 7230 token characters (method = token). Used to validate the request method before it is
     // written raw into the request line, so a hostile method string cannot inject CR/LF (request-line
@@ -104,6 +118,12 @@ final class H1Exchange implements HttpExchange {
     private boolean expectContinueHandled = false;
     private boolean closed;
     private byte[] chunkedRequestBuffer;
+    // Request framing, resolved by resolveRequestFraming before anything is written: whether the body is sent with
+    // chunked transfer encoding, the single Content-Length value to send (null for none), and whether the request's
+    // own Content-Length headers are replaced by that value.
+    private boolean requestChunked;
+    private String requestContentLength;
+    private boolean replaceContentLength;
 
     /**
      * Create a reusable HTTP/1.1 exchange.
@@ -139,6 +159,8 @@ final class H1Exchange implements HttpExchange {
         this.requestWritten = false;
         this.expectContinueHandled = false;
         this.closed = false;
+        // Validate framing before writing, so an invalid request leaves nothing in the connection's buffer.
+        resolveRequestFraming(request);
 
         // Write request line and headers directly to output buffer
         UnsyncBufferedOutputStream out = connection.getOutputStream();
@@ -180,13 +202,7 @@ final class H1Exchange implements HttpExchange {
                 }
             }
 
-            String transferEncoding = headers.firstValue(HeaderName.TRANSFER_ENCODING);
-            if ("chunked".equalsIgnoreCase(transferEncoding)) {
-                // RFC 9110 Section 6.3: Content-Length MUST NOT be sent with Transfer-Encoding
-                if (headers.firstValue(HeaderName.CONTENT_LENGTH) != null) {
-                    throw new IllegalArgumentException(
-                            "Request cannot have both Content-Length and Transfer-Encoding headers");
-                }
+            if (requestChunked) {
                 requestOut = new ChunkedOutputStream(socketOut, chunkedRequestBuffer());
             } else {
                 requestOut = new NonClosingOutputStream(socketOut);
@@ -511,23 +527,110 @@ final class H1Exchange implements HttpExchange {
         }
 
         try {
-            // Write all headers
-            headers.forEachEntry(out, (o, name, value) -> {
-                try {
-                    o.writeAscii(name);
-                    o.write(COLON_SPACE);
-                    o.writeAscii(value);
-                    o.write(CRLF);
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            });
+            headers.forEachEntry(out, replaceContentLength ? WRITE_NON_LENGTH_HEADER : WRITE_HEADER);
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
 
+        if (requestContentLength != null) {
+            out.write(CONTENT_LENGTH_HEADER);
+            out.writeAscii(requestContentLength);
+            out.write(CRLF);
+        } else if (requestChunked && headers.firstValue(HeaderName.TRANSFER_ENCODING) == null) {
+            out.write(CHUNKED_HEADER);
+        }
+
         // Blank line to end headers
         out.write(CRLF);
+    }
+
+    private static void writeHeader(UnsyncBufferedOutputStream out, String name, String value) {
+        try {
+            out.writeAscii(name);
+            out.write(COLON_SPACE);
+            out.writeAscii(value);
+            out.write(CRLF);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Resolve how the request body is framed (RFC 9112 Section 6.3), so exactly one validated framing is sent.
+     *
+     * <ul>
+     *   <li>Transfer-Encoding is used as-is; it overrides Content-Length, and a sender must not send both.</li>
+     *   <li>The caller's Content-Length is honored, since the body may be supplied through
+     *   {@link #writeRequestBody} or {@link #requestBody()} rather than {@code request.body()}. Its values, including
+     *   comma-separated lists, must all be the same non-negative integer (RFC 9110 Section 8.6), and the first is sent
+     *   once as written. {@code DefaultHttpClient} reconciles it with the body it sends.</li>
+     *   <li>Without either, Content-Length is added for a body of known length, and chunked encoding is used for one
+     *   of unknown length.</li>
+     * </ul>
+     *
+     * @throws IllegalArgumentException if the request has conflicting or invalid Content-Length values.
+     */
+    private void resolveRequestFraming(HttpRequest request) {
+        var headers = request.headers();
+        List<String> contentLengths = headers.allValues(HeaderName.CONTENT_LENGTH);
+        String transferEncoding = headers.firstValue(HeaderName.TRANSFER_ENCODING);
+        DataStream body = request.body();
+        long bodyLength = body == null ? 0 : body.contentLength();
+
+        replaceContentLength = !contentLengths.isEmpty();
+        requestContentLength = null;
+        requestChunked = false;
+        if (transferEncoding != null) {
+            requestChunked = "chunked".equalsIgnoreCase(transferEncoding);
+        } else if (!contentLengths.isEmpty()) {
+            requestContentLength = validatedContentLength(contentLengths);
+        } else if (bodyLength > 0) {
+            requestContentLength = Long.toString(bodyLength);
+        } else if (bodyLength < 0) {
+            requestChunked = true;
+        }
+    }
+
+    /**
+     * Validate Content-Length values, each possibly a comma-separated list, that must all be the same non-negative
+     * integer (RFC 9110 Section 8.6). Returns the first value as written, so a signed value is sent unchanged.
+     */
+    private static String validatedContentLength(List<String> values) {
+        String first = null;
+        long expected = -1;
+        for (String value : values) {
+            for (String part : value.split(",", -1)) {
+                String token = part.strip();
+                long parsed = parseDigits(token);
+                if (parsed < 0 || (expected >= 0 && parsed != expected)) {
+                    throw new IllegalArgumentException("Invalid or conflicting Content-Length values: " + values);
+                }
+                if (first == null) {
+                    first = token;
+                    expected = parsed;
+                }
+            }
+        }
+        return first;
+    }
+
+    /**
+     * Parse a Content-Length value (1*DIGIT), returning -1 if it isn't valid.
+     */
+    static long parseDigits(String value) {
+        if (value.isEmpty()) {
+            return -1;
+        }
+        // Leading zeros are valid in any number; only the value has to fit in a long.
+        long result = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9' || result > (Long.MAX_VALUE - (c - '0')) / 10) {
+                return -1;
+            }
+            result = result * 10 + (c - '0');
+        }
+        return result;
     }
 
     private void ensureRequestComplete() throws IOException {

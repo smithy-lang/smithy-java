@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -459,6 +460,244 @@ class H1ExchangeTest {
         assertFalse(written.toLowerCase().contains("expect:"), "Expect header should be suppressed");
         assertTrue(written.contains("request-body"));
         exchange.close();
+    }
+
+    private static final String OK_RESPONSE = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+    // Mirrors a request whose headers were replaced after the body was set, dropping framing headers.
+    private static HttpRequest postWithoutFramingHeaders(DataStream body) {
+        return HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setBody(body)
+                .setHeaders(HttpHeaders.ofModifiable())
+                .toUnmodifiable();
+    }
+
+    private static String sendAndCapture(HttpRequest request) throws IOException {
+        var socket = new H1ConnectionTest.FakeSocket(OK_RESPONSE);
+        var conn = new H1Connection(ConnectionTransport.of(socket), TEST_ROUTE, READ_TIMEOUT);
+        var exchange = conn.newExchange(request, RequestOptions.defaults());
+        exchange.writeRequestBody(request.body());
+        assertEquals(200, exchange.responseStatusCode());
+        exchange.close();
+        return socket.outputString();
+    }
+
+    private static String headerBlock(String written) {
+        return written.substring(0, written.indexOf("\r\n\r\n") + 2).toLowerCase();
+    }
+
+    @Test
+    void addsContentLengthForKnownLengthBodyWithoutFramingHeaders() throws IOException {
+        var request = postWithoutFramingHeaders(DataStream.ofString("hello"));
+        assertFalse(request.headers().hasHeader("content-length"));
+
+        var written = sendAndCapture(request);
+
+        assertTrue(headerBlock(written).contains("\r\ncontent-length: 5\r\n"), written);
+        assertFalse(headerBlock(written).contains("transfer-encoding"), written);
+        assertTrue(written.endsWith("\r\n\r\nhello"), written);
+    }
+
+    @Test
+    void usesChunkedEncodingForUnknownLengthBodyWithoutFramingHeaders() throws IOException {
+        var body = DataStream.ofInputStream(new ByteArrayInputStream("hello".getBytes()));
+        assertFalse(body.hasKnownLength());
+        var request = postWithoutFramingHeaders(body);
+
+        var written = sendAndCapture(request);
+
+        assertTrue(headerBlock(written).contains("\r\ntransfer-encoding: chunked\r\n"), written);
+        assertFalse(headerBlock(written).contains("content-length"), written);
+        assertTrue(written.endsWith("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), written);
+    }
+
+    @Test
+    void keepsExistingContentLengthWithoutDuplicating() throws IOException {
+        var request = HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setBody(DataStream.ofString("hello"));
+
+        var headers = headerBlock(sendAndCapture(request));
+
+        assertEquals(headers.indexOf("content-length:"), headers.lastIndexOf("content-length:"), headers);
+        assertTrue(headers.contains("\r\ncontent-length: 5\r\n"), headers);
+    }
+
+    @Test
+    void explicitChunkedEncodingWinsOverContentLength() throws IOException {
+        // E.g. an interceptor opting into chunked encoding on a request that already carries Content-Length.
+        // RFC 9112 Section 6.3: Transfer-Encoding overrides Content-Length, and a sender must not send both.
+        var request = HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setBody(DataStream.ofString("hello"))
+                .setHeader("Transfer-Encoding", "chunked")
+                .toUnmodifiable();
+        assertTrue(request.headers().hasHeader("content-length"));
+
+        var written = sendAndCapture(request);
+
+        assertTrue(headerBlock(written).contains("\r\ntransfer-encoding: chunked\r\n"), written);
+        assertFalse(headerBlock(written).contains("content-length"), written);
+        assertTrue(written.endsWith("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), written);
+    }
+
+    @Test
+    void contentLengthIsKeptForUnknownLengthBody() throws IOException {
+        // The caller knows the length when the stream doesn't (e.g. a modeled Content-Length with an InputStream).
+        var body = DataStream.ofInputStream(new ByteArrayInputStream("hello".getBytes()));
+        var request = HttpRequest.create()
+                .setMethod("PUT")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setBody(body)
+                .setHeader("Content-Length", "5")
+                .toUnmodifiable();
+
+        var written = sendAndCapture(request);
+
+        assertTrue(headerBlock(written).contains("\r\ncontent-length: 5\r\n"), written);
+        assertFalse(headerBlock(written).contains("transfer-encoding"), written);
+        assertTrue(written.endsWith("\r\n\r\nhello"), written);
+    }
+
+    private static HttpRequest withContentLengths(DataStream body, String... values) {
+        var request = HttpRequest.create()
+                .setMethod("PUT")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setBody(body);
+        request.removeHeader("Content-Length");
+        for (var value : values) {
+            request.addHeader("Content-Length", value);
+        }
+        return request.toUnmodifiable();
+    }
+
+    private static DataStream unknownLength(String data) {
+        return DataStream.ofInputStream(new ByteArrayInputStream(data.getBytes()));
+    }
+
+    private static void assertSingleContentLength(String written, String expected) {
+        var headers = headerBlock(written);
+        assertTrue(headers.contains("\r\ncontent-length: " + expected + "\r\n"), headers);
+        assertEquals(headers.indexOf("content-length:"), headers.lastIndexOf("content-length:"), headers);
+    }
+
+    @Test
+    void callerSuppliedBodyHonorsExplicitContentLength() throws IOException {
+        // Low-level use: the caller declares the length and supplies the body through writeRequestBody, so
+        // request.body() is empty and must not override the caller's Content-Length.
+        var request = HttpRequest.create()
+                .setMethod("PUT")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setHeader("Content-Length", "5")
+                .toUnmodifiable();
+        var socket = new H1ConnectionTest.FakeSocket(OK_RESPONSE);
+        var conn = new H1Connection(ConnectionTransport.of(socket), TEST_ROUTE, READ_TIMEOUT);
+
+        var exchange = conn.newExchange(request, RequestOptions.defaults());
+        exchange.writeRequestBody(DataStream.ofString("hello"));
+        assertEquals(200, exchange.responseStatusCode());
+        exchange.close();
+
+        var written = socket.outputString();
+        assertSingleContentLength(written, "5");
+        assertTrue(written.endsWith("\r\n\r\nhello"), written);
+    }
+
+    @Test
+    void matchingContentLengthIsSentVerbatim() throws IOException {
+        // A numerically equal value is kept as written, since a custom signer may have signed it.
+        var request = HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setBody(DataStream.ofString("hello"))
+                .setHeader("Content-Length", "0005")
+                .toUnmodifiable();
+
+        assertSingleContentLength(sendAndCapture(request), "0005");
+    }
+
+    @Test
+    void longPaddedContentLengthIsAcceptedAndSentVerbatim() throws IOException {
+        var padded = "0".repeat(30) + "5";
+        var request = HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("https://example.com/test"))
+                .setBody(DataStream.ofString("hello"))
+                .setHeader("Content-Length", padded)
+                .toUnmodifiable();
+
+        assertSingleContentLength(sendAndCapture(request), padded);
+    }
+
+    @Test
+    void rejectsContentLengthThatOverflows() throws IOException {
+        assertRejectedBeforeWriting(withContentLengths(unknownLength("hello"), "9".repeat(20)));
+    }
+
+    @Test
+    void rejectsConflictingContentLengthsForKnownLengthBody() throws IOException {
+        assertRejectedBeforeWriting(withContentLengths(DataStream.ofString("hello"), "5", "99"));
+    }
+
+    @Test
+    void rejectedRequestLeavesConnectionUsable() throws IOException {
+        var socket = new H1ConnectionTest.FakeSocket(OK_RESPONSE);
+        var conn = new H1Connection(ConnectionTransport.of(socket), TEST_ROUTE, READ_TIMEOUT);
+        var invalid = withContentLengths(unknownLength("hello"), "5", "6");
+        assertThrows(IllegalArgumentException.class, () -> conn.newExchange(invalid, RequestOptions.defaults()));
+
+        // Nothing was written, so the connection can carry the next request.
+        var exchange = conn.newExchange(getRequest(), RequestOptions.defaults());
+        assertEquals(200, exchange.responseStatusCode());
+        exchange.close();
+    }
+
+    @Test
+    void repeatedEqualContentLengthsAreSentOnceForUnknownLengthBody() throws IOException {
+        var written = sendAndCapture(withContentLengths(unknownLength("hello"), "5", "5"));
+
+        assertSingleContentLength(written, "5");
+        assertTrue(written.endsWith("\r\n\r\nhello"), written);
+    }
+
+    @Test
+    void commaSeparatedEqualContentLengthsAreSentOnceForUnknownLengthBody() throws IOException {
+        var written = sendAndCapture(withContentLengths(unknownLength("hello"), "5, 5"));
+
+        assertSingleContentLength(written, "5");
+    }
+
+    @Test
+    void rejectsConflictingContentLengthsForUnknownLengthBody() throws IOException {
+        assertRejectedBeforeWriting(withContentLengths(unknownLength("hello"), "5", "6"));
+        assertRejectedBeforeWriting(withContentLengths(unknownLength("hello"), "5, 6"));
+    }
+
+    @Test
+    void rejectsInvalidContentLengthForUnknownLengthBody() throws IOException {
+        assertRejectedBeforeWriting(withContentLengths(unknownLength("hello"), "abc"));
+        assertRejectedBeforeWriting(withContentLengths(unknownLength("hello"), "-1"));
+        assertRejectedBeforeWriting(withContentLengths(unknownLength("hello"), "+5"));
+    }
+
+    private static void assertRejectedBeforeWriting(HttpRequest request) throws IOException {
+        var socket = new H1ConnectionTest.FakeSocket(OK_RESPONSE);
+        var conn = new H1Connection(ConnectionTransport.of(socket), TEST_ROUTE, READ_TIMEOUT);
+
+        assertThrows(IllegalArgumentException.class, () -> conn.newExchange(request, RequestOptions.defaults()));
+        assertEquals("", socket.outputString());
+    }
+
+    @Test
+    void addsNoFramingHeadersForBodylessRequest() throws IOException {
+        var headers = headerBlock(sendAndCapture(getRequest()));
+
+        assertFalse(headers.contains("content-length"), headers);
+        assertFalse(headers.contains("transfer-encoding"), headers);
     }
 
     @Test
