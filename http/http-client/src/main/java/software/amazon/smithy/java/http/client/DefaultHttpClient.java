@@ -216,9 +216,8 @@ final class DefaultHttpClient implements HttpClient {
         if (values.isEmpty() || HeaderUtils.parseContentLength(values) == bodyLength) {
             return request;
         }
-        var modified = request.toModifiableCopy();
-        modified.setHeader(HeaderName.CONTENT_LENGTH, Long.toString(bodyLength));
-        return modified.toUnmodifiable();
+        // A copy, so the caller's request isn't changed even if it's modifiable.
+        return request.toModifiableCopy().setHeader(HeaderName.CONTENT_LENGTH, Long.toString(bodyLength));
     }
 
     private static boolean shouldWriteH2BodyInline(DataStream body) {
