@@ -66,6 +66,59 @@ public final class HeaderUtils {
         return result;
     }
 
+    /**
+     * Whether a response with this status, to a request with this method, can contain content.
+     *
+     * <p>RFC 9110 forbids content in 1xx (Section 15.2), 204 (15.3.5), 205 (15.3.6) and 304 (15.4.5) responses, in
+     * responses to HEAD (9.3.2), and in 2xx responses to CONNECT (9.3.6). Methods are case-sensitive (9.1).
+     *
+     * @param status the response status code
+     * @param method the request method
+     * @return true if the response can contain content
+     */
+    public static boolean canContainContent(int status, String method) {
+        return status >= 200
+                && status != 204
+                && status != 205
+                && status != 304
+                && !"HEAD".equals(method)
+                && !isSuccessfulConnect(status, method);
+    }
+
+    /**
+     * The Content-Length to send on a response, following RFC 9110.
+     *
+     * <ul>
+     *     <li>1xx, 204, and 2xx responses to CONNECT: none, since it's forbidden (Section 8.6).</li>
+     *     <li>205: 0, for its empty content (Section 15.3.6).</li>
+     *     <li>304 and responses to HEAD: the representation length (Sections 8.6, 9.3.2, 15.4.5), which is the
+     *     declared length if there is one, or else the body's length if the body isn't empty. An empty or unknown
+     *     body doesn't say what the representation length is, so none is sent.</li>
+     *     <li>Otherwise: the body's length, which is authoritative. For a body of unknown length, the declared length
+     *     is kept, or none is sent and the transport frames the body.</li>
+     * </ul>
+     *
+     * @param status the response status code
+     * @param method the request method
+     * @param declared the Content-Length already set on the response, or -1 if absent or invalid
+     * @param bodyLength the length of the body, or -1 if unknown
+     * @return the Content-Length to send, or -1 to send none
+     */
+    public static long responseContentLength(int status, String method, long declared, long bodyLength) {
+        if (status < 200 || status == 204 || isSuccessfulConnect(status, method)) {
+            return -1;
+        } else if (status == 205) {
+            return 0;
+        } else if (status == 304 || "HEAD".equals(method)) {
+            return declared >= 0 ? declared : bodyLength > 0 ? bodyLength : -1;
+        }
+        return bodyLength >= 0 ? bodyLength : declared;
+    }
+
+    private static boolean isSuccessfulConnect(int status, String method) {
+        return status >= 200 && status < 300 && "CONNECT".equals(method);
+    }
+
     private static long parseContentLengthElement(String value, int start, int end) {
         while (start < end && isOws(value.charAt(start))) {
             start++;

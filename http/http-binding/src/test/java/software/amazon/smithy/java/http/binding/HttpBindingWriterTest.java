@@ -566,6 +566,30 @@ public class HttpBindingWriterTest {
     }
 
     @Test
+    public void responseCarriesContentLengthOfKnownLengthPayload() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(StatusWithStreamPayload.OPERATION,
+                    new StatusWithStreamPayload(200, DataStream.ofBytes(new byte[13])),
+                    codegen);
+
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), contains("13"));
+        }
+    }
+
+    @Test
+    public void responseWithUnknownLengthPayloadHasNoContentLength() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var payload = DataStream.ofInputStream(new ByteArrayInputStream(new byte[13]));
+            var response = response(StatusWithStreamPayload.OPERATION,
+                    new StatusWithStreamPayload(200, payload),
+                    codegen);
+
+            // Left to the transport, which frames the body itself.
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), empty());
+        }
+    }
+
+    @Test
     public void notModifiedResponseUsesPayloadLengthAsRepresentationLength() {
         // As on main, where the payload's length reached the wire: on a 304 it describes the representation.
         for (boolean codegen : new boolean[] {true, false}) {
