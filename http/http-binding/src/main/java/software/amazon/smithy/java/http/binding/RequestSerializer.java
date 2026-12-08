@@ -167,9 +167,17 @@ public final class RequestSerializer {
             builder.setBody(writer.toDataStream());
             serializer.setContentType(eventStreamEncodingFactory.contentType());
         } else if (serializer.hasBody()) {
-            builder.setBody(serializer.getBody());
+            var body = serializer.getBody();
+            builder.setBody(body);
+            // A known length is authoritative; for a body of unknown length, a modeled Content-Length is kept or the
+            // transport frames it.
+            if (body.hasKnownLength()) {
+                serializer.setContentLength(body.contentLength());
+            }
         }
 
+        // setBody only provides the body here: setHeaders replaces the headers it derived, because the serializer's
+        // headers are authoritative (an omitted modeled Content-Type stays absent). Content-Length is set above.
         return builder.setHeaders(serializer.getHeaders());
     }
 }

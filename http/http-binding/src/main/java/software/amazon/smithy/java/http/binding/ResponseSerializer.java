@@ -214,6 +214,9 @@ public final class ResponseSerializer {
             serializer.setContentLength(contentLength);
         }
 
+        // setBody only provides the body here: setHeaders replaces the headers it derived, because the serializer's
+        // headers are authoritative (an omitted modeled Content-Type stays absent). Content-Length is set above from
+        // HeaderUtils.responseContentLength.
         return builder.setHeaders(serializer.getHeaders());
     }
 }
