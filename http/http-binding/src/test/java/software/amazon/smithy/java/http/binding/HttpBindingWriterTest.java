@@ -566,6 +566,19 @@ public class HttpBindingWriterTest {
     }
 
     @Test
+    public void requestCarriesContentLengthOfBody() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var request = request(Bound.OPERATION, fullyPopulated(), codegen);
+            long length = request.body().contentLength();
+
+            assertThat("codegen=" + codegen, length, greaterThan(0L));
+            assertThat("codegen=" + codegen,
+                    request.headers().allValues("content-length"),
+                    contains(Long.toString(length)));
+        }
+    }
+
+    @Test
     public void responseCarriesContentLengthOfKnownLengthPayload() {
         for (boolean codegen : new boolean[] {true, false}) {
             var response = response(StatusWithStreamPayload.OPERATION,
