@@ -16,6 +16,7 @@ import software.amazon.smithy.java.core.serde.event.EventEncoderFactory;
 import software.amazon.smithy.java.core.serde.event.Frame;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
 import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 
 /**
@@ -159,17 +160,24 @@ public final class RequestSerializer {
                 .setMethod(operationBinding.httpTrait().getMethod())
                 .setUri(resolvedUri);
 
+        DataStream body = null;
         var eventStream = serializer.getEventStream();
         if (eventStream != null && operation.inputEventBuilderSupplier() != null) {
             ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
                     ProtocolEventStreamWriter.of(eventStream);
             writer.setEventEncoderFactory((EventEncoderFactory) eventStreamEncodingFactory);
-            builder.setBody(writer.toDataStream());
+            body = writer.toDataStream();
             serializer.setContentType(eventStreamEncodingFactory.contentType());
         } else if (serializer.hasBody()) {
-            builder.setBody(serializer.getBody());
+            body = serializer.getBody();
         }
 
-        return builder.setHeaders(serializer.getHeaders());
+        // Set headers before the body: setBody adds Content-Length (and a fallback Content-Type) to the current
+        // headers, which setHeaders would otherwise replace.
+        builder.setHeaders(serializer.getHeaders());
+        if (body != null) {
+            builder.setBody(body);
+        }
+        return builder;
     }
 }

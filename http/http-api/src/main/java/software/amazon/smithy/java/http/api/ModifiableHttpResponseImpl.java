@@ -14,6 +14,8 @@ final class ModifiableHttpResponseImpl implements ModifiableHttpResponse {
     private HttpVersion httpVersion = HttpVersion.HTTP_1_1;
     private ModifiableHttpHeaders headers = new ArrayHttpHeaders();
     private DataStream body = DataStream.ofEmpty();
+    // True once a body was explicitly set, so setHeaders only adds body-derived headers when there is a body.
+    private boolean bodySet;
 
     ModifiableHttpResponseImpl() {}
 
@@ -22,6 +24,7 @@ final class ModifiableHttpResponseImpl implements ModifiableHttpResponse {
         this.statusCode = copy.statusCode;
         this.headers = copy.headers.copy();
         this.body = copy.body;
+        this.bodySet = copy.bodySet;
     }
 
     @Override
@@ -54,6 +57,10 @@ final class ModifiableHttpResponseImpl implements ModifiableHttpResponse {
     @Override
     public ModifiableHttpResponse setHeaders(ModifiableHttpHeaders headers) {
         this.headers = Objects.requireNonNull(headers);
+        // Keep body-derived headers regardless of whether setBody was called before or after setHeaders.
+        if (bodySet) {
+            addBodyHeaders(body, headers);
+        }
         return this;
     }
 
@@ -66,8 +73,10 @@ final class ModifiableHttpResponseImpl implements ModifiableHttpResponse {
     public ModifiableHttpResponse setBody(DataStream body) {
         if (body == null) {
             this.body = DataStream.ofEmpty();
+            this.bodySet = false;
         } else {
             this.body = body;
+            this.bodySet = true;
             addBodyHeaders(body, headers);
         }
         return this;

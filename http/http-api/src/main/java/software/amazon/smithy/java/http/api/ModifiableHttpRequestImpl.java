@@ -16,6 +16,8 @@ final class ModifiableHttpRequestImpl implements ModifiableHttpRequest {
     private HttpVersion httpVersion = HttpVersion.HTTP_1_1;
     private ModifiableHttpHeaders headers = new ArrayHttpHeaders();
     private DataStream body = DataStream.ofEmpty();
+    // True once a body was explicitly set, so setHeaders only adds body-derived headers when there is a body.
+    private boolean bodySet;
 
     ModifiableHttpRequestImpl() {}
 
@@ -25,6 +27,7 @@ final class ModifiableHttpRequestImpl implements ModifiableHttpRequest {
         this.uri = copy.uri;
         this.headers = copy.headers.copy();
         this.body = copy.body;
+        this.bodySet = copy.bodySet;
     }
 
     @Override
@@ -68,6 +71,10 @@ final class ModifiableHttpRequestImpl implements ModifiableHttpRequest {
     @Override
     public ModifiableHttpRequest setHeaders(ModifiableHttpHeaders headers) {
         this.headers = Objects.requireNonNull(headers);
+        // Keep body-derived headers regardless of whether setBody was called before or after setHeaders.
+        if (bodySet) {
+            ModifiableHttpResponseImpl.addBodyHeaders(body, headers);
+        }
         return this;
     }
 
@@ -80,8 +87,10 @@ final class ModifiableHttpRequestImpl implements ModifiableHttpRequest {
     public ModifiableHttpRequest setBody(DataStream body) {
         if (body == null) {
             this.body = DataStream.ofEmpty();
+            this.bodySet = false;
         } else {
             this.body = body;
+            this.bodySet = true;
             ModifiableHttpResponseImpl.addBodyHeaders(body, headers);
         }
         return this;

@@ -191,6 +191,9 @@ public class DynamicClientHttpBindingTest {
         assertThat(request.uri().getPath(), equalTo("/items/42"));
         assertThat(request.uri().getQuery(), equalTo("version=7"));
         assertThat(capturedBody.get(), equalTo("{\"details\":{\"size\":3,\"weights\":[1.0,2.0]}}"));
+        // The request handed to the transport must carry the body's length so it can be framed.
+        assertThat(request.headers().firstValue("content-length"),
+                equalTo(String.valueOf(capturedBody.get().length())));
     }
 
     private static ClientTransport<HttpRequest, HttpResponse> capturingTransport(AtomicReference<HttpRequest> sink) {

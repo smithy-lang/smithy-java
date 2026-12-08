@@ -246,6 +246,20 @@ public class HttpBindingWriterTest {
     }
 
     @Test
+    public void serializedMessagesCarryTheBodyContentLength() {
+        for (boolean codegen : new boolean[] {false, true}) {
+            var request = request(Bound.OPERATION, fullyPopulated(), codegen);
+            var response = response(new Status(200, "hi"), codegen);
+
+            for (var message : List.of(request, response)) {
+                var bodyLength = message.body().asByteBuffer().remaining();
+                assertThat(message.headers().allValues("content-length"), contains(String.valueOf(bodyLength)));
+                assertThat(message.headers().allValues("content-type"), contains("application/json"));
+            }
+        }
+    }
+
+    @Test
     public void writesTheResponseStatus() {
         assertThat(response(new Status(204, "hi"), true).statusCode(), equalTo(204));
         assertThat(response(new Status(204, "hi"), false).statusCode(), equalTo(204));

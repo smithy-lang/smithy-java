@@ -17,6 +17,7 @@ import software.amazon.smithy.java.core.serde.event.EventEncoderFactory;
 import software.amazon.smithy.java.core.serde.event.Frame;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
 import software.amazon.smithy.java.http.api.HttpResponse;
+import software.amazon.smithy.java.io.datastream.DataStream;
 
 /**
  * Serializes HTTP responses.
@@ -171,18 +172,25 @@ public final class ResponseSerializer {
 
         var builder = HttpResponse.create().setStatusCode(serializer.getResponseStatus());
 
+        DataStream body = null;
         var eventStream = serializer.getEventStream();
         if (eventStream != null && operation.outputEventBuilderSupplier() != null) {
             ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
                     ProtocolEventStreamWriter.of(eventStream);
             writer.setEventEncoderFactory(eventEncoderFactory);
             writer.activate();
-            builder.setBody(writer.toDataStream());
+            body = writer.toDataStream();
             serializer.setContentType(eventEncoderFactory.contentType());
         } else if (serializer.hasBody()) {
-            builder.setBody(serializer.getBody());
+            body = serializer.getBody();
         }
 
-        return builder.setHeaders(serializer.getHeaders());
+        // Set headers before the body: setBody adds Content-Length (and a fallback Content-Type) to the current
+        // headers, which setHeaders would otherwise replace.
+        builder.setHeaders(serializer.getHeaders());
+        if (body != null) {
+            builder.setBody(body);
+        }
+        return builder;
     }
 }
