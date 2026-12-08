@@ -417,6 +417,14 @@ final class HttpBindingSerializer extends SpecificShapeSerializer implements Sha
         headers.setHeader(HeaderName.CONTENT_TYPE, contentType);
     }
 
+    void setContentLength(long contentLength) {
+        headers.setHeader(HeaderName.CONTENT_LENGTH, Long.toString(contentLength));
+    }
+
+    void removeContentLength() {
+        headers.removeHeader(HeaderName.CONTENT_LENGTH);
+    }
+
     private PayloadSerializer payload(Schema schema) {
         if (payloadSerializer == null) {
             payloadSerializer = new PayloadSerializer(this, payloadCodec);
