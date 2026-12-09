@@ -21,10 +21,10 @@ import software.amazon.smithy.java.aws.auth.api.identity.AwsCredentialsIdentity;
 import software.amazon.smithy.java.aws.config.AwsConfigCredentialSource;
 import software.amazon.smithy.java.aws.config.AwsProfile;
 import software.amazon.smithy.java.aws.credentials.chain.AwsCredentialCaching;
-import software.amazon.smithy.java.aws.credentials.chain.ChainIdentityProvider;
 import software.amazon.smithy.java.aws.credentials.chain.ChainSetup;
 import software.amazon.smithy.java.aws.credentials.chain.CredentialFeatureId;
 import software.amazon.smithy.java.aws.credentials.chain.OrderingConstraint;
+import software.amazon.smithy.java.aws.credentials.chain.ProfileSourceIdentityProvider;
 import software.amazon.smithy.java.aws.credentials.chain.StandardProvider;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.serde.document.Document;
@@ -43,7 +43,7 @@ import software.amazon.smithy.java.logging.InternalLogger;
  * to it, and a process failure is returned as an error rather than falling through to a lower-priority provider
  * (per the Extensible Credentials SEP).
  */
-public final class CredentialProcessHandler implements ChainIdentityProvider {
+public final class CredentialProcessHandler implements ProfileSourceIdentityProvider {
 
     private static final InternalLogger LOGGER = InternalLogger.getLogger(CredentialProcessHandler.class);
     private static final JsonCodec CODEC = JsonCodec.builder().build();
@@ -79,13 +79,28 @@ public final class CredentialProcessHandler implements ChainIdentityProvider {
         if (profile == null) {
             return;
         }
+        var resolver = createProfileResolver(identityType, profile, setup);
+        if (resolver != null) {
+            setup.addTerminalResolver(resolver);
+        }
+    }
+
+    @Override
+    public IdentityResolver<AwsCredentialsIdentity> createProfileResolver(
+            Class<? extends Identity> identityType,
+            AwsProfile profile,
+            ChainSetup setup
+    ) {
+        if (identityType != AwsCredentialsIdentity.class) {
+            return null;
+        }
+        // The process runs when the resolver is used, not during assembly.
         for (AwsConfigCredentialSource source : profile.credentialSources()) {
             if (source instanceof AwsConfigCredentialSource.CredentialProcess(String commandLine)) {
-                setup.addTerminalResolver(
-                        AwsCredentialCaching.cachingOnly(new Resolver(commandLine), setup.executor()));
-                return;
+                return AwsCredentialCaching.cachingOnly(new Resolver(commandLine), setup.executor());
             }
         }
+        return null;
     }
 
     private record Resolver(String commandLine) implements IdentityResolver<AwsCredentialsIdentity> {

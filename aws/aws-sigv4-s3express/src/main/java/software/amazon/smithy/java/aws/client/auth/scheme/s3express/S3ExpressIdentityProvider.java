@@ -127,4 +127,10 @@ final class S3ExpressIdentityProvider implements IdentityResolver<AwsCredentials
     public void invalidate(AwsCredentialsIdentity rejectedIdentity) {
         cache.invalidateAll(rejectedIdentity);
     }
+
+    @Override
+    public boolean isInvalidationSupported() {
+        // Invalidation evicts the rejected session credentials, so the next resolution creates a new session.
+        return true;
+    }
 }

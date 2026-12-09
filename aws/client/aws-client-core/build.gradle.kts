@@ -16,7 +16,9 @@ dependencies {
 
     testImplementation(project(":client:dynamic-client"))
     testImplementation(project(":aws:client:aws-client-awsjson"))
+    testImplementation(project(":aws:client:aws-client-restjson"))
     testImplementation(project(":client:client-rpcv2-cbor"))
+    testImplementation(project(":client:client-mock-plugin"))
 }
 
 tasks {

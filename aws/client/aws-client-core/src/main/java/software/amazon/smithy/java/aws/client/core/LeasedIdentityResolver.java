@@ -73,6 +73,15 @@ final class LeasedIdentityResolver<I extends Identity> implements IdentityResolv
         }
     }
 
+    @Override
+    public boolean isInvalidationSupported() {
+        IdentityResolver<I> current;
+        synchronized (this) {
+            current = delegate;
+        }
+        return current != null && current.isInvalidationSupported();
+    }
+
     private synchronized IdentityResolver<I> activeDelegate() {
         if (delegate == null) {
             throw new IllegalStateException("Identity resolver has no active client lease");

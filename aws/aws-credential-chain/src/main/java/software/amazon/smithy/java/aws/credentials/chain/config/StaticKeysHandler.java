@@ -53,7 +53,10 @@ public final class StaticKeysHandler implements ChainIdentityProvider {
             return;
         }
         AwsProfile profile = setup.profile();
-        if (profile == null) {
+        // Role configuration in the selected profile, including web identity, is authoritative over its keys.
+        if (profile == null
+                || setup.isDetected(StandardProvider.PROFILE_ASSUME_ROLE)
+                || setup.isDetected(StandardProvider.PROFILE_WEB_IDENTITY)) {
             return;
         }
         for (AwsConfigCredentialSource source : profile.credentialSources()) {
