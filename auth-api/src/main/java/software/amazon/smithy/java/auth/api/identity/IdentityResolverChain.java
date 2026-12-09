@@ -46,4 +46,14 @@ final class IdentityResolverChain<IdentityT extends Identity> implements Identit
             resolver.invalidate(rejectedIdentity);
         }
     }
+
+    @Override
+    public boolean isInvalidationSupported() {
+        for (var resolver : resolvers) {
+            if (resolver.isInvalidationSupported()) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

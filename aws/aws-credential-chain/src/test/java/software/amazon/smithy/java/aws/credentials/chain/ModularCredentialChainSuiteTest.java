@@ -35,6 +35,7 @@ import software.amazon.smithy.java.auth.api.identity.IdentityResult;
 import software.amazon.smithy.java.auth.api.identity.TokenIdentity;
 import software.amazon.smithy.java.aws.auth.api.identity.AwsCredentialsIdentity;
 import software.amazon.smithy.java.aws.config.AwsConfigCredentialSource;
+import software.amazon.smithy.java.aws.config.AwsProfile;
 import software.amazon.smithy.java.aws.config.AwsProfileFile;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.serde.document.Document;
@@ -77,6 +78,39 @@ class ModularCredentialChainSuiteTest {
 
     private static final String SUITE = "modular-credential-chain-tests.json";
     private static final JsonCodec CODEC = JsonCodec.builder().build();
+
+    /** Eligible source-profile slots resolved by their installed provider, with the source type each handles. */
+    private static final Map<StandardProvider, Class<? extends AwsConfigCredentialSource>> PROFILE_SOURCE_SLOTS =
+            Map.of(
+                    StandardProvider.PROFILE_WEB_IDENTITY,
+                    AwsConfigCredentialSource.WebIdentityToken.class,
+                    StandardProvider.PROFILE_SSO_SESSION,
+                    AwsConfigCredentialSource.SsoSession.class,
+                    StandardProvider.PROFILE_LEGACY_SSO,
+                    AwsConfigCredentialSource.LegacySso.class,
+                    StandardProvider.PROFILE_LOGIN,
+                    AwsConfigCredentialSource.LoginSession.class,
+                    StandardProvider.PROFILE_CREDENTIAL_PROCESS,
+                    AwsConfigCredentialSource.CredentialProcess.class);
+
+    /** The simulated response input each profile-source slot returns. */
+    private static final Map<StandardProvider, String> PROFILE_SOURCE_RESPONSE = Map.of(
+            StandardProvider.PROFILE_WEB_IDENTITY,
+            "stsResponse",
+            StandardProvider.PROFILE_SSO_SESSION,
+            "ssoResponse",
+            StandardProvider.PROFILE_LEGACY_SSO,
+            "ssoResponse",
+            StandardProvider.PROFILE_LOGIN,
+            "loginToken",
+            StandardProvider.PROFILE_CREDENTIAL_PROCESS,
+            "processResponse");
+
+    /** Standard slots whose providers can also be requested by name through {@code credential_source}. */
+    private static final Set<StandardProvider> NAMED_SOURCE_SLOTS = Set.of(
+            StandardProvider.ENVIRONMENT,
+            StandardProvider.ECS_CONTAINER,
+            StandardProvider.EC2_INSTANCE_METADATA);
 
     // Cases requiring modules smithy-java does not yet ship (SSO, ECS).
     private static final Set<String> SKIPPED = Set.of("11", "21", "27", "30");
@@ -180,9 +214,10 @@ class ModularCredentialChainSuiteTest {
         List<ChainIdentityProvider> providers = new ArrayList<>();
         List<String> invalidatedProviders = new ArrayList<>();
         List<Identity> invalidatedIdentities = new ArrayList<>();
+        List<String> assumeRoleCalls = new ArrayList<>();
         Set<StandardProvider> installedSlots = installedSlots(input);
         for (StandardProvider slot : installedSlots) {
-            providers.add(standardStub(slot, input, env));
+            providers.add(standardStub(slot, input, env, assumeRoleCalls));
         }
         Document customProviders = input.getMember("customProviders");
         if (customProviders != null) {
@@ -201,6 +236,9 @@ class ModularCredentialChainSuiteTest {
         // Build the setup with injected env + parsed profile (mirrors SharedConfigProvider, which cannot be pointed
         // at inline config in a test). A profile-name override, if present, selects the active profile.
         ChainSetup.Builder setupBuilder = ChainSetup.builder().env(env);
+        if (input.getMember("profileNameOverride") != null) {
+            setupBuilder.profileNameOverride(input.getMember("profileNameOverride").asString());
+        }
         AwsProfileFile profileFile = parseProfileFile(input);
         if (profileFile != null) {
             setupBuilder.profileFile(profileFile);
@@ -211,9 +249,9 @@ class ModularCredentialChainSuiteTest {
             setup.setProfile(profileFile.profile(activeProfileName(input)));
         }
 
-        // Assembly-time hard errors (duplicate name / duplicate slot).
+        // Assembly-time hard errors (duplicate registrations and invalid assume-role source paths).
         if (expected.getMember("assemblyError") != null) {
-            var ex = assertThrows(IllegalStateException.class,
+            var ex = assertThrows(ChainAssemblyException.class,
                     () -> IdentityChain.assemble(identityType, providers, null, setup));
             assertAssemblyError(expected.getMember("assemblyError"), ex);
             return;
@@ -221,6 +259,14 @@ class ModularCredentialChainSuiteTest {
 
         IdentityChain<? extends Identity> chain =
                 IdentityChain.assemble(identityType, providers, null, setup);
+        if (expected.getMember("assembledOrder") != null) {
+            assertEquals(stringList(expected.getMember("assembledOrder")), chain.providerNames(), "assembledOrder");
+        }
+        if (expected.getMember("invalidationSupported") != null) {
+            assertEquals(expected.getMember("invalidationSupported").asBoolean(),
+                    chain.isInvalidationSupported(),
+                    "invalidationSupported");
+        }
 
         Document invalidationIdentity = input.getMember("invalidationIdentity");
         if (invalidationIdentity != null) {
@@ -242,6 +288,8 @@ class ModularCredentialChainSuiteTest {
         context.put(software.amazon.smithy.java.client.core.CallContext.FEATURE_IDS, new LinkedHashSet<>());
         var captured = new ChainResolutionDiagnostics[1];
         context.put(IdentityChain.DIAGNOSTICS, d -> captured[0] = d);
+        var selected = new String[1];
+        context.put(IdentityChain.SELECTED_PROVIDER, name -> selected[0] = name);
 
         // A resolver may throw an unrecoverable exception (e.g. circular source_profile); per the SEP this stops the
         // chain and surfaces as a failure rather than falling through. The suite models that as a resolutionError.
@@ -261,6 +309,12 @@ class ModularCredentialChainSuiteTest {
             assertResolutionError(expected.getMember("resolutionError"), result, captured[0]);
         } else {
             assertResolved(expected, result, context);
+            if (expected.getMember("selectedProvider") != null) {
+                assertEquals(expected.getMember("selectedProvider").asString(), selected[0], "selectedProvider");
+            }
+        }
+        if (expected.getMember("assumeRoleCalls") != null) {
+            assertEquals(stringList(expected.getMember("assumeRoleCalls")), assumeRoleCalls, "assumeRoleCalls");
         }
     }
 
@@ -271,9 +325,83 @@ class ModularCredentialChainSuiteTest {
      * from the case inputs (is the source present? terminal?) and registers a resolver that returns the pre-canned
      * response, without doing any network I/O.
      */
-    private ChainIdentityProvider standardStub(StandardProvider slot, Document input, Function<String, String> env) {
+    private ChainIdentityProvider standardStub(
+            StandardProvider slot,
+            Document input,
+            Function<String, String> env,
+            List<String> assumeRoleCalls
+    ) {
         String name = SLOT_NAME.get(slot);
         Set<CredentialFeatureId> featureIds = featureIds(slot);
+        if (NAMED_SOURCE_SLOTS.contains(slot)) {
+            // Installed Environment, EcsContainer, and Ec2InstanceMetadata providers are also available by canonical
+            // name as assume-role credential sources (runner contract item 1).
+            return new SourceIdentityProvider() {
+                @Override
+                public String name() {
+                    return name;
+                }
+
+                @Override
+                public OrderingConstraint ordering() {
+                    return new OrderingConstraint.Standard(slot);
+                }
+
+                @Override
+                public Set<CredentialFeatureId> featureIds() {
+                    return featureIds;
+                }
+
+                @Override
+                public void setup(Class<? extends Identity> identityType, ChainSetup setup) {
+                    slotSetup(slot, input, env, setup, assumeRoleCalls);
+                }
+
+                @Override
+                public IdentityResolver<?> createResolver(Class<? extends Identity> identityType, ChainSetup setup) {
+                    return namedSourceResolver(slot, input, env);
+                }
+            };
+        }
+        if (PROFILE_SOURCE_SLOTS.containsKey(slot)) {
+            // Installed web identity, SSO, and login providers also resolve a profile referenced as a source_profile.
+            return new ProfileSourceIdentityProvider() {
+                @Override
+                public String name() {
+                    return name;
+                }
+
+                @Override
+                public OrderingConstraint ordering() {
+                    return new OrderingConstraint.Standard(slot);
+                }
+
+                @Override
+                public Set<CredentialFeatureId> featureIds() {
+                    return featureIds;
+                }
+
+                @Override
+                public void setup(Class<? extends Identity> identityType, ChainSetup setup) {
+                    slotSetup(slot, input, env, setup, assumeRoleCalls);
+                }
+
+                @Override
+                public IdentityResolver<?> createProfileResolver(
+                        Class<? extends Identity> identityType,
+                        AwsProfile profile,
+                        ChainSetup setup
+                ) {
+                    var sourceType = PROFILE_SOURCE_SLOTS.get(slot);
+                    for (AwsConfigCredentialSource source : profile.credentialSources()) {
+                        if (sourceType.isInstance(source)) {
+                            return responseResolver(input.getMember(PROFILE_SOURCE_RESPONSE.get(slot)));
+                        }
+                    }
+                    return null;
+                }
+            };
+        }
         return new ChainIdentityProvider() {
             @Override
             public String name() {
@@ -292,13 +420,93 @@ class ModularCredentialChainSuiteTest {
 
             @Override
             public void setup(Class<? extends Identity> identityType, ChainSetup setup) {
-                slotSetup(slot, input, env, setup);
+                slotSetup(slot, input, env, setup, assumeRoleCalls);
+            }
+        };
+    }
+
+    /** A resolver for a named credential source, created independently of top-level chain participation. */
+    private IdentityResolver<
+            ?> namedSourceResolver(StandardProvider slot, Document input, Function<String, String> env) {
+        return switch (slot) {
+            case ENVIRONMENT -> {
+                String ak = env.apply("AWS_ACCESS_KEY_ID");
+                String sk = env.apply("AWS_SECRET_ACCESS_KEY");
+                if (ak == null || sk == null) {
+                    throw new IllegalStateException("credential_source=Environment but AWS_ACCESS_KEY_ID or "
+                            + "AWS_SECRET_ACCESS_KEY is not set");
+                }
+                yield staticResolver(ak, sk, env.apply("AWS_SESSION_TOKEN"), env.apply("AWS_ACCOUNT_ID"));
+            }
+            case ECS_CONTAINER -> responseResolver(input.getMember("httpResponse"));
+            case EC2_INSTANCE_METADATA -> responseResolver(input.getMember("imdsResponse"));
+            default -> throw new IllegalArgumentException("not a named source slot: " + slot);
+        };
+    }
+
+    /**
+     * The assume-role slot: builds and validates the real source path during assembly through
+     * {@link AssumeRoleSourcePath}, with each simulated AssumeRole call returning {@code stsResponse} and recording
+     * its role ARN in call order.
+     */
+    private void assumeRoleSetup(Document input, ChainSetup setup, List<String> assumeRoleCalls) {
+        if (setup.profile() == null) {
+            return;
+        }
+        for (AwsConfigCredentialSource source : setup.profile().credentialSources()) {
+            if (source instanceof AwsConfigCredentialSource.AssumeRole role) {
+                Document stsResponse = input.getMember("stsResponse");
+                var sourceResolver = AssumeRoleSourcePath.sourceFor(role,
+                        setup.profile().name(),
+                        setup,
+                        (nested, nestedSource) -> simulatedAssumeRole(nested,
+                                nestedSource,
+                                stsResponse,
+                                assumeRoleCalls));
+                setup.addTerminalResolver(
+                        simulatedAssumeRole(role, sourceResolver, stsResponse, assumeRoleCalls),
+                        Set.of(new CredentialFeatureId(role.sourceProfile() != null ? "o" : "p"),
+                                new CredentialFeatureId("i")));
+                return;
+            }
+        }
+    }
+
+    /** A simulated AssumeRole call: resolves its source first, then records the call and returns the response. */
+    private IdentityResolver<AwsCredentialsIdentity> simulatedAssumeRole(
+            AwsConfigCredentialSource.AssumeRole role,
+            IdentityResolver<AwsCredentialsIdentity> source,
+            Document stsResponse,
+            List<String> assumeRoleCalls
+    ) {
+        @SuppressWarnings("unchecked")
+        var response = (IdentityResolver<AwsCredentialsIdentity>) responseResolver(stsResponse);
+        return new IdentityResolver<>() {
+            @Override
+            public IdentityResult<AwsCredentialsIdentity> resolveIdentity(Context ctx) {
+                var sourceResult = source.resolveIdentity(ctx);
+                if (sourceResult.identity() == null) {
+                    return sourceResult;
+                }
+                assumeRoleCalls.add(role.roleArn());
+                return response.resolveIdentity(ctx);
+            }
+
+            @Override
+            public Class<AwsCredentialsIdentity> identityType() {
+                return AwsCredentialsIdentity.class;
             }
         };
     }
 
     /** Assembly-time behavior for each standard slot, driven by the case inputs. */
-    private void slotSetup(StandardProvider slot, Document input, Function<String, String> env, ChainSetup setup) {
+    private void slotSetup(
+            StandardProvider slot,
+            Document input,
+            Function<String, String> env,
+            ChainSetup setup,
+            List<String> assumeRoleCalls
+    ) {
         switch (slot) {
             case JAVA_SYSTEM_PROPERTIES -> {
                 // Not exercised by the (portable) suite; register only if the JVM sysprops happen to be set.
@@ -311,6 +519,9 @@ class ModularCredentialChainSuiteTest {
                 }
             }
             case ENVIRONMENT -> {
+                if (setup.profileNameOverride() != null) {
+                    break;
+                }
                 String ak = env.apply("AWS_ACCESS_KEY_ID");
                 String sk = env.apply("AWS_SECRET_ACCESS_KEY");
                 if (ak != null && sk != null) {
@@ -340,21 +551,24 @@ class ModularCredentialChainSuiteTest {
             case SHARED_CONFIG -> {
                 markDetectedProfileSources(setup);
             }
-            case PROFILE_STATIC_KEYS -> profileSlot(setup,
-                    AwsConfigCredentialSource.StaticKeys.class,
-                    src -> staticResolver(src.accessKeyId(), src.secretAccessKey(), null, src.accountId()));
-            case PROFILE_SESSION_KEYS -> profileSlot(setup,
-                    AwsConfigCredentialSource.SessionKeys.class,
-                    src -> staticResolver(src.accessKeyId(),
-                            src.secretAccessKey(),
-                            src.sessionToken(),
-                            src.accountId()));
-            case PROFILE_ASSUME_ROLE -> profileSlot(setup,
-                    AwsConfigCredentialSource.AssumeRole.class,
-                    src -> responseResolver(input.getMember("stsResponse")),
-                    src -> Set.of(
-                            new CredentialFeatureId(src.sourceProfile() != null ? "o" : "p"),
-                            new CredentialFeatureId("i")));
+            case PROFILE_STATIC_KEYS -> {
+                if (!declaresRole(setup)) {
+                    profileSlot(setup,
+                            AwsConfigCredentialSource.StaticKeys.class,
+                            src -> staticResolver(src.accessKeyId(), src.secretAccessKey(), null, src.accountId()));
+                }
+            }
+            case PROFILE_SESSION_KEYS -> {
+                if (!declaresRole(setup)) {
+                    profileSlot(setup,
+                            AwsConfigCredentialSource.SessionKeys.class,
+                            src -> staticResolver(src.accessKeyId(),
+                                    src.secretAccessKey(),
+                                    src.sessionToken(),
+                                    src.accountId()));
+                }
+            }
+            case PROFILE_ASSUME_ROLE -> assumeRoleSetup(input, setup, assumeRoleCalls);
             case PROFILE_WEB_IDENTITY -> profileSlot(setup,
                     AwsConfigCredentialSource.WebIdentityToken.class,
                     src -> responseResolver(input.getMember("stsResponse")));
@@ -371,6 +585,12 @@ class ModularCredentialChainSuiteTest {
                     AwsConfigCredentialSource.LoginSession.class,
                     src -> responseResolver(input.getMember("loginToken")));
         }
+    }
+
+    /** Role configuration in the selected profile, including web identity, is authoritative over its keys. */
+    private static boolean declaresRole(ChainSetup setup) {
+        return setup.isDetected(StandardProvider.PROFILE_ASSUME_ROLE)
+                || setup.isDetected(StandardProvider.PROFILE_WEB_IDENTITY);
     }
 
     /** Register a terminal resolver if the active profile declares the given credential source type. */
@@ -435,6 +655,7 @@ class ModularCredentialChainSuiteTest {
         boolean supportsType = boolOrDefault(custom.getMember("supportsIdentityType"), true);
         boolean present = boolOrDefault(custom.getMember("present"), true);
         boolean terminal = boolOrDefault(custom.getMember("terminal"), true);
+        boolean invalidationSupported = boolOrDefault(custom.getMember("invalidationSupported"), false);
         Document response = custom.getMember("response");
         return new ChainIdentityProvider() {
             @Override
@@ -455,6 +676,7 @@ class ModularCredentialChainSuiteTest {
                 IdentityResolver<?> resolver = recordingResolver(
                         responseResolver(response),
                         name,
+                        invalidationSupported,
                         invalidatedProviders,
                         invalidatedIdentities);
                 if (terminal) {
@@ -490,6 +712,7 @@ class ModularCredentialChainSuiteTest {
     private <I extends Identity> IdentityResolver<I> recordingResolver(
             IdentityResolver<I> delegate,
             String name,
+            boolean invalidationSupported,
             List<String> invalidatedProviders,
             List<Identity> invalidatedIdentities
     ) {
@@ -509,6 +732,11 @@ class ModularCredentialChainSuiteTest {
             public void invalidate(I rejectedIdentity) {
                 invalidatedProviders.add(name);
                 invalidatedIdentities.add(rejectedIdentity);
+            }
+
+            @Override
+            public boolean isInvalidationSupported() {
+                return invalidationSupported;
             }
         };
     }
@@ -627,15 +855,22 @@ class ModularCredentialChainSuiteTest {
         assertNotNull(thrown.getMessage(), "expected a descriptive exception message");
     }
 
-    private void assertAssemblyError(Document expected, IllegalStateException ex) {
+    private void assertAssemblyError(Document expected, ChainAssemblyException ex) {
         String reason = expected.getMember("reason").asString();
-        String message = ex.getMessage().toLowerCase();
-        switch (reason) {
-            case "DuplicateProviderName" -> assertTrue(message.contains("duplicate")
-                    && message.contains("name"), () -> "expected duplicate-name error, got: " + ex.getMessage());
-            case "DuplicateStandardSlot" -> assertTrue(message.contains("same standard slot"),
-                    () -> "expected duplicate-slot error, got: " + ex.getMessage());
+        ChainAssemblyException.Reason want = switch (reason) {
+            case "DuplicateProviderName" -> ChainAssemblyException.Reason.DUPLICATE_PROVIDER_NAME;
+            case "DuplicateStandardSlot" -> ChainAssemblyException.Reason.DUPLICATE_STANDARD_SLOT;
+            case "CircularSourceProfile" -> ChainAssemblyException.Reason.CIRCULAR_SOURCE_PROFILE;
+            case "InvalidSourceProfile" -> ChainAssemblyException.Reason.INVALID_SOURCE_PROFILE;
+            case "MissingSourceProvider" -> ChainAssemblyException.Reason.MISSING_SOURCE_PROVIDER;
             default -> fail("unknown assembly error reason: " + reason);
+        };
+        assertEquals(want, ex.reason(), () -> "assembly error reason; message: " + ex.getMessage());
+        if (expected.getMember("detail") != null) {
+            assertEquals(expected.getMember("detail").asString(), ex.detail(), "assembly error detail");
+        }
+        if (expected.getMember("conflict") != null) {
+            assertEquals(expected.getMember("conflict").asString(), ex.detail(), "assembly error conflict");
         }
     }
 

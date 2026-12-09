@@ -50,6 +50,35 @@ class AwsProfileCredentialSourcesTest {
     }
 
     @Test
+    void roleWithTokenFileIsWebIdentityEvenWithSourceProfile() {
+        AwsProfile p = profileFromContent("""
+                [default]
+                role_arn = arn:aws:iam::123:role/X
+                source_profile = base
+                web_identity_token_file = /token
+                aws_access_key_id = AK
+                aws_secret_access_key = SK
+                """);
+        // A role_arn with web_identity_token_file is web identity; assume role does not apply to the profile.
+        List<AwsConfigCredentialSource> sources = p.credentialSources();
+        assertEquals(2, sources.size());
+        assertInstanceOf(AwsConfigCredentialSource.WebIdentityToken.class, sources.get(0));
+        assertInstanceOf(AwsConfigCredentialSource.StaticKeys.class, sources.get(1));
+    }
+
+    @Test
+    void roleWithOnlyTokenFileIsWebIdentityOnly() {
+        AwsProfile p = profileFromContent("""
+                [default]
+                role_arn = arn:aws:iam::123:role/X
+                web_identity_token_file = /token
+                """);
+        List<AwsConfigCredentialSource> sources = p.credentialSources();
+        assertEquals(1, sources.size());
+        assertInstanceOf(AwsConfigCredentialSource.WebIdentityToken.class, sources.get(0));
+    }
+
+    @Test
     void roleArnIsFirstButStaticKeysAlsoReturned() {
         AwsProfile p = profileFromContent("""
                 [default]

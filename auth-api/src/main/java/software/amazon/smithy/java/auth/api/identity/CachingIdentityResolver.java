@@ -179,6 +179,14 @@ public final class CachingIdentityResolver<I extends Identity> implements Identi
         }
     }
 
+    /**
+     * Returns {@code true}: invalidating the cached identity makes the next resolution refresh it from the delegate.
+     */
+    @Override
+    public boolean isInvalidationSupported() {
+        return true;
+    }
+
     @Override
     public void close() {
         lock.lock();

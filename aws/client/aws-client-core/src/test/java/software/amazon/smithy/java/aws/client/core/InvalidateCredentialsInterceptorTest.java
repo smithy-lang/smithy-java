@@ -11,6 +11,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.smithy.java.auth.api.SignResult;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.auth.api.identity.IdentityResolver;
@@ -31,75 +33,74 @@ class InvalidateCredentialsInterceptorTest {
 
     private static final AwsCredentialsIdentity IDENTITY = AwsCredentialsIdentity.create("AK", "SK");
 
-    @Test
-    void invalidatesOnExpiredToken() {
-        var counter = new CountingResolver();
-        var interceptor = InvalidateCredentialsInterceptor.INSTANCE;
-
-        interceptor.invalidate(context(counter, IDENTITY), credentialError("ExpiredToken"));
-        assertEquals(1, counter.invalidateCount.get());
-        assertSame(IDENTITY, counter.invalidatedIdentity);
-    }
-
-    @Test
-    void invalidatesOnInvalidToken() {
-        var counter = new CountingResolver();
-        var interceptor = InvalidateCredentialsInterceptor.INSTANCE;
-
-        interceptor.invalidate(context(counter, IDENTITY), credentialError("InvalidToken"));
-        assertEquals(1, counter.invalidateCount.get());
-    }
-
-    @Test
-    void invalidatesUnmodeledResponseErrorCode() {
+    @ParameterizedTest
+    @ValueSource(strings = {"ExpiredToken", "ExpiredTokenException"})
+    void invalidatesAndRetriesUnmodeledExpiredCredentialErrors(String code) {
         var counter = new CountingResolver();
         var context = context(counter, IDENTITY);
-        context.put(CallContext.RESPONSE_ERROR_CODE, "ExpiredToken");
+        context.put(CallContext.RESPONSE_ERROR_CODE, code);
+        var error = new CallException("expired credentials");
+        error.isRetrySafe(RetrySafety.NO);
 
-        InvalidateCredentialsInterceptor.INSTANCE.invalidate(context, new CallException("unmodeled error"));
+        InvalidateCredentialsInterceptor.INSTANCE.invalidate(context, error);
 
         assertEquals(1, counter.invalidateCount.get());
         assertSame(IDENTITY, counter.invalidatedIdentity);
+        assertEquals(RetrySafety.YES, error.isRetrySafe());
     }
 
-    @Test
-    void doesNotInvalidateOnOtherModeledError() {
+    @ParameterizedTest
+    @ValueSource(strings = {"ExpiredToken", "ExpiredTokenException"})
+    void doesNotInvalidateModeledExpiredCredentialErrors(String code) {
         var counter = new CountingResolver();
-        var interceptor = InvalidateCredentialsInterceptor.INSTANCE;
+        var context = context(counter, IDENTITY);
+        context.put(CallContext.RESPONSE_ERROR_CODE, code);
 
-        interceptor.invalidate(context(counter, IDENTITY), credentialError("AccessDenied"));
+        InvalidateCredentialsInterceptor.INSTANCE.invalidate(context, modeledError(code));
+
         assertEquals(0, counter.invalidateCount.get());
     }
 
-    @Test
-    void doesNotInvalidateOnNonModeledError() {
+    @ParameterizedTest
+    @ValueSource(strings = {"InvalidToken", "AccessDenied", "UnrecognizedClientException"})
+    void doesNotInvalidateOrRetryOtherErrorCodes(String code) {
         var counter = new CountingResolver();
-        var interceptor = InvalidateCredentialsInterceptor.INSTANCE;
+        var context = context(counter, IDENTITY);
+        context.put(CallContext.RESPONSE_ERROR_CODE, code);
+        var error = new CallException("other error");
+        error.isRetrySafe(RetrySafety.NO);
 
-        interceptor.invalidate(context(counter, IDENTITY), new RuntimeException("network error"));
+        InvalidateCredentialsInterceptor.INSTANCE.invalidate(context, error);
+
+        assertEquals(0, counter.invalidateCount.get());
+        assertEquals(RetrySafety.NO, error.isRetrySafe());
+    }
+
+    @Test
+    void doesNotInvalidateOnNonCallError() {
+        var counter = new CountingResolver();
+
+        InvalidateCredentialsInterceptor.INSTANCE.invalidate(context(counter, IDENTITY),
+                new RuntimeException("network error"));
+
         assertEquals(0, counter.invalidateCount.get());
     }
 
     @Test
     void doesNotInvalidateOnNull() {
         var counter = new CountingResolver();
-        var interceptor = InvalidateCredentialsInterceptor.INSTANCE;
 
-        interceptor.invalidate(context(counter, IDENTITY), null);
+        InvalidateCredentialsInterceptor.INSTANCE.invalidate(context(counter, IDENTITY), null);
+
         assertEquals(0, counter.invalidateCount.get());
     }
 
     @Test
-    void doesNotInvalidateWithoutAttemptContext() {
-        InvalidateCredentialsInterceptor.INSTANCE.invalidate(Context.empty(), credentialError("ExpiredToken"));
-    }
-
-    @Test
-    void credentialErrorsAreMarkedNonRetryableWithoutAttemptContext() {
+    void doesNotRetryWithoutAttemptContext() {
         var context = Context.create();
         context.put(CallContext.RESPONSE_ERROR_CODE, "ExpiredToken");
         var error = new CallException("expired credentials");
-        error.isRetrySafe(RetrySafety.YES);
+        error.isRetrySafe(RetrySafety.NO);
 
         InvalidateCredentialsInterceptor.INSTANCE.invalidate(context, error);
 
@@ -113,7 +114,9 @@ class InvalidateCredentialsInterceptorTest {
         context.put(CallContext.IDENTITY, new Identity() {});
         context.put(CallContext.IDENTITY_RESOLVER, counter);
 
-        InvalidateCredentialsInterceptor.INSTANCE.invalidate(context, credentialError("ExpiredToken"));
+        context.put(CallContext.RESPONSE_ERROR_CODE, "ExpiredToken");
+
+        InvalidateCredentialsInterceptor.INSTANCE.invalidate(context, new CallException("expired credentials"));
 
         assertEquals(0, counter.invalidateCount.get());
     }
@@ -144,7 +147,7 @@ class InvalidateCredentialsInterceptorTest {
         return context;
     }
 
-    private static RuntimeException credentialError(String errorName) {
+    private static RuntimeException modeledError(String errorName) {
         Schema schema = Schema.createString(ShapeId.from("com.example#" + errorName));
         return new ModeledException(schema, errorName + " error") {
             @Override

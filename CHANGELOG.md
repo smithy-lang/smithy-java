@@ -1,5 +1,44 @@
 # Change Log
 
+## Unreleased
+
+### Features
+
+* Added named credential sources (`SourceIdentityProvider`),
+  `IdentityChain.createForProfile` for selecting a profile explicitly,
+  `ChainAssemblyException`, and `IdentityResolver.isInvalidationSupported()`
+  to the modular credential chain.
+  ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+
+### Bug Fixes
+
+* Fixed the modular credential chain to use a profile's `role_arn` instead
+  of the same profile's static or session keys. A `role_arn` with
+  `web_identity_token_file` now uses web identity. If STS isn't installed,
+  the chain now reports the missing `aws-credentials-sts` module instead
+  of signing with the keys.
+  ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+* Fixed invalid assume-role source paths (cycles, missing source profiles,
+  and self-references without keys) to fail when the client is built
+  instead of on the first request. They now throw
+  `ChainAssemblyException`, which extends `IllegalStateException`.
+  ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+* Fixed assume-role `source_profile` references to profiles that use
+  `credential_process`, which previously failed.
+  ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+* Fixed expired-credential handling to follow the Credential Refresh and
+  Retry SEPs. An `ExpiredToken` or `ExpiredTokenException` error that the
+  operation doesn't model now invalidates the credentials and retries the
+  request with refreshed ones. Previously the request was never retried.
+  Modeled errors with these codes, and `InvalidToken` errors, no longer
+  trigger invalidation.
+  ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+* Removed the `aws-credentials-imds` dependency from
+  `aws-credentials-sts`. Applications that rely on EC2 instance metadata
+  credentials, including `credential_source = Ec2InstanceMetadata`, must
+  now depend on `aws-credentials-imds` directly.
+  ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
 > All client modules are considered stable.  Some modules, including

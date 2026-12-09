@@ -10,6 +10,8 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.Executors;
@@ -53,6 +55,13 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
      */
     public static final Context.Key<Consumer<ChainResolutionDiagnostics>> DIAGNOSTICS =
             Context.key("Credential chain resolution diagnostics sink");
+
+    /**
+     * Optional debugging hook. Register a {@link Consumer} of {@link String} under this key on the request
+     * {@link Context} to observe the {@link ChainIdentityProvider#name()} of the provider whose resolver produced the
+     * identity when resolution succeeds.
+     */
+    static final Context.Key<Consumer<String>> SELECTED_PROVIDER = Context.key("selected-identity-provider");
 
     private static final InternalLogger LOGGER = InternalLogger.getLogger(IdentityChain.class);
 
@@ -105,7 +114,30 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
             AwsProfileFile profileFile,
             String regionOverride
     ) {
-        return create(identityType, defaultExecutor(), profileFile, regionOverride);
+        return discoverAndAssemble(identityType, defaultExecutor(), profileFile, null, regionOverride);
+    }
+
+    /**
+     * Create an identity chain using an explicitly selected profile.
+     *
+     * <p>An explicit profile suppresses top-level environment credentials. Environment remains available to
+     * profile providers through {@code credential_source=Environment}. This differs from selecting a profile with
+     * {@code AWS_PROFILE}, which preserves normal environment-first precedence.
+     *
+     * @param identityType Identity type to resolve.
+     * @param profileFile Already-parsed profile file to use, or {@code null} to load from the default locations.
+     * @param profileName Explicit profile name.
+     * @param regionOverride Region for service-calling providers, or {@code null}.
+     * @return the assembled credential chain.
+     */
+    public static <I extends Identity> IdentityChain<I> createForProfile(
+            Class<I> identityType,
+            AwsProfileFile profileFile,
+            String profileName,
+            String regionOverride
+    ) {
+        Objects.requireNonNull(profileName, "profileName");
+        return createForProfile(identityType, defaultExecutor(), profileFile, profileName, regionOverride);
     }
 
     private static ScheduledExecutorService defaultExecutor() {
@@ -155,6 +187,37 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
             AwsProfileFile profileFile,
             String regionOverride
     ) {
+        return discoverAndAssemble(identityType, ex, profileFile, null, regionOverride);
+    }
+
+    /**
+     * Create an identity chain using a caller-supplied executor and explicitly selected profile.
+     *
+     * @param identityType Identity type to resolve.
+     * @param ex Executor owned by the returned chain.
+     * @param profileFile Already-parsed profile file, or {@code null}.
+     * @param profileName Explicit profile name.
+     * @param regionOverride Region for service-calling providers, or {@code null}.
+     * @return the assembled credential chain.
+     */
+    public static <I extends Identity> IdentityChain<I> createForProfile(
+            Class<I> identityType,
+            ScheduledExecutorService ex,
+            AwsProfileFile profileFile,
+            String profileName,
+            String regionOverride
+    ) {
+        Objects.requireNonNull(profileName, "profileName");
+        return discoverAndAssemble(identityType, ex, profileFile, profileName, regionOverride);
+    }
+
+    private static <I extends Identity> IdentityChain<I> discoverAndAssemble(
+            Class<I> identityType,
+            ScheduledExecutorService ex,
+            AwsProfileFile profileFile,
+            String profileNameOverride,
+            String regionOverride
+    ) {
         List<ChainIdentityProvider> registrations;
         ChainSetup setup;
         try {
@@ -165,6 +228,7 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
             setup = ChainSetup.builder()
                     .executor(ex)
                     .profileFile(profileFile)
+                    .profileNameOverride(profileNameOverride)
                     .regionOverride(regionOverride)
                     .build();
         } catch (RuntimeException | Error failure) {
@@ -196,11 +260,13 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
             // Check for duplicate names.
             Set<String> seenNames = new HashSet<>();
             for (ChainIdentityProvider r : registrations) {
-                if (!seenNames.add(r.name())) {
-                    throw new IllegalStateException(
+                if (!seenNames.add(r.name().toLowerCase(Locale.ROOT))) {
+                    throw new ChainAssemblyException(ChainAssemblyException.Reason.DUPLICATE_PROVIDER_NAME,
+                            r.name(),
                             "Duplicate credential provider registration name: '" + r.name() + "'");
                 }
             }
+            setup.setProviders(registrations);
 
             // Sort providers by ordering constraint (enum order for Standard, relative for Before/After).
             List<ChainIdentityProvider> sorted = sortByOrdering(registrations);
@@ -264,8 +330,10 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
         for (ChainIdentityProvider p : providers) {
             if (p.ordering() instanceof OrderingConstraint.Standard(StandardProvider slot)) {
                 if (standards[slot.ordinal()] != null) {
-                    throw new IllegalStateException("Two providers claim the same standard slot '"
-                            + slot + "': check provider '" + p.name() + "'");
+                    throw new ChainAssemblyException(ChainAssemblyException.Reason.DUPLICATE_STANDARD_SLOT,
+                            slot.name(),
+                            "Two providers claim the same standard slot '"
+                                    + slot + "': check provider '" + p.name() + "'");
                 }
                 standards[slot.ordinal()] = p;
             }
@@ -330,9 +398,10 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
                             + "aws-credentials-* module is on the classpath." + detectedButMissingHints());
         }
 
-        // Track the ordered names of everything tried, and defer string-ing the errors into a message.
-        List<String> providersTried = new ArrayList<>(resolvers.size());
-        List<Object> errors = new ArrayList<>();
+        // Track the ordered names of everything tried, and defer string-ing the errors into a message. The lists
+        // are created on the first failure so that a request whose first resolver succeeds allocates nothing here.
+        List<String> providersTried = null;
+        List<Object> errors = null;
 
         for (var nr : resolvers) {
             var result = nr.resolver().resolveIdentity(requestProperties);
@@ -343,7 +412,15 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
                         ids.addAll(nr.featureIds());
                     }
                 }
+                var selected = requestProperties.get(SELECTED_PROVIDER);
+                if (selected != null) {
+                    selected.accept(nr.name());
+                }
                 return (IdentityResult<I>) result;
+            }
+            if (providersTried == null) {
+                providersTried = new ArrayList<>(resolvers.size());
+                errors = new ArrayList<>(resolvers.size() * 2);
             }
             providersTried.add(nr.name());
             errors.add(nr.name());
@@ -437,6 +514,23 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
         for (var nr : resolvers) {
             invalidateResolver(nr.resolver(), rejectedIdentity);
         }
+    }
+
+    /**
+     * Returns {@code true} when any child resolver supports invalidation.
+     *
+     * <p>The chain runs its children again for each request and does not track which child produced a given identity,
+     * so it answers for all of them, matching how {@link #invalidate(Identity)} propagates. It can over-report but
+     * never under-reports.
+     */
+    @Override
+    public boolean isInvalidationSupported() {
+        for (var nr : resolvers) {
+            if (nr.resolver().isInvalidationSupported()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static <R extends Identity> void invalidateResolver(

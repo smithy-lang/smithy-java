@@ -17,15 +17,19 @@ import software.amazon.smithy.java.core.error.ModeledException;
 import software.amazon.smithy.java.retries.api.RetrySafety;
 
 /**
- * Interceptor that notifies the request identity resolver when a service returns an expired- or
- * invalid-credential error.
+ * Interceptor that invalidates the request's identity when a service rejects its credentials, and marks the request
+ * retryable so the next attempt resolves refreshed credentials.
+ *
+ * <p>Per the Credential Refresh Behavior SEP and the Retry SEP, the trigger is an {@code ExpiredToken} or
+ * {@code ExpiredTokenException} error code that the operation does not model. A modeled error, including one declared
+ * at the service level, never triggers invalidation, because those operations use the code for failures unrelated to
+ * the signing credentials. Identity is resolved again on every attempt, so the retry picks up refreshed credentials.
  */
 final class InvalidateCredentialsInterceptor implements ClientInterceptor {
 
     static final InvalidateCredentialsInterceptor INSTANCE = new InvalidateCredentialsInterceptor();
 
-    // Well-known error names. Ideally the wire would have a signal so we do not need this.
-    private static final Set<String> EXPIRED_NAMES = Set.of("ExpiredToken", "InvalidToken");
+    private static final Set<String> EXPIRED_CODES = Set.of("ExpiredToken", "ExpiredTokenException");
 
     private InvalidateCredentialsInterceptor() {}
 
@@ -39,16 +43,16 @@ final class InvalidateCredentialsInterceptor implements ClientInterceptor {
             return;
         }
 
-        if (error instanceof CallException callException) {
-            callException.isRetrySafe(RetrySafety.NO);
-        }
-
         var identity = context.get(CallContext.IDENTITY);
         var resolver = context.get(CallContext.IDENTITY_RESOLVER);
         if (identity == null || resolver == null || !resolver.identityType().isInstance(identity)) {
             return;
         }
         invalidate(resolver, identity);
+
+        if (error instanceof CallException callException) {
+            callException.isRetrySafe(RetrySafety.YES);
+        }
     }
 
     private static <I extends Identity> void invalidate(IdentityResolver<I> resolver, Identity rejectedIdentity) {
@@ -56,14 +60,10 @@ final class InvalidateCredentialsInterceptor implements ClientInterceptor {
     }
 
     private static boolean shouldInvalidate(Context context, RuntimeException error) {
+        if (error == null || error instanceof ModeledException) {
+            return false;
+        }
         String errorCode = context.get(CallContext.RESPONSE_ERROR_CODE);
-        if (errorCode != null && EXPIRED_NAMES.contains(errorCode)) {
-            return true;
-        }
-        if (error instanceof ModeledException me) {
-            var name = me.schema().id().getName();
-            return EXPIRED_NAMES.contains(name);
-        }
-        return false;
+        return errorCode != null && EXPIRED_CODES.contains(errorCode);
     }
 }

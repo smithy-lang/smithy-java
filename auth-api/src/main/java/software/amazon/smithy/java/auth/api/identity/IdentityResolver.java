@@ -47,6 +47,23 @@ public interface IdentityResolver<IdentityT extends Identity> {
     default void invalidate(IdentityT rejectedIdentity) {}
 
     /**
+     * Returns whether {@link #invalidate(Identity)} can cause a later resolution to return a different identity.
+     *
+     * <p>Callers use this to decide whether retrying a request rejected for expired credentials can succeed. The
+     * answer describes the resolver, not its current identity: for example, it does not depend on whether the cached
+     * identity has an expiration.
+     *
+     * <p>The default returns {@code false}. Resolvers that return a fixed or snapshotted identity keep the default.
+     * A resolver that implements {@link #invalidate(Identity)} to refresh its identity should override this to
+     * return {@code true}.
+     *
+     * @return {@code true} if invalidation can produce a different identity.
+     */
+    default boolean isInvalidationSupported() {
+        return false;
+    }
+
+    /**
      * Combines multiple identity resolvers with the same identity type into a single resolver.
      *
      * @param resolvers Resolvers to combine.
