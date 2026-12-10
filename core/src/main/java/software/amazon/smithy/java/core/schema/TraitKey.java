@@ -5,10 +5,15 @@
 
 package software.amazon.smithy.java.core.schema;
 
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.traits.CorsTrait;
 import software.amazon.smithy.model.traits.DefaultTrait;
 import software.amazon.smithy.model.traits.DocumentationTrait;
+import software.amazon.smithy.model.traits.DynamicTrait;
 import software.amazon.smithy.model.traits.EndpointTrait;
 import software.amazon.smithy.model.traits.EnumTrait;
 import software.amazon.smithy.model.traits.ErrorTrait;
@@ -50,6 +55,10 @@ import software.amazon.smithy.model.traits.XmlNamespaceTrait;
 /**
  * Identity-based access to a specific trait used with methods like {@link Schema#getTrait}.
  *
+ * <p>Keys are normally created from a trait class using {@link #get(Class)}. A key can also be created from a
+ * trait's shape ID using {@link #get(ShapeId)}, which finds any trait with that shape ID and returns it as a
+ * {@link DynamicTrait}, whether or not the trait has a Java class.
+ *
  * @param <T> Trait to access with the key.
  */
 public final class TraitKey<T extends Trait> {
@@ -59,9 +68,10 @@ public final class TraitKey<T extends Trait> {
         @Override
         @SuppressWarnings("unchecked")
         protected TraitKey<?> computeValue(Class<?> clazz) {
-            return new TraitKey<>((Class<Trait>) clazz, COUNTER.getAndIncrement());
+            return new TraitKey<>((Class<Trait>) clazz, COUNTER.getAndIncrement(), null);
         }
     };
+    private static final ConcurrentMap<ShapeId, TraitKey<DynamicTrait>> ID_POOL = new ConcurrentHashMap<>();
 
     // Provide static instance variables for commonly used traits throughout smithy-java.
     // Note that TraitKeys can be accessed at any time through TraitKey#get; these are just pre-defined.
@@ -112,6 +122,8 @@ public final class TraitKey<T extends Trait> {
     public static final TraitKey<UnitTypeTrait> UNIT_TYPE_TRAIT = TraitKey.get(UnitTypeTrait.class);
 
     private final Class<T> traitClass;
+    // The shape ID of keys created with get(ShapeId), or null for keys created from a class.
+    final ShapeId traitId;
     final int id;
 
     /**
@@ -126,9 +138,50 @@ public final class TraitKey<T extends Trait> {
         return (TraitKey<T>) KEY_POOL.get(traitClass);
     }
 
-    private TraitKey(Class<T> traitClass, int id) {
+    /**
+     * Gets the key for a trait by its shape ID, for use with methods like {@link Schema#getTrait}.
+     *
+     * <p>A key created from a shape ID finds any trait with that shape ID and returns it as a {@link DynamicTrait}.
+     * This works the same whether or not the trait has a Java class on the classpath, so code that reads a trait
+     * by shape ID keeps working if a Java class for the trait is added later (for example, by a new dependency).
+     * When the trait has a Java class, a new {@code DynamicTrait} that holds the trait's shape ID and
+     * {@link Trait#toNode() node value} is returned on each lookup.
+     *
+     * <p>Prefer {@link #get(Class)} for traits that have a Java class: lookups are faster and return the typed
+     * trait. Use this method for traits that may have no Java class, such as custom traits in a model loaded at
+     * runtime.
+     *
+     * <p>Keys are pooled: calling this method more than once with the same shape ID returns the same key. Creating
+     * a key for a new shape ID allocates, so store the key and reuse it rather than calling this method on every
+     * lookup.
+     *
+     * @param traitId Shape ID of the trait to get the key of.
+     * @return the key for the trait.
+     */
+    public static TraitKey<DynamicTrait> get(ShapeId traitId) {
+        Objects.requireNonNull(traitId, "traitId");
+        var key = ID_POOL.get(traitId);
+        return key != null ? key : ID_POOL.computeIfAbsent(traitId, TraitKey::createIdKey);
+    }
+
+    /**
+     * Gets the existing key for a shape ID without creating one.
+     *
+     * @param traitId Shape ID of the trait.
+     * @return the key, or null if no key was created for the shape ID.
+     */
+    static TraitKey<DynamicTrait> getIfPresent(ShapeId traitId) {
+        return ID_POOL.get(traitId);
+    }
+
+    private static TraitKey<DynamicTrait> createIdKey(ShapeId traitId) {
+        return new TraitKey<>(DynamicTrait.class, COUNTER.getAndIncrement(), traitId);
+    }
+
+    private TraitKey(Class<T> traitClass, int id, ShapeId traitId) {
         this.traitClass = traitClass;
         this.id = id;
+        this.traitId = traitId;
     }
 
     /**
@@ -138,5 +191,10 @@ public final class TraitKey<T extends Trait> {
      */
     public Class<T> traitClass() {
         return traitClass;
+    }
+
+    @Override
+    public String toString() {
+        return traitId != null ? traitId.toString() : traitClass.getName();
     }
 }
