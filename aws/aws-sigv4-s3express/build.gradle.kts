@@ -18,5 +18,10 @@ dependencies {
     api(project(":http:http-api"))
     implementation(project(":aws:aws-config"))
     implementation(project(":logging"))
+    implementation(project(":rulesengine"))
     implementation(libs.smithy.aws.traits)
+
+    testImplementation(project(":client:dynamic-client"))
+    testImplementation(project(":aws:client:aws-client-restjson"))
+    testImplementation(project(":client:client-mock-plugin"))
 }
