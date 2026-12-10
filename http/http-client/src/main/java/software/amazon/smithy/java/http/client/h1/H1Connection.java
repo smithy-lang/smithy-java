@@ -92,6 +92,11 @@ public final class H1Connection implements HttpConnection {
         } catch (IOException e) {
             releaseExchange();
             throw e;
+        } catch (IllegalArgumentException e) {
+            // init throws IllegalArgumentException only from request validation (framing and method), which runs
+            // before the first byte is buffered, so the connection is still clean and can be reused.
+            releaseExchange();
+            throw e;
         }
     }
 

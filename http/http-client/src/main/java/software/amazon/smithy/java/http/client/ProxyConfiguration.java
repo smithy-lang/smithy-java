@@ -81,6 +81,29 @@ public record ProxyConfiguration(SmithyUri proxyUri, ProxyType type, HttpCredent
     }
 
     /**
+     * Returns a string form of the configuration that never includes secrets.
+     *
+     * <p>The proxy URI is printed as scheme, host and port only, so any userInfo is left out. The
+     * credentials are printed by type only, and their own {@code toString} is never called.
+     */
+    @Override
+    public String toString() {
+        String host = hostname();
+        if (host != null && host.indexOf(':') >= 0) {
+            host = "[" + host + "]";
+        }
+        String creds;
+        if (credentials == null) {
+            creds = "null";
+        } else {
+            String name = credentials.getClass().getSimpleName();
+            creds = (name.isEmpty() ? "HttpCredentials" : name) + "[REDACTED]";
+        }
+        return "ProxyConfiguration[proxyUri=" + proxyUri.getScheme() + "://" + host + ":" + port()
+                + ", type=" + type + ", credentials=" + creds + "]";
+    }
+
+    /**
      * Proxy protocol type.
      */
     public enum ProxyType {

@@ -40,10 +40,12 @@ import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.smithy.java.core.TestHelper;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
 import software.amazon.smithy.java.core.serde.document.Document;
+import software.amazon.smithy.java.core.serde.event.EventStream;
 import software.amazon.smithy.java.core.testmodels.Person;
 import software.amazon.smithy.java.core.testmodels.PojoWithValidatedCollection;
 import software.amazon.smithy.java.core.testmodels.UnvalidatedPojo;
 import software.amazon.smithy.java.core.testmodels.ValidatedPojo;
+import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.model.node.Node;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.shapes.ShapeType;
@@ -53,6 +55,7 @@ import software.amazon.smithy.model.traits.PatternTrait;
 import software.amazon.smithy.model.traits.RangeTrait;
 import software.amazon.smithy.model.traits.RequiredTrait;
 import software.amazon.smithy.model.traits.SparseTrait;
+import software.amazon.smithy.model.traits.StreamingTrait;
 import software.amazon.smithy.model.traits.Trait;
 import software.amazon.smithy.model.traits.UniqueItemsTrait;
 
@@ -215,6 +218,48 @@ public class ValidatorTest {
         assertThat(errors, empty());
     }
 
+    @ParameterizedTest
+    @MethodSource("pathResizeCases")
+    public void resizesPathArrayUpToMaxDepth(int maxDepth, int nesting, boolean expectDepthFailure) {
+        var schemas = createListSchemas(nesting);
+        Validator validator = Validator.builder().maxDepth(maxDepth).build();
+
+        var errors = validator.validate(s -> writeNestedLists(s, schemas, 0));
+
+        if (expectDepthFailure) {
+            assertThat(errors, hasSize(1));
+            assertThat(errors.get(0), instanceOf(ValidationError.DepthValidationFailure.class));
+            assertThat(errors.get(0).path(), equalTo("/0".repeat(maxDepth)));
+        } else {
+            assertThat(errors, empty());
+        }
+    }
+
+    static List<Arguments> pathResizeCases() {
+        List<Arguments> cases = new ArrayList<>();
+        // Specific regression cases: just past maxDepth / 2, exactly maxDepth, and maxDepth + 1.
+        cases.add(Arguments.of(100, 59, false));
+        cases.add(Arguments.of(100, 100, false));
+        cases.add(Arguments.of(100, 101, true));
+        cases.add(Arguments.of(10, 6, false));
+        cases.add(Arguments.of(10, 10, false));
+        cases.add(Arguments.of(10, 11, true));
+        // Sweep a range of max depths to exercise every resize sequence.
+        for (int maxDepth = 1; maxDepth <= 64; maxDepth++) {
+            cases.add(Arguments.of(maxDepth, maxDepth, false));
+            cases.add(Arguments.of(maxDepth, maxDepth + 1, true));
+        }
+        return cases;
+    }
+
+    private static void writeNestedLists(ShapeSerializer serializer, List<Schema> schemas, int index) {
+        if (index == schemas.size()) {
+            serializer.writeString(PreludeSchemas.STRING, "Hi");
+        } else {
+            serializer.writeList(schemas.get(index), null, 1, (v, s) -> writeNestedLists(s, schemas, index + 1));
+        }
+    }
+
     @Test
     public void validatesStringPattern() {
         Validator validator = Validator.builder().build();
@@ -275,6 +320,44 @@ public class ValidatorTest {
         assertThat(errors, hasSize(1));
         assertThat(errors.get(0).path(), equalTo("/"));
         assertThat(errors.get(0).message(), equalTo("Value missing required member: a"));
+    }
+
+    @Test
+    public void requiredStreamingMembersArePresentWhenSet() {
+        Schema payload = Schema.createBlob(ShapeId.from("smithy.example#Payload"), new StreamingTrait());
+        Schema events = Schema.unionBuilder(ShapeId.from("smithy.example#Events"), new StreamingTrait())
+                .putMember("a", PreludeSchemas.STRING)
+                .build();
+        Schema struct = Schema.structureBuilder(ShapeId.from("smithy.example#Foo"))
+                .putMember("body", payload, new RequiredTrait())
+                .putMember("events", events, new RequiredTrait())
+                .build();
+
+        Validator validator = Validator.builder().build();
+        var errors = validator.validate(encoder -> {
+            encoder.writeStruct(struct, TestHelper.create(struct, (schema, serializer) -> {
+                serializer.writeDataStream(schema.member("body"), DataStream.ofString("data"));
+                serializer.writeEventStream(schema.member("events"), EventStream.newWriter());
+            }));
+        });
+
+        assertThat(errors, empty());
+    }
+
+    @Test
+    public void requiredStreamingMembersAreMissingWhenNotSet() {
+        Schema payload = Schema.createBlob(ShapeId.from("smithy.example#Payload"), new StreamingTrait());
+        Schema struct = Schema.structureBuilder(ShapeId.from("smithy.example#Foo"))
+                .putMember("body", payload, new RequiredTrait())
+                .build();
+
+        Validator validator = Validator.builder().build();
+        var errors = validator.validate(encoder -> {
+            encoder.writeStruct(struct, TestHelper.create(struct, (schema, serializer) -> {}));
+        });
+
+        assertThat(errors, hasSize(1));
+        assertThat(errors.get(0).message(), equalTo("Value missing required member: body"));
     }
 
     // Enum and intEnum validation

@@ -20,8 +20,10 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import software.amazon.smithy.java.codecs.commons.CompactStringAccess;
 import software.amazon.smithy.java.codecs.commons.NumberCodec;
 import software.amazon.smithy.java.core.schema.Schema;
+import software.amazon.smithy.java.core.serde.BigNumbers;
 import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.ShapeDeserializer;
+import software.amazon.smithy.java.core.serde.SpecificShapeDeserializer;
 import software.amazon.smithy.java.core.serde.TimestampFormatter;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.json.JsonDocuments;
@@ -48,6 +50,8 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
     private int generatedFieldStart;
     private int generatedFieldEnd;
     private String generatedFieldName;
+
+    private VariantDeserializer variantDeserializer;
 
     // Mutable result fields, avoids allocating arrays on every parse call.
     // Safe because the deserializer is single-threaded (one instance per operation).
@@ -381,7 +385,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
             }
             String s = readStringValue();
             try {
-                return new BigInteger(s);
+                return BigNumbers.parseBigInteger(s);
             } catch (NumberFormatException e) {
                 throw new SerializationException("Invalid BigInteger value: " + s, e);
             }
@@ -392,11 +396,12 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
         }
         int start = pos;
         pos = JsonReadUtils.findNumberEnd(buf, pos, end);
-        String numStr = new String(buf, start, pos - start, StandardCharsets.US_ASCII);
         try {
-            return new BigInteger(numStr);
+            return BigNumbers.parseBigInteger(buf, start, pos - start);
         } catch (NumberFormatException e) {
-            throw new SerializationException("Invalid BigInteger value: " + numStr, e);
+            throw new SerializationException(
+                    "Invalid BigInteger value: " + new String(buf, start, pos - start, StandardCharsets.US_ASCII),
+                    e);
         }
     }
 
@@ -410,7 +415,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
             }
             String s = readStringValue();
             try {
-                return new BigDecimal(s);
+                return BigNumbers.parseBigDecimal(s);
             } catch (NumberFormatException e) {
                 throw new SerializationException("Invalid BigDecimal value: " + s, e);
             }
@@ -421,11 +426,12 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
         }
         int start = pos;
         pos = JsonReadUtils.findNumberEnd(buf, pos, end);
-        String numStr = new String(buf, start, pos - start, StandardCharsets.US_ASCII);
         try {
-            return new BigDecimal(numStr);
+            return BigNumbers.parseBigDecimal(buf, start, pos - start);
         } catch (NumberFormatException e) {
-            throw new SerializationException("Invalid BigDecimal value: " + numStr, e);
+            throw new SerializationException(
+                    "Invalid BigDecimal value: " + new String(buf, start, pos - start, StandardCharsets.US_ASCII),
+                    e);
         }
     }
 
@@ -624,6 +630,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
             throw new SerializationException(
                     "Expected '{', found: " + JsonReadUtils.describePos(localBuf, p, localEnd));
         }
+        int objectStart = p;
         p++;
         depth++;
         if (depth > MAX_DEPTH) {
@@ -636,10 +643,22 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
         if (p < localEnd && localBuf[p] == '}') {
             this.pos = p + 1;
             depth--;
+            if (schema.type() == ShapeType.UNION) {
+                rejectEmptyDiscriminatedUnion(schema);
+            }
             return;
         }
 
         Schema structSchema = schema.isMember() ? schema.memberTarget() : schema;
+        // Only unions can carry @discriminated, so structures skip the extension lookup.
+        if (structSchema.type() == ShapeType.UNION) {
+            var discriminatedExt = structSchema.getExtension(DiscriminatedUnionSchemaExtensions.KEY);
+            if (discriminatedExt != null) {
+                this.pos = p;
+                readDiscriminatedUnion(schema, discriminatedExt, objectStart, state, structMemberConsumer);
+                return;
+            }
+        }
         var ext = structSchema.getExtension(SmithyJsonSchemaExtensions.KEY);
         SmithyMemberLookup lookup = null;
         if (ext != null) {
@@ -793,6 +812,513 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
                 p = this.pos;
             }
         }
+    }
+
+    private void rejectEmptyDiscriminatedUnion(Schema schema) {
+        Schema structSchema = schema.isMember() ? schema.memberTarget() : schema;
+        var ext = structSchema.getExtension(DiscriminatedUnionSchemaExtensions.KEY);
+        if (ext != null) {
+            throw new SerializationException("Discriminated union is missing a string discriminator field '"
+                    + new String(ext.discriminatorRawNameBytes(), StandardCharsets.UTF_8) + "'");
+        }
+    }
+
+    /**
+     * Reads variant fields from the union's open object, skipping the discriminator at {@code skipPos}.
+     * Consumes the shared closing brace and decrements the depth counted by {@link #readStruct}.
+     */
+    private <T> void readVariantFields(
+            Schema schema,
+            T state,
+            StructMemberConsumer<T> structMemberConsumer,
+            boolean first,
+            int skipPos,
+            String discriminatorName
+    ) {
+        final byte[] localBuf = this.buf;
+        final int localEnd = this.end;
+        int p = this.pos;
+        Schema structSchema = schema.isMember() ? schema.memberTarget() : schema;
+        var ext = structSchema.getExtension(SmithyJsonSchemaExtensions.KEY);
+        SmithyMemberLookup lookup = ext != null ? (useJsonName ? ext.jsonNameLookup() : ext.memberNameLookup()) : null;
+        int expectedNext = 0;
+
+        while (true) {
+            if (!first) {
+                p = JsonReadUtils.skipWhitespace(localBuf, p, localEnd);
+                if (p >= localEnd) {
+                    this.pos = p;
+                    throw new SerializationException("Unterminated object");
+                }
+                if (localBuf[p] == '}') {
+                    this.pos = p + 1;
+                    depth--;
+                    return;
+                }
+                if (p >= localEnd || localBuf[p] != ',') {
+                    this.pos = p;
+                    throw new SerializationException(
+                            "Expected ',', found: " + JsonReadUtils.describePos(localBuf, p, localEnd));
+                }
+                p++;
+            }
+            first = false;
+
+            p = JsonReadUtils.skipWhitespace(localBuf, p, localEnd);
+
+            if (p >= localEnd || localBuf[p] != '"') {
+                this.pos = p;
+                throw new SerializationException(
+                        "Expected field name, found: " + JsonReadUtils.describePos(localBuf, p, localEnd));
+            }
+            p++; // skip opening quote
+
+            if (p - 1 == skipPos) {
+                // Skip the discriminator before the member lookup, so that a member whose serialized name collides
+                // with it never receives it. Its name, colon and string value were validated when it was found.
+                while (localBuf[p] != '"') {
+                    p += localBuf[p] == '\\' ? 2 : 1;
+                }
+                p = JsonReadUtils.skipWhitespace(localBuf, p + 1, localEnd);
+                this.pos = p + 1; // past the colon
+                skipValue();
+                p = this.pos;
+                continue;
+            }
+
+            // Fused speculative path: check expected field name directly at current
+            // position without scanning for the closing quote byte-by-byte. If the
+            // expected name matches and the byte after it is '"', we skip the scan
+            // entirely. This eliminates the per-byte scan loop on the common path
+            // where JSON fields arrive in schema definition order.
+            Schema member = null;
+            if (lookup != null && expectedNext >= 0 && expectedNext < lookup.orderedNameBytes.length) {
+                byte[] expected = lookup.orderedNameBytes[expectedNext];
+                int expLen = expected.length;
+                long packedName = lookup.orderedPackedNames[expectedNext];
+                boolean matches;
+                if (packedName != 0 && p + Long.BYTES <= localEnd) {
+                    long mask = -1L >>> ((SmithyMemberLookup.PACK_MAX_LEN - expLen) << 3);
+                    matches = (JsonReadUtils.readWord(localBuf, p) & mask) == packedName;
+                } else {
+                    matches = p + expLen < localEnd
+                            && localBuf[p + expLen] == '"'
+                            && Arrays.equals(localBuf, p, p + expLen, expected, 0, expLen);
+                }
+                if (matches) {
+                    member = lookup.orderedSchemas[expectedNext];
+                    expectedNext = member.memberIndex() + 1;
+                    p += expLen + 1; // skip name + closing quote
+                }
+            }
+
+            // Slow path: scan for closing quote and look up member by hash
+            int nameStart = -1, nameEnd = -1;
+            boolean escapedName = false;
+            if (member == null) {
+                nameStart = p;
+                while (p < localEnd && localBuf[p] != '"') {
+                    if (localBuf[p] == '\\') {
+                        escapedName = true;
+                        p++; // skip escaped char
+                    }
+                    p++;
+                }
+                if (p >= localEnd) {
+                    this.pos = p;
+                    throw new SerializationException("Unterminated field name");
+                }
+                nameEnd = p;
+                p++; // skip closing quote
+            }
+
+            // An escaped field name cannot be compared against the lookup table, decode it first.
+            String decodedName = null;
+            if (escapedName) {
+                JsonReadUtils.parseString(localBuf, nameStart - 1, localEnd, this);
+                decodedName = this.parsedString;
+            }
+
+            p = JsonReadUtils.skipWhitespace(localBuf, p, localEnd);
+            if (p >= localEnd || localBuf[p] != ':') {
+                this.pos = p;
+                throw new SerializationException(
+                        "Expected ':', found: " + JsonReadUtils.describePos(localBuf, p, localEnd));
+            }
+            p++;
+            p = JsonReadUtils.skipWhitespace(localBuf, p, localEnd);
+
+            // Slow path member lookup (only when speculative check missed)
+            if (member == null && lookup != null) {
+                if (decodedName != null) {
+                    byte[] nameBytes = decodedName.getBytes(StandardCharsets.UTF_8);
+                    member = lookup.lookup(nameBytes, 0, nameBytes.length, expectedNext);
+                } else {
+                    member = lookup.lookup(localBuf, nameStart, nameEnd, expectedNext);
+                }
+                if (member != null) {
+                    expectedNext = member.memberIndex() + 1;
+                }
+            }
+
+            if (member != null) {
+                // Check for null value
+                if (p < localEnd && localBuf[p] == 'n'
+                        && p + 4 <= localEnd
+                        && localBuf[p + 1] == 'u'
+                        && localBuf[p + 2] == 'l'
+                        && localBuf[p + 3] == 'l') {
+                    p += 4;
+                } else {
+                    // Write pos back before callback, reload after
+                    this.pos = p;
+                    structMemberConsumer.accept(state, member, this);
+                    p = this.pos;
+                }
+            } else {
+                // Unknown field -- validate field name bytes per RFC 8259
+                // (control chars, escape sequences). This is the cold path only.
+                String fieldName;
+                if (decodedName != null) {
+                    fieldName = decodedName; // already validated and unescaped by parseString
+                } else {
+                    validateSkippedString(localBuf, nameStart, nameEnd);
+                    fieldName = new String(localBuf, nameStart, nameEnd - nameStart, StandardCharsets.UTF_8);
+                }
+                this.pos = p;
+
+                if (fieldName.equals(discriminatorName)) {
+                    // The discriminator was already found, and no member of the variant has its name.
+                    throw duplicateDiscriminator(discriminatorName);
+                }
+                if (schema.type() == ShapeType.STRUCTURE) {
+                    structMemberConsumer.unknownMember(state, fieldName);
+                    skipValue();
+                } else if (fieldName.equals("__type")) {
+                    skipValue();
+                } else if (settings.forbidUnknownUnionMembers()) {
+                    throw new SerializationException("Unknown member " + fieldName + " encountered");
+                } else {
+                    structMemberConsumer.unknownMember(state, fieldName);
+                    skipValue();
+                }
+                p = this.pos;
+            }
+        }
+    }
+
+    /**
+     * Lets the union's consumer read the variant structure once from the union's open object.
+     */
+    private final class VariantDeserializer extends SpecificShapeDeserializer {
+        int skipPos;
+        boolean first;
+        boolean pending;
+        int rescanBudget;
+        String discriminatorName;
+
+        @Override
+        public <T> void readStruct(Schema schema, T state, StructMemberConsumer<T> consumer) {
+            if (!pending) {
+                throw new SerializationException("Discriminated union variant was already read");
+            }
+            pending = false;
+            readVariantFields(schema, state, consumer, first, skipPos, discriminatorName);
+        }
+
+        @Override
+        public boolean isNull() {
+            return false;
+        }
+    }
+
+    /**
+     * Reads a {@code @discriminated} union with {@code this.pos} at its first field name.
+     * The opening brace at {@code objectStart} is already consumed and counted in {@code depth}.
+     *
+     * <p>If the discriminator is first, the variant deserializer reads the remaining fields in one pass.
+     *
+     * <p>Otherwise, scan ahead to find the discriminator, then read the variant from the first field,
+     * skipping the discriminator by position. A shared budget limits repeated scanning across nested unions.
+     * When the budget is exhausted, read objects whose discriminator is not first through a document.
+     */
+    private <T> void readDiscriminatedUnion(
+            Schema unionSchema,
+            DiscriminatedUnionSchemaExtensions.DiscriminatedUnionExtension ext,
+            int objectStart,
+            T state,
+            StructMemberConsumer<T> structMemberConsumer
+    ) {
+        final byte[] localBuf = this.buf;
+        final int localEnd = this.end;
+        int p = this.pos;
+        VariantDeserializer view = variantDeserializer;
+        if (view == null) {
+            view = variantDeserializer = new VariantDeserializer();
+            view.rescanBudget = initialRescanBudget();
+        }
+        byte[] discriminatorName = ext.discriminatorRawNameBytes();
+        boolean fieldsBefore = false;
+        int discriminatorPos;
+
+        // Walk the fields until the discriminator. On the fast path it is the first one.
+        while (true) {
+            if (p >= localEnd || localBuf[p] != '"') {
+                this.pos = p;
+                throw new SerializationException(
+                        "Expected field name, found: " + JsonReadUtils.describePos(localBuf, p, localEnd));
+            }
+            int nameQuote = p;
+            p++; // opening quote
+            int nameStart = p;
+            boolean escapedName = false;
+            while (p < localEnd && localBuf[p] != '"') {
+                if (localBuf[p] == '\\') {
+                    escapedName = true;
+                    p++;
+                }
+                p++;
+            }
+            if (p >= localEnd) {
+                this.pos = p;
+                throw new SerializationException("Unterminated field name");
+            }
+            int nameEnd = p;
+            p++; // closing quote
+
+            boolean isDiscriminator;
+            if (escapedName) {
+                JsonReadUtils.parseString(localBuf, nameStart - 1, localEnd, this);
+                isDiscriminator = Arrays.equals(this.parsedString.getBytes(StandardCharsets.UTF_8), discriminatorName);
+            } else {
+                isDiscriminator = (nameEnd - nameStart) == discriminatorName.length
+                        && Arrays.equals(localBuf, nameStart, nameEnd, discriminatorName, 0, discriminatorName.length);
+            }
+
+            p = JsonReadUtils.skipWhitespace(localBuf, p, localEnd);
+            if (p >= localEnd || localBuf[p] != ':') {
+                this.pos = p;
+                throw new SerializationException(
+                        "Expected ':', found: " + JsonReadUtils.describePos(localBuf, p, localEnd));
+            }
+            p++;
+            p = JsonReadUtils.skipWhitespace(localBuf, p, localEnd);
+
+            if (isDiscriminator) {
+                discriminatorPos = nameQuote;
+                break;
+            }
+
+            if (!fieldsBefore) {
+                if (view.rescanBudget <= 0) {
+                    // Undo the depth bump taken for the outer '{' and rewind to it so readDocument
+                    // re-parses cleanly.
+                    depth--;
+                    this.pos = objectStart;
+                    readDiscriminatedUnionViaDocument(unionSchema, state, structMemberConsumer);
+                    return;
+                }
+                fieldsBefore = true;
+            }
+
+            // The variant validates these bytes after the rewind.
+            p = scanPastValue(localBuf, p, localEnd);
+            p = JsonReadUtils.skipWhitespace(localBuf, p, localEnd);
+
+            if (p >= localEnd) {
+                this.pos = p;
+                throw new SerializationException("Unterminated object");
+            }
+            if (localBuf[p] == '}') {
+                this.pos = p;
+                throw new SerializationException("Discriminated union is missing a string discriminator field '"
+                        + new String(discriminatorName, StandardCharsets.UTF_8) + "'");
+            }
+            if (localBuf[p] != ',') {
+                this.pos = p;
+                throw new SerializationException(
+                        "Expected ',', found: " + JsonReadUtils.describePos(localBuf, p, localEnd));
+            }
+            p = JsonReadUtils.skipWhitespace(localBuf, p + 1, localEnd);
+        }
+
+        // The discriminator value must be a JSON string.
+        if (p >= localEnd || localBuf[p] != '"') {
+            this.pos = p;
+            throw new SerializationException(
+                    "Expected a string discriminator value, found: "
+                            + JsonReadUtils.describePos(localBuf, p, localEnd));
+        }
+        p++; // opening quote of the value
+        int valueStart = p;
+        boolean escapedValue = false;
+        while (p < localEnd && localBuf[p] != '"') {
+            if (localBuf[p] == '\\') {
+                escapedValue = true;
+                p++;
+            }
+            p++;
+        }
+        if (p >= localEnd) {
+            this.pos = p;
+            throw new SerializationException("Unterminated discriminator value");
+        }
+        int valueEnd = p;
+        p++; // closing quote of the value
+
+        Schema variant;
+        if (escapedValue) {
+            // Decode the escaped value, then resolve against the lookup via its UTF-8 bytes.
+            JsonReadUtils.parseString(localBuf, valueStart - 1, localEnd, this);
+            byte[] valueBytes = this.parsedString.getBytes(StandardCharsets.UTF_8);
+            variant = ext.valueLookup().lookup(valueBytes, 0, valueBytes.length, -1);
+        } else {
+            variant = ext.valueLookup().lookup(localBuf, valueStart, valueEnd, -1);
+        }
+
+        if (variant == null) {
+            // Unknown discriminator value: skip the object so parsing can continue, then record the
+            // unknown variant by its discriminator value, as for a standard union.
+            String discriminatorValue = escapedValue
+                    ? this.parsedString
+                    : decodeUtf8Cached(localBuf, valueStart, valueEnd - valueStart);
+            depth--;
+            this.pos = objectStart;
+            skipValue();
+            handleUnknownVariant(discriminatorValue, state, structMemberConsumer);
+            return;
+        }
+
+        // Save the shared view's state so nested unions can use it while reading this variant.
+        int savedSkipPos = view.skipPos;
+        boolean savedFirst = view.first;
+        boolean savedPending = view.pending;
+        String savedDiscriminatorName = view.discriminatorName;
+        view.discriminatorName = ext.discriminatorName();
+        if (fieldsBefore) {
+            view.rescanBudget -= discriminatorPos - objectStart;
+            this.pos = objectStart + 1;
+            view.skipPos = discriminatorPos;
+            view.first = true;
+        } else {
+            this.pos = p;
+            view.skipPos = 0;
+            view.first = false;
+        }
+        view.pending = true;
+        boolean notReadAsStructure;
+        try {
+            structMemberConsumer.accept(state, variant, view);
+        } finally {
+            notReadAsStructure = view.pending;
+            view.skipPos = savedSkipPos;
+            view.first = savedFirst;
+            view.pending = savedPending;
+            view.discriminatorName = savedDiscriminatorName;
+        }
+        if (notReadAsStructure) {
+            throw new SerializationException("Discriminated union variant " + variant.memberName()
+                    + " was not read as a structure");
+        }
+    }
+
+    /**
+     * Scans past a value by tracking strings and nesting without validation.
+     * Use only for input that a later read validates.
+     */
+    private static int scanPastValue(byte[] buf, int p, int end) {
+        int nesting = 0;
+        while (p < end) {
+            byte b = buf[p];
+            if (b == '"') {
+                p++;
+                while (true) {
+                    // Detect quotes and backslashes in eight bytes at once.
+                    while (p + Long.BYTES <= end) {
+                        long word = JsonReadUtils.readWord(buf, p);
+                        long quote = word ^ 0x2222222222222222L;
+                        long escape = word ^ 0x5C5C5C5C5C5C5C5CL;
+                        if (((((quote - 0x0101010101010101L) & ~quote)
+                                | ((escape - 0x0101010101010101L) & ~escape)) & 0x8080808080808080L) != 0) {
+                            break;
+                        }
+                        p += Long.BYTES;
+                    }
+                    while (p < end && buf[p] != '"' && buf[p] != '\\') {
+                        p++;
+                    }
+                    if (p >= end) {
+                        return end;
+                    }
+                    if (buf[p] == '"') {
+                        p++;
+                        break;
+                    }
+                    p += 2;
+                }
+                if (nesting == 0) {
+                    return p;
+                }
+            } else if (b == '{' || b == '[') {
+                nesting++;
+                p++;
+            } else if (b == '}' || b == ']') {
+                if (nesting == 0) {
+                    return p;
+                }
+                p++;
+                if (--nesting == 0) {
+                    return p;
+                }
+            } else if (b == ',' && nesting == 0) {
+                return p;
+            } else {
+                p++;
+            }
+        }
+        return end;
+    }
+
+    /**
+     * Fallback for a discriminated union whose discriminator is not the first field, once the rescan
+     * budget is spent. Materializes the whole object as a document and reads the union from it. On entry
+     * {@code this.pos} points at the object's opening '{' and the depth bump for it has been undone.
+     */
+    private <T> void readDiscriminatedUnionViaDocument(
+            Schema unionSchema,
+            T state,
+            StructMemberConsumer<T> structMemberConsumer
+    ) {
+        // A document keeps one value per key, so a key that is repeated in the object keeps its last value, as in
+        // every other document. That includes a repeated discriminator, which the readers that read the bytes
+        // themselves reject.
+        var document = readDocument();
+        JsonDocuments.strictDeserializer(document, settings, true).readStruct(unionSchema, state, structMemberConsumer);
+    }
+
+    private static SerializationException duplicateDiscriminator(String discriminatorName) {
+        return new SerializationException(
+                "Discriminated union has more than one discriminator field '" + discriminatorName + "'");
+    }
+
+    // Visible for testing.
+    int rescanBudget() {
+        return variantDeserializer != null ? variantDeserializer.rescanBudget : initialRescanBudget();
+    }
+
+    private int initialRescanBudget() {
+        return end > Integer.MAX_VALUE / 2 ? Integer.MAX_VALUE : end * 2;
+    }
+
+    private <T> void handleUnknownVariant(
+            String discriminatorValue,
+            T state,
+            StructMemberConsumer<T> structMemberConsumer
+    ) {
+        if (settings.forbidUnknownUnionMembers()) {
+            throw new SerializationException("Unknown discriminator value " + discriminatorValue + " encountered");
+        }
+        structMemberConsumer.unknownMember(state, discriminatorValue);
     }
 
     @Override
@@ -991,7 +1517,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
 
     /**
      * Parses a number in document context with strict RFC 8259 validation.
-     * Determines the appropriate Number type (Integer, Long, BigInteger, or Double).
+     * Determines the appropriate Number type (Integer, Long, BigInteger, Double or BigDecimal).
      */
     private Document parseDocumentNumber() {
         // Use parseDouble to strictly validate the number grammar
@@ -1010,6 +1536,15 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
         Number number;
         if (isFloat) {
             number = parsedDouble;
+            // Fractional numbers should become BigDecimal to avoid losing precision as Double.
+            int len = newPos - pos;
+            try {
+                number = BigNumbers.parseBigDecimal(buf, pos, len);
+            } catch (NumberFormatException e) {
+                throw new SerializationException(
+                        "Invalid Number: " + new String(buf, pos, len, StandardCharsets.US_ASCII),
+                        e);
+            }
             pos = newPos;
         } else {
             int len = newPos - pos;
@@ -1026,6 +1561,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
                     number = lv;
                 }
             } else {
+                BigNumbers.checkDigits(digitLen);
                 String numStr = new String(buf, pos, len, StandardCharsets.US_ASCII);
                 try {
                     long lv = Long.parseLong(numStr);
@@ -1035,7 +1571,7 @@ final class SmithyJsonDeserializer implements ShapeDeserializer {
                         number = lv;
                     }
                 } catch (NumberFormatException e) {
-                    number = new BigInteger(numStr);
+                    number = BigNumbers.checkBigIntegerDigits(new BigInteger(numStr));
                 }
             }
             pos = newPos;

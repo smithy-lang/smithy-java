@@ -32,7 +32,8 @@ public class ConnectTimeoutException extends TransportException implements Retry
 
     @Override
     public RetrySafety isRetrySafe() {
-        return RetrySafety.NO;
+        // No connection was established, so the request never reached the service.
+        return RetrySafety.YES;
     }
 
     @Override

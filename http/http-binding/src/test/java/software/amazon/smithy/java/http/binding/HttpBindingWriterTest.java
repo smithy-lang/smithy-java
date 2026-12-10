@@ -7,6 +7,7 @@ package software.amazon.smithy.java.http.binding;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
@@ -16,12 +17,14 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -30,7 +33,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.UnaryOperator;
+import org.hamcrest.Matchers;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -49,9 +54,11 @@ import software.amazon.smithy.java.core.serde.RuntimeCodegenMode;
 import software.amazon.smithy.java.core.serde.ShapeDeserializer;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
+import software.amazon.smithy.java.core.serde.event.EventStream;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpResponse;
+import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.json.JsonCodec;
@@ -68,6 +75,7 @@ import software.amazon.smithy.model.traits.HttpTrait;
 import software.amazon.smithy.model.traits.MediaTypeTrait;
 import software.amazon.smithy.model.traits.RequiredTrait;
 import software.amazon.smithy.model.traits.SparseTrait;
+import software.amazon.smithy.model.traits.StreamingTrait;
 import software.amazon.smithy.model.traits.TimestampFormatTrait;
 
 public class HttpBindingWriterTest {
@@ -428,9 +436,281 @@ public class HttpBindingWriterTest {
     }
 
     @Test
+    public void noContentResponseHasNoContentLength() {
+        // RFC 9110 Section 8.6: a server MUST NOT send Content-Length in a 204 response.
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(new Status(204, "hi"), codegen);
+
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), empty());
+        }
+    }
+
+    @Test
+    public void informationalResponseHasNoContentLength() {
+        // RFC 9110 Section 8.6: a server MUST NOT send Content-Length in a 1xx response.
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(new Status(103, "hi"), codegen);
+
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), empty());
+        }
+    }
+
+    @Test
+    public void notModifiedResponseKeepsModeledContentLength() {
+        // On a 304, Content-Length describes the selected representation, not the (absent) body.
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(StatusWithLength.OPERATION, new StatusWithLength(304, 42L, "hi"), codegen);
+
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), contains("42"));
+        }
+    }
+
+    @Test
+    public void responsesThatCannotContainContentHaveNoBody() {
+        // RFC 9110: 1xx (Section 15.2), 204 (15.3.5), 205 (15.3.6) and 304 (15.4.5) responses cannot contain content.
+        for (int status : new int[] {103, 204, 205, 304}) {
+            for (boolean codegen : new boolean[] {true, false}) {
+                var response = response(new Status(status, "hi"), codegen);
+                var label = "status=" + status + " codegen=" + codegen;
+
+                assertThat(label, response.statusCode(), equalTo(status));
+                assertThat(label, response.body().contentLength(), equalTo(0L));
+            }
+        }
+    }
+
+    @Test
+    public void resetContentResponseHasZeroContentLength() {
+        // RFC 9110 Section 15.3.6: a 205 response either has Content-Length: 0 or no body framing at all.
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(new Status(205, "hi"), codegen);
+
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), contains("0"));
+        }
+    }
+
+    @Test
+    public void notModifiedResponseHasNoBodyAndKeepsModeledContentLength() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(StatusWithLength.OPERATION, new StatusWithLength(304, 42L, "hi"), codegen);
+
+            assertThat("codegen=" + codegen, response.body().contentLength(), equalTo(0L));
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), contains("42"));
+        }
+    }
+
+    @Test
+    public void modeledContentLengthIsDroppedWhereForbidden() {
+        // RFC 9110 Section 8.6: a server MUST NOT send Content-Length in a 1xx or 204 response.
+        for (int status : new int[] {103, 204}) {
+            for (boolean codegen : new boolean[] {true, false}) {
+                var response = response(StatusWithLength.OPERATION, new StatusWithLength(status, 42L, "hi"), codegen);
+
+                assertThat("status=" + status + " codegen=" + codegen,
+                        response.headers().allValues("content-length"),
+                        empty());
+            }
+        }
+    }
+
+    @Test
+    public void droppedStreamingPayloadIsClosed() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var closed = new AtomicBoolean();
+            var body = new ByteArrayInputStream("payload".getBytes(StandardCharsets.UTF_8)) {
+                @Override
+                public void close() {
+                    closed.set(true);
+                }
+            };
+            var output = new StatusWithStreamPayload(204, DataStream.ofInputStream(body));
+
+            var response = response(StatusWithStreamPayload.OPERATION, output, codegen);
+
+            assertThat("codegen=" + codegen, response.body().contentLength(), equalTo(0L));
+            assertThat("codegen=" + codegen, closed.get(), equalTo(true));
+        }
+    }
+
+    @Test
+    public void headResponseHasNoBodyAndKeepsModeledContentLength() {
+        // RFC 9110 Section 9.3.2: a HEAD response has no content, and its Content-Length describes the GET response.
+        for (boolean codegen : new boolean[] {true, false}) {
+            var withLength = response(StatusWithLength.HEAD_OPERATION, new StatusWithLength(200, 42L, "hi"), codegen);
+            assertThat("codegen=" + codegen, withLength.body().contentLength(), equalTo(0L));
+            assertThat("codegen=" + codegen, withLength.headers().allValues("content-length"), contains("42"));
+
+            var withoutLength = response(StatusWithLength.HEAD_OPERATION,
+                    new StatusWithLength(200, null, "hi"),
+                    codegen);
+            assertThat("codegen=" + codegen, withoutLength.body().contentLength(), equalTo(0L));
+            // Without a modeled length, the serialized body is what a GET would send, so its length is used.
+            assertThat("codegen=" + codegen,
+                    withoutLength.headers().allValues("content-length"),
+                    contains(Long.toString("{\"note\":\"hi\"}".length())));
+        }
+    }
+
+    @Test
+    public void headResponseUsesPayloadLengthAsRepresentationLength() {
+        // A HEAD handler that returns the payload still communicates the representation's length (RFC 9110 9.3.2).
+        for (boolean codegen : new boolean[] {true, false}) {
+            var payload = DataStream.ofBytes(new byte[42]);
+            var response = response(StatusWithStreamPayload.HEAD_OPERATION,
+                    new StatusWithStreamPayload(200, payload),
+                    codegen);
+
+            assertThat("codegen=" + codegen, response.body().contentLength(), equalTo(0L));
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), contains("42"));
+        }
+    }
+
+    @Test
+    public void streamingPayloadUsesItsOwnContentTypeWhenModeledContentTypeIsUnset() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var body = DataStream.ofString("payload", "text/plain");
+            var request = request(WithStreamPayload.OPERATION, new WithStreamPayload(null, body), codegen);
+
+            assertThat("codegen=" + codegen, request.headers().allValues("content-type"), contains("text/plain"));
+            assertThat("codegen=" + codegen, request.headers().allValues("content-length"), contains("7"));
+        }
+    }
+
+    @Test
+    public void untypedStreamingPayloadHasNoContentTypeWhenModeledContentTypeIsUnset() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var body = DataStream.ofBytes("payload".getBytes(StandardCharsets.UTF_8));
+            var request = request(WithStreamPayload.OPERATION, new WithStreamPayload(null, body), codegen);
+
+            // No generic default is added for an unset modeled Content-Type.
+            assertThat("codegen=" + codegen, request.headers().allValues("content-type"), empty());
+        }
+    }
+
+    @Test
+    public void modeledContentTypeWinsOverStreamingPayloadContentType() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var body = DataStream.ofString("payload", "text/plain");
+            var request = request(WithStreamPayload.OPERATION, new WithStreamPayload("image/png", body), codegen);
+
+            assertThat("codegen=" + codegen, request.headers().allValues("content-type"), contains("image/png"));
+        }
+    }
+
+    @Test
+    public void responseStreamingPayloadContentTypeFollowsTheSameRules() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var unset = response(WithStreamPayload.OPERATION,
+                    new WithStreamPayload(null, DataStream.ofString("payload", "text/plain")),
+                    codegen);
+            var modeled = response(WithStreamPayload.OPERATION,
+                    new WithStreamPayload("image/png", DataStream.ofString("payload", "text/plain")),
+                    codegen);
+
+            assertThat("codegen=" + codegen, unset.headers().allValues("content-type"), contains("text/plain"));
+            assertThat("codegen=" + codegen, modeled.headers().allValues("content-type"), contains("image/png"));
+            assertThat("codegen=" + codegen, modeled.headers().allValues("content-length"), contains("7"));
+        }
+    }
+
+    @Test
+    public void requestCarriesContentLengthOfBody() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var request = request(Bound.OPERATION, fullyPopulated(), codegen);
+            long length = request.body().contentLength();
+
+            assertThat("codegen=" + codegen, length, greaterThan(0L));
+            assertThat("codegen=" + codegen,
+                    request.headers().allValues("content-length"),
+                    contains(Long.toString(length)));
+        }
+    }
+
+    @Test
+    public void responseCarriesContentLengthOfKnownLengthPayload() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(StatusWithStreamPayload.OPERATION,
+                    new StatusWithStreamPayload(200, DataStream.ofBytes(new byte[13])),
+                    codegen);
+
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), contains("13"));
+        }
+    }
+
+    @Test
+    public void responseWithUnknownLengthPayloadHasNoContentLength() {
+        for (boolean codegen : new boolean[] {true, false}) {
+            var payload = DataStream.ofInputStream(new ByteArrayInputStream(new byte[13]));
+            var response = response(StatusWithStreamPayload.OPERATION,
+                    new StatusWithStreamPayload(200, payload),
+                    codegen);
+
+            // Left to the transport, which frames the body itself.
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), empty());
+        }
+    }
+
+    @Test
+    public void notModifiedResponseUsesPayloadLengthAsRepresentationLength() {
+        // As on main, where the payload's length reached the wire: on a 304 it describes the representation.
+        for (boolean codegen : new boolean[] {true, false}) {
+            var payload = DataStream.ofBytes(new byte[42]);
+            var response = response(StatusWithStreamPayload.OPERATION,
+                    new StatusWithStreamPayload(304, payload),
+                    codegen);
+
+            assertThat("codegen=" + codegen, response.body().contentLength(), equalTo(0L));
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), contains("42"));
+        }
+    }
+
+    @Test
+    public void successfulConnectResponseHasNoBodyOrContentLength() {
+        // RFC 9110 Section 8.6: a server MUST NOT send Content-Length in a 2xx response to CONNECT.
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(StatusWithLength.CONNECT_OPERATION,
+                    new StatusWithLength(200, 42L, "hi"),
+                    codegen);
+
+            assertThat("codegen=" + codegen, response.body().contentLength(), equalTo(0L));
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), empty());
+        }
+    }
+
+    @Test
+    public void connectResetContentResponseHasNoContentLength() {
+        // The 2xx-to-CONNECT prohibition (RFC 9110 Section 8.6) takes precedence over 205's Content-Length: 0.
+        for (boolean codegen : new boolean[] {true, false}) {
+            var response = response(StatusWithLength.CONNECT_OPERATION,
+                    new StatusWithLength(205, null, "hi"),
+                    codegen);
+
+            assertThat("codegen=" + codegen, response.headers().allValues("content-length"), empty());
+        }
+    }
+
+    @Test
+    public void droppedEventStreamIsClosed() throws Exception {
+        for (boolean codegen : new boolean[] {true, false}) {
+            EventStream<SerializableStruct> stream = EventStream.newWriter();
+            var output = new StatusWithEvents(204, stream);
+
+            var response = response(StatusWithEvents.OPERATION, output, codegen);
+
+            assertThat("codegen=" + codegen, response.body().contentLength(), equalTo(0L));
+            // A producer must fail fast instead of waiting for activation that will never happen.
+            var start = System.nanoTime();
+            assertThrows(IllegalStateException.class, () -> stream.asWriter().write(new Status(200, "event")));
+            assertThat("codegen=" + codegen,
+                    Duration.ofNanos(System.nanoTime() - start).toMillis(),
+                    Matchers.lessThan(2000L));
+        }
+    }
+
+    @Test
     public void serverResponseBodiesAreNotPooled() {
         for (boolean codegen : new boolean[] {true, false}) {
-            var body = response(new Status(204, "hi"), codegen).body();
+            var body = response(new Status(200, "hi"), codegen).body();
             assertThat("codegen=" + codegen, body, not(instanceOf(PooledDataStream.class)));
             assertThat(utf8(body.asByteBuffer()), equalTo("{\"note\":\"hi\"}"));
         }
@@ -460,8 +740,12 @@ public class HttpBindingWriterTest {
     }
 
     private static HttpResponse response(SerializableStruct output, boolean codegen) {
+        return response(Status.OPERATION, output, codegen);
+    }
+
+    private static HttpResponse response(ApiOperation<?, ?> operation, SerializableStruct output, boolean codegen) {
         return binding(codegen).responseSerializer()
-                .operation(Status.OPERATION)
+                .operation(operation)
                 .payloadCodec(CODEC)
                 .payloadMediaType("application/json")
                 .shapeValue(output)
@@ -1245,6 +1529,162 @@ public class HttpBindingWriterTest {
         }
     }
 
+    public record StatusWithLength(Integer code, Long length, String note) implements SerializableStruct {
+        static final Schema SCHEMA = Schema.structureBuilder(ShapeId.from("smithy.example#StatusWithLength"))
+                .shapeClass(StatusWithLength.class)
+                .putMember("code", PreludeSchemas.INTEGER, new HttpResponseCodeTrait())
+                .putMember("length", PreludeSchemas.LONG, new HttpHeaderTrait("Content-Length"))
+                .putMember("note", PreludeSchemas.STRING)
+                .build();
+        static final ApiOperation<?, ?> OPERATION = operation("StatusWithLengthOperation", SCHEMA, "/status-length");
+        static final ApiOperation<?, ?> HEAD_OPERATION =
+                operation("StatusWithLengthHeadOperation", SCHEMA, "/status-length", "HEAD");
+        static final ApiOperation<?, ?> CONNECT_OPERATION =
+                operation("StatusWithLengthConnectOperation", SCHEMA, "/status-length", "CONNECT");
+
+        @Override
+        public Schema schema() {
+            return SCHEMA;
+        }
+
+        @Override
+        public void serializeMembers(ShapeSerializer serializer) {
+            if (code != null) {
+                serializer.writeInteger(SCHEMA.member("code"), code);
+            }
+            if (length != null) {
+                serializer.writeLong(SCHEMA.member("length"), length);
+            }
+            if (note != null) {
+                serializer.writeString(SCHEMA.member("note"), note);
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T getMemberValue(Schema member) {
+            return switch (member.memberName()) {
+                case "code" -> (T) code;
+                case "length" -> (T) length;
+                case "note" -> (T) note;
+                default -> null;
+            };
+        }
+    }
+
+    public record StatusWithStreamPayload(Integer code, DataStream body) implements SerializableStruct {
+        static final Schema SCHEMA = Schema.structureBuilder(ShapeId.from("smithy.example#StatusWithStreamPayload"))
+                .shapeClass(StatusWithStreamPayload.class)
+                .putMember("code", PreludeSchemas.INTEGER, new HttpResponseCodeTrait())
+                .putMember("body", STREAMING_BLOB, new HttpPayloadTrait())
+                .build();
+        static final ApiOperation<?, ?> OPERATION =
+                operation("StatusWithStreamPayloadOperation", SCHEMA, "/status-stream");
+        static final ApiOperation<?, ?> HEAD_OPERATION =
+                operation("StatusWithStreamPayloadHeadOperation", SCHEMA, "/status-stream", "HEAD");
+
+        @Override
+        public Schema schema() {
+            return SCHEMA;
+        }
+
+        @Override
+        public void serializeMembers(ShapeSerializer serializer) {
+            if (code != null) {
+                serializer.writeInteger(SCHEMA.member("code"), code);
+            }
+            if (body != null) {
+                serializer.writeDataStream(SCHEMA.member("body"), body);
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T getMemberValue(Schema member) {
+            return switch (member.memberName()) {
+                case "code" -> (T) code;
+                case "body" -> (T) body;
+                default -> null;
+            };
+        }
+    }
+
+    public record WithStreamPayload(String contentType, DataStream body) implements SerializableStruct {
+        static final Schema SCHEMA = Schema.structureBuilder(ShapeId.from("smithy.example#WithStreamPayload"))
+                .shapeClass(WithStreamPayload.class)
+                .putMember("contentType", PreludeSchemas.STRING, new HttpHeaderTrait("Content-Type"))
+                .putMember("body", STREAMING_BLOB, new HttpPayloadTrait())
+                .build();
+        static final ApiOperation<?, ?> OPERATION = operation("StreamPayloadOperation", SCHEMA, "/stream-payload");
+
+        @Override
+        public Schema schema() {
+            return SCHEMA;
+        }
+
+        @Override
+        public void serializeMembers(ShapeSerializer serializer) {
+            if (contentType != null) {
+                serializer.writeString(SCHEMA.member("contentType"), contentType);
+            }
+            if (body != null) {
+                serializer.writeDataStream(SCHEMA.member("body"), body);
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T getMemberValue(Schema member) {
+            return switch (member.memberName()) {
+                case "contentType" -> (T) contentType;
+                case "body" -> (T) body;
+                default -> null;
+            };
+        }
+    }
+
+    public record StatusWithEvents(Integer code, EventStream<?> events) implements SerializableStruct {
+        static final Schema EVENTS = Schema.unionBuilder(ShapeId.from("smithy.example#Events"), new StreamingTrait())
+                .putMember("status", Status.SCHEMA)
+                .build();
+        static final Schema SCHEMA = Schema.structureBuilder(ShapeId.from("smithy.example#StatusWithEvents"))
+                .shapeClass(StatusWithEvents.class)
+                .putMember("code", PreludeSchemas.INTEGER, new HttpResponseCodeTrait())
+                .putMember("events", EVENTS, new HttpPayloadTrait())
+                .build();
+        static final ApiOperation<?, ?> OPERATION = operation("StatusWithEventsOperation", SCHEMA, "/status-events");
+
+        @Override
+        public Schema schema() {
+            return SCHEMA;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public void serializeMembers(ShapeSerializer serializer) {
+            if (code != null) {
+                serializer.writeInteger(SCHEMA.member("code"), code);
+            }
+            if (events != null) {
+                serializer.writeEventStream(SCHEMA.member("events"), (EventStream<SerializableStruct>) events);
+            }
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> T getMemberValue(Schema member) {
+            return switch (member.memberName()) {
+                case "code" -> (T) code;
+                case "events" -> (T) events;
+                default -> null;
+            };
+        }
+    }
+
+    private static final Schema STREAMING_BLOB = Schema.createBlob(
+            ShapeId.from("smithy.example#StreamingBlob"),
+            new StreamingTrait());
+
     public record WithQueryParams(String token, Map<String, String> params) implements SerializableStruct {
         static final Schema SCHEMA = Schema.structureBuilder(ShapeId.from("smithy.example#WithQueryParams"))
                 .shapeClass(WithQueryParams.class)
@@ -1382,7 +1822,11 @@ public class HttpBindingWriterTest {
                     .build();
 
     private static ApiOperation<?, ?> operation(String name, Schema inputSchema, String uri) {
-        var httpTrait = HttpTrait.builder().method("POST").uri(UriPattern.parse(uri)).code(200).build();
+        return operation(name, inputSchema, uri, "POST");
+    }
+
+    private static ApiOperation<?, ?> operation(String name, Schema inputSchema, String uri, String method) {
+        var httpTrait = HttpTrait.builder().method(method).uri(UriPattern.parse(uri)).code(200).build();
         var operationSchema = Schema.createOperation(ShapeId.from("smithy.example#" + name), httpTrait);
         return new ApiOperation<>() {
             @Override

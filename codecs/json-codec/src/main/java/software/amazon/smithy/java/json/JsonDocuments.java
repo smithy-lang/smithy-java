@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import software.amazon.smithy.java.core.schema.PreludeSchemas;
 import software.amazon.smithy.java.core.schema.Schema;
+import software.amazon.smithy.java.core.serde.BigNumbers;
 import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.ShapeDeserializer;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
@@ -38,6 +39,40 @@ public final class JsonDocuments {
     }
 
     private JsonDocuments() {}
+
+    /**
+     * Creates a deserializer that reads a document with the rules of the codec's streaming readers.
+     *
+     * <p>Documents otherwise follow the looser rules of {@link Document}, such as narrowing numbers. This is for
+     * input that is only read through a document as a fallback, and must be read as if it were not. The rules are:
+     *
+     * <ul>
+     * <li>A byte, short, integer or long is read from a number that is a whole number in the range of the type, in
+     * whichever form it was written: {@code 1.0} and {@code 1e2} are read, {@code 1.5} and {@code 3e9} for an
+     * integer are not. This is neither of the streaming readers exactly: the native reader rejects {@code 1.0}, and
+     * the Jackson reader reads {@code 1.5} as {@code 1}. The fallback never reads a different number than the one
+     * written.</li>
+     * <li>A big integer or big decimal keeps its value, within the digit and scale limits of the codec, and is read
+     * from a string if the codec is set to use strings for arbitrary precision.</li>
+     * <li>{@code "NaN"}, {@code "Infinity"} and {@code "-Infinity"} are read as floats and doubles.</li>
+     * <li>A member that no member of the shape reads is reported as unknown, or rejected for a union if the codec
+     * forbids unknown union members.</li>
+     * <li>A key that is repeated in an object keeps its last value, as in any document.</li>
+     * </ul>
+     *
+     * @param document the document to read
+     * @param settings the settings of the codec that read the document
+     * @param reportNullUnknownMembers whether an unknown member with a null value is reported as unknown, which the
+     *                                 streaming reader of the codec that read the document does
+     * @return the deserializer
+     */
+    public static ShapeDeserializer strictDeserializer(
+            Document document,
+            JsonSettings settings,
+            boolean reportNullUnknownMembers
+    ) {
+        return new JsonDocumentDeserializer(settings, document, null, true, reportNullUnknownMembers);
+    }
 
     public static Document of(String value, JsonSettings settings) {
         return new StringDocument(value, settings);
@@ -718,25 +753,280 @@ public final class JsonDocuments {
     private static final class JsonDocumentDeserializer extends DocumentDeserializer {
 
         private final JsonSettings settings;
+        // Field of the document that readStruct ignores: the discriminator, when this deserializer reads the variant
+        // of a discriminated union from the union's flat document. Null otherwise.
+        private final String hiddenField;
+        // Whether to read with the rules of the streaming readers rather than the looser rules of documents.
+        private final boolean strict;
+        // Whether an unknown member with a null value is reported, when strict.
+        private final boolean reportNullUnknownMembers;
 
         JsonDocumentDeserializer(JsonSettings settings, Document value) {
+            this(settings, value, null, false, false);
+        }
+
+        private JsonDocumentDeserializer(
+                JsonSettings settings,
+                Document value,
+                String hiddenField,
+                boolean strict,
+                boolean reportNullUnknownMembers
+        ) {
             super(value);
             this.settings = settings;
+            this.hiddenField = hiddenField;
+            this.strict = strict;
+            this.reportNullUnknownMembers = reportNullUnknownMembers;
         }
 
         @Override
         protected DocumentDeserializer deserializer(Document nextValue) {
-            return new JsonDocumentDeserializer(settings, nextValue);
+            return new JsonDocumentDeserializer(settings, nextValue, null, strict, reportNullUnknownMembers);
+        }
+
+        @Override
+        public byte readByte(Schema schema) {
+            return strict ? (byte) readIntegral(Byte.MIN_VALUE, Byte.MAX_VALUE, "byte") : super.readByte(schema);
+        }
+
+        @Override
+        public short readShort(Schema schema) {
+            return strict ? (short) readIntegral(Short.MIN_VALUE, Short.MAX_VALUE, "short") : super.readShort(schema);
+        }
+
+        @Override
+        public int readInteger(Schema schema) {
+            return strict ? (int) readIntegral(Integer.MIN_VALUE, Integer.MAX_VALUE, "integer")
+                    : super.readInteger(schema);
+        }
+
+        @Override
+        public long readLong(Schema schema) {
+            return strict ? readIntegral(Long.MIN_VALUE, Long.MAX_VALUE, "long") : super.readLong(schema);
+        }
+
+        @Override
+        public BigInteger readBigInteger(Schema schema) {
+            if (!strict) {
+                return super.readBigInteger(schema);
+            }
+            if (settings.useStringForArbitraryPrecision()) {
+                try {
+                    return BigNumbers.parseBigInteger(stringValue("a string for BigInteger"));
+                } catch (NumberFormatException e) {
+                    throw new SerializationException("Invalid BigInteger value: " + describe(readDocument()), e);
+                }
+            }
+            try {
+                return BigNumbers.toBigIntegerExact(exactNumber());
+            } catch (ArithmeticException e) {
+                throw new SerializationException("Expected an integer value, but found " + describe(readDocument()), e);
+            }
+        }
+
+        @Override
+        public BigDecimal readBigDecimal(Schema schema) {
+            if (!strict) {
+                return super.readBigDecimal(schema);
+            }
+            if (settings.useStringForArbitraryPrecision()) {
+                try {
+                    return BigNumbers.parseBigDecimal(stringValue("a string for BigDecimal"));
+                } catch (NumberFormatException e) {
+                    throw new SerializationException("Invalid BigDecimal value: " + describe(readDocument()), e);
+                }
+            }
+            return BigNumbers.checkBigDecimalDigits(exactNumber());
+        }
+
+        @Override
+        public float readFloat(Schema schema) {
+            if (!strict) {
+                return super.readFloat(schema);
+            }
+            return (float) readFloatingPoint(true);
+        }
+
+        @Override
+        public double readDouble(Schema schema) {
+            return strict ? readFloatingPoint(false) : super.readDouble(schema);
+        }
+
+        // Numbers, and the strings that the JSON codecs use for the values that JSON cannot write as numbers.
+        private double readFloatingPoint(boolean single) {
+            var document = readDocument();
+            if (document instanceof StringDocument d) {
+                return switch (d.value()) {
+                    case "Infinity" -> Double.POSITIVE_INFINITY;
+                    case "-Infinity" -> Double.NEGATIVE_INFINITY;
+                    case "NaN" -> Double.NaN;
+                    default -> throw new SerializationException(
+                            "Expected " + (single ? "float" : "double") + ", but found " + describe(document));
+                };
+            }
+            return exactNumber().doubleValue();
+        }
+
+        private String stringValue(String expected) {
+            var document = readDocument();
+            if (document instanceof StringDocument d) {
+                return d.value();
+            }
+            throw new SerializationException("Expected " + expected + ", but found " + describe(document));
+        }
+
+        private long readIntegral(long min, long max, String shape) {
+            BigDecimal number = exactNumber();
+            try {
+                long result = number.longValueExact();
+                if (result >= min && result <= max) {
+                    return result;
+                }
+            } catch (ArithmeticException e) {
+                // Reported below.
+            }
+            throw new SerializationException("The number " + number + " is not a valid " + shape);
+        }
+
+        // The value of a number document without narrowing, which is exact for the types the JSON readers produce.
+        private BigDecimal exactNumber() {
+            var document = readDocument();
+            Number number = numberOf(document);
+            if (number == null) {
+                throw new SerializationException("Expected a number, but found " + describe(document));
+            }
+            return switch (number) {
+                case BigDecimal bd -> bd;
+                case BigInteger bi -> new BigDecimal(bi);
+                case Float f when f.isNaN() || f.isInfinite() ->
+                    throw new SerializationException("Expected a finite number, but found " + f);
+                case Double d when d.isNaN() || d.isInfinite() ->
+                    throw new SerializationException("Expected a finite number, but found " + d);
+                case Float f -> new BigDecimal(f.doubleValue());
+                case Double d -> new BigDecimal(d);
+                default -> BigDecimal.valueOf(number.longValue());
+            };
+        }
+
+        private static Number numberOf(Document document) {
+            return switch (document) {
+                case NumberDocument d -> d.value();
+                case ByteDocument d -> d.value();
+                case ShortDocument d -> d.value();
+                case IntegerDocument d -> d.value();
+                case LongDocument d -> d.value();
+                case FloatDocument d -> d.value();
+                case DoubleDocument d -> d.value();
+                case null, default -> null;
+            };
+        }
+
+        // Describes a value for an error message without the internals of the document.
+        private static String describe(Document document) {
+            if (document == null) {
+                return "null";
+            }
+            Number number = numberOf(document);
+            if (number != null) {
+                return "the number " + number;
+            }
+            if (document instanceof StringDocument d) {
+                String text = d.value();
+                return "the string \"" + (text.length() > 40 ? text.substring(0, 40) + "..." : text) + "\"";
+            }
+            return "a " + document.type().toString().toLowerCase(java.util.Locale.ROOT);
         }
 
         @Override
         public <T> void readStruct(Schema schema, T state, StructMemberConsumer<T> structMemberConsumer) {
+            // Only unions can carry @discriminated, so structures skip the extension lookup.
+            if (schema.type() == ShapeType.UNION) {
+                Schema structSchema = schema.isMember() ? schema.memberTarget() : schema;
+                var ext = structSchema.getExtension(JsonSchemaExtensions.KEY);
+                var discriminated = ext != null ? ext.discriminated() : null;
+                if (discriminated != null) {
+                    readDiscriminatedUnion(discriminated, state, structMemberConsumer);
+                    return;
+                }
+            }
+
             for (var member : schema.members()) {
-                var nextValue = readDocument().getMember(settings.fieldMapper().memberToField(member));
+                String field = settings.fieldMapper().memberToField(member);
+                if (hiddenField != null && hiddenField.equals(field)) {
+                    continue;
+                }
+                var nextValue = readDocument().getMember(field);
                 if (nextValue != null) {
                     structMemberConsumer.accept(state, member, deserializer(nextValue));
                 }
             }
+
+            if (strict) {
+                reportUnknownMembers(schema, state, structMemberConsumer);
+            }
+        }
+
+        // Reports the fields that no member reads, as the streaming readers do.
+        private <T> void reportUnknownMembers(Schema schema, T state, StructMemberConsumer<T> structMemberConsumer) {
+            var document = readDocument();
+            var fieldToMember = settings.fieldMapper().fieldToMember(schema);
+            for (var name : document.getMemberNames()) {
+                if (name.equals(hiddenField)
+                        || fieldToMember.member(name) != null
+                        || (document.getMember(name) == null && !reportNullUnknownMembers)) {
+                    continue;
+                }
+                if (schema.type() == ShapeType.STRUCTURE) {
+                    structMemberConsumer.unknownMember(state, name);
+                } else if (name.equals("__type")) {
+                    // Ignore __type on unknown union members.
+                    continue;
+                } else if (settings.forbidUnknownUnionMembers()) {
+                    throw new SerializationException("Unknown member " + name + " encountered");
+                } else {
+                    structMemberConsumer.unknownMember(state, name);
+                }
+            }
+        }
+
+        /**
+         * Reads a {@code @discriminated} union from its flat document form. The discriminator field identifies
+         * the active member, and that member's structure then reads its own fields from the same document, with the
+         * discriminator hidden so that a member whose serialized name collides with it does not receive it.
+         */
+        private <T> void readDiscriminatedUnion(
+                JsonSchemaExtensions.DiscriminatedData discriminated,
+                T state,
+                StructMemberConsumer<T> structMemberConsumer
+        ) {
+            Document document = readDocument();
+            String fieldName = discriminated.discriminatorFieldName();
+            Document discriminator = document.getMember(fieldName);
+
+            if (discriminator == null) {
+                // Without a discriminator, including in an empty object, no variant can be determined.
+                throw new SerializationException(
+                        "Discriminated union is missing a string discriminator field '" + fieldName + "'");
+            }
+            if (discriminator.type() != ShapeType.STRING) {
+                throw new SerializationException(
+                        "Discriminated union discriminator field '" + fieldName + "' must be a string");
+            }
+
+            String value = discriminator.asString();
+            Schema variant = discriminated.valueLookup().member(value);
+            if (variant == null) {
+                if (settings.forbidUnknownUnionMembers()) {
+                    throw new SerializationException("Unknown discriminator value " + value + " encountered");
+                }
+                structMemberConsumer.unknownMember(state, value);
+                return;
+            }
+
+            structMemberConsumer.accept(
+                    state,
+                    variant,
+                    new JsonDocumentDeserializer(settings, document, fieldName, strict, reportNullUnknownMembers));
         }
 
         @Override

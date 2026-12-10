@@ -1,0 +1,9 @@
+{
+  "FooDone": {
+    "minDelay": 1,
+    "maxDelay": 1,
+    "acceptors": [
+      {"state": "success", "matcher": {"output": {"path": "status", "expected": "DONE", "comparator": "stringEquals"}}}
+    ]
+  }
+}
