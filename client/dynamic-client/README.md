@@ -32,3 +32,24 @@ var result = client.call("CreateOrder", input).get();
 
 System.out.println(result);
 ```
+
+### Protocol selection
+If no protocol is set, the client picks one from the protocol traits applied to the service that have an
+implementation on the classpath. When more than one is available, the protocols in the protocol priority list come
+first, in list order, followed by the other protocols ordered by shape ID. The choice never depends on the order
+protocol implementations are discovered.
+
+The dynamic client has no protocol priority list of its own, so without one the protocols are only ordered by shape
+ID. Plugins can supply a list: when `aws-client-core` is on the classpath, `AwsProtocolPriorityPlugin` supplies the
+order AWS SDKs use for services with the `aws.api#service` trait. A list set with `protocolPriority` takes precedence
+over a list supplied by a plugin:
+
+```java
+var client = DynamicClient.builder()
+    .model(model)
+    .protocolPriority(List.of(ShapeId.from("aws.protocols#restJson1")))
+    .build();
+```
+
+The default order may change between releases. To always use a specific protocol, set it explicitly with `protocol`,
+which takes precedence over any priority list.
