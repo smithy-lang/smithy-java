@@ -18,6 +18,7 @@ import io.netty.handler.codec.http.LastHttpContent;
 import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import software.amazon.smithy.java.framework.model.UnknownOperationException;
+import software.amazon.smithy.java.http.api.HeaderUtils;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.server.core.CorsHeaders;
@@ -101,7 +102,11 @@ final class HttpRequestHandler extends ChannelDuplexHandler {
                     Unpooled.wrappedBuffer(serializedValue.asByteBuffer()));
             CorsHeaders.addCorsHeaders(job);
             response.headers().set(((NettyHttpHeaders) job.response().headers()).getNettyHeaders());
-            response.headers().set("content-length", serializedValue.contentLength());
+            setContentLength(
+                    response.headers(),
+                    job.response().getStatusCode(),
+                    job.request().method(),
+                    serializedValue.contentLength());
             if (serializedValue.contentType() != null) {
                 response.headers().set("content-type", serializedValue.contentType());
             }
@@ -111,5 +116,24 @@ final class HttpRequestHandler extends ChannelDuplexHandler {
                     HttpResponseStatus.INTERNAL_SERVER_ERROR);
         }
         channel.writeAndFlush(response);
+    }
+
+    /**
+     * Set Content-Length for a response whose written body is {@code bodyLength} bytes, following
+     * {@link HeaderUtils#responseContentLength}.
+     */
+    static void setContentLength(
+            io.netty.handler.codec.http.HttpHeaders headers,
+            int status,
+            String method,
+            long bodyLength
+    ) {
+        long declared = HeaderUtils.parseContentLength(headers.getAll("content-length"));
+        long contentLength = HeaderUtils.responseContentLength(status, method, declared, bodyLength);
+        if (contentLength < 0) {
+            headers.remove("content-length");
+        } else {
+            headers.set("content-length", contentLength);
+        }
     }
 }

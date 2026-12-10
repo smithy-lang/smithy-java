@@ -89,6 +89,8 @@ final class DefaultEventStreamWriter<IE extends SerializableStruct, T extends Se
                 throw new RuntimeException(error);
             }
 
+            // The stream may have been closed while waiting, which also releases the wait.
+            checkState();
             doWrite(event);
         } catch (InterruptedException e) {
             lastError = e;
@@ -208,8 +210,10 @@ final class DefaultEventStreamWriter<IE extends SerializableStruct, T extends Se
     public void closeWithError(Exception e) {
         Objects.requireNonNull(e, "exception");
         if (closed.compareAndSet(false, true)) {
-            pipeStream.completeWithError(e);
             lastError = e;
+            pipeStream.completeWithError(e);
+            // Release producers waiting for activation, which will never happen now.
+            readyLatch.countDown();
         }
     }
 
@@ -222,12 +226,15 @@ final class DefaultEventStreamWriter<IE extends SerializableStruct, T extends Se
             // Check if the event encoder requires to send a closing frame, and if so encode it and send
             // it before closing the stream. The closing frame is defined by the protocol and/or the
             // auth scheme used to sign the frames, e.g., SigV4 requires to send an empty trailing frame.
-            var frame = eventEncoder.closingFrame();
+            // The encoder is only set on activation; a stream closed before then has nothing to terminate.
+            var frame = eventEncoder == null ? null : eventEncoder.closingFrame();
             if (frame != null) {
                 var encoded = frameEncoder.encode(frame);
                 pipeStream.write(encoded);
             }
             pipeStream.complete();
+            // Release producers waiting for activation, which will never happen now.
+            readyLatch.countDown();
         }
     }
 

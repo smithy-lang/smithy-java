@@ -89,7 +89,49 @@ final class HostLabelSerializer extends SpecificShapeSerializer implements Shape
             if (!schema.hasTrait(TraitKey.HOST_LABEL_TRAIT)) {
                 return;
             }
+            if (value == null) {
+                // Leave the label unset so flush reports it as missing.
+                return;
+            }
+            validateHostLabel(schema.memberName(), value);
             serializer.labelMap.put(schema.memberName(), value);
+        }
+
+        // Bit `c` of LABEL_LOW (c in 0..63) or bit `c - 64` of LABEL_HIGH (c in 64..127) is set iff `c` may
+        // appear in a host label: lowercase ASCII letters, digits, '-' and '.'.
+        private static final long LABEL_LOW;
+        private static final long LABEL_HIGH;
+
+        static {
+            long low = 0;
+            long high = 0;
+            for (char c = '0'; c <= '9'; c++) {
+                low |= 1L << c;
+            }
+            low |= 1L << '-';
+            low |= 1L << '.';
+            for (char c = 'a'; c <= 'z'; c++) {
+                high |= 1L << (c - 64);
+            }
+            LABEL_LOW = low;
+            LABEL_HIGH = high;
+        }
+
+        private static void validateHostLabel(String member, String value) {
+            if (value.isEmpty()) {
+                throw invalidHostLabel(member);
+            }
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (c >= 128 || !(c < 64 ? ((LABEL_LOW >>> c) & 1L) != 0L : ((LABEL_HIGH >>> (c - 64)) & 1L) != 0L)) {
+                    throw invalidHostLabel(member);
+                }
+            }
+        }
+
+        private static SerializationException invalidHostLabel(String member) {
+            return new SerializationException("Invalid value for host label `" + member
+                    + "`: must be a non-empty string of lowercase ASCII letters, digits, '-' or '.'");
         }
 
         @Override

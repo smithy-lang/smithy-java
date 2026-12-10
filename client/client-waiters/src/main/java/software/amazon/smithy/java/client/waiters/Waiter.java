@@ -14,7 +14,9 @@ import software.amazon.smithy.java.client.core.RequestOverrideConfig;
 import software.amazon.smithy.java.client.waiters.backoff.BackoffStrategy;
 import software.amazon.smithy.java.client.waiters.matching.Matcher;
 import software.amazon.smithy.java.core.error.ModeledException;
+import software.amazon.smithy.java.core.schema.ApiOperation;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
+import software.amazon.smithy.utils.SmithyInternalApi;
 
 /**
  * Waiters are used to poll a resource until a desired state is reached, or until it is determined that the resource
@@ -183,6 +185,84 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
     public static <I extends SerializableStruct,
             O extends SerializableStruct> Builder<I, O> builder(Waitable<I, O> pollingFunction) {
         return new Builder<>(pollingFunction);
+    }
+
+    /**
+     * Create a waiter from a waiter modeled with the {@code smithy.waiters#waitable} trait on an operation.
+     *
+     * <p>The operation's schema must carry the {@code waitable} trait. Schemas created from a model, such as those
+     * used by dynamic clients, include it.
+     *
+     * <p>Example usage with a dynamic client<pre>{@code
+     * var operation = client.getOperation("GetFoo");
+     * Waiter<StructDocument, StructDocument> waiter = Waiter.fromModel(
+     *         (input, override) -> (StructDocument) client.call("GetFoo", input, override),
+     *         operation,
+     *         "FooExists");
+     * var input = (StructDocument) client.createStruct(
+     *         operation.inputSchema().id(),
+     *         Document.ofObject(Map.of("id", "my-id")));
+     * waiter.wait(input, Duration.ofMinutes(5));
+     * }</pre>
+     *
+     * @param pollingFunction Client call that will be used to poll for the resource state.
+     * @param operation Operation that defines the waiter.
+     * @param waiterName Name of the waiter, as modeled in the {@code waitable} trait.
+     * @return the waiter.
+     * @param <I> Input shape type
+     * @param <O> Output shape type
+     * @throws IllegalArgumentException if the operation does not define the waiter.
+     */
+    public static <I extends SerializableStruct, O extends SerializableStruct> Waiter<I, O> fromModel(
+            Waitable<I, O> pollingFunction,
+            ApiOperation<I, O> operation,
+            String waiterName
+    ) {
+        return WaiterDefinitions.fromModel(pollingFunction, operation, waiterName);
+    }
+
+    /**
+     * Create a waiter from a modeled Smithy waiter definition.
+     *
+     * <p>Acceptors are evaluated in their modeled order, and the modeled minimum and maximum delays configure the
+     * default backoff strategy.
+     *
+     * @param pollingFunction Client call that will be used to poll for the resource state.
+     * @param definition Modeled waiter definition.
+     * @return the waiter.
+     * @param <I> Input shape type
+     * @param <O> Output shape type
+     */
+    public static <I extends SerializableStruct, O extends SerializableStruct> Waiter<I, O> fromDefinition(
+            Waitable<I, O> pollingFunction,
+            software.amazon.smithy.waiters.Waiter definition
+    ) {
+        return WaiterDefinitions.fromDefinition(pollingFunction, definition);
+    }
+
+    /**
+     * Create a waiter from definitions bundled as a resource next to a class.
+     *
+     * <p>The resource is named {@code <SimpleName>.waiters.json}, lives in the same package as {@code owner}, and
+     * contains a JSON object that maps waiter names to modeled waiter definitions. It is read once per class, the
+     * first time one of its waiters is requested. Generated waiter containers use this method.
+     *
+     * @param pollingFunction Client call that will be used to poll for the resource state.
+     * @param owner Class the definitions are bundled with.
+     * @param waiterName Name of the waiter.
+     * @return the waiter.
+     * @param <I> Input shape type
+     * @param <O> Output shape type
+     * @throws IllegalArgumentException if no waiter with the given name is bundled with the class.
+     * @throws IllegalStateException if the resource is missing.
+     */
+    @SmithyInternalApi
+    public static <I extends SerializableStruct, O extends SerializableStruct> Waiter<I, O> fromResource(
+            Waitable<I, O> pollingFunction,
+            Class<?> owner,
+            String waiterName
+    ) {
+        return WaiterDefinitions.fromResource(pollingFunction, owner, waiterName);
     }
 
     /**

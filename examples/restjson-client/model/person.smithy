@@ -42,7 +42,7 @@ operation PutPerson {
 
         @notProperty
         @httpQueryParams
-        queryParams: MapListString
+        queryParams: {String: ListOfString}
     }
 
     output := for Person {

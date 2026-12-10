@@ -112,4 +112,18 @@ class RouteTest {
         assertTrue(route.usesProxy());
         assertFalse(direct.usesProxy());
     }
+
+    @Test
+    void toStringRedactsProxyCredentials() {
+        var proxy = ProxyConfiguration.withBasicAuth(
+                SmithyUri.of("http://u:uisecret@proxy.example:3128"),
+                ProxyConfiguration.ProxyType.HTTP,
+                "user",
+                "proxysecret");
+        var str = Route.viaProxy("https", "example.com", 443, proxy).toString();
+
+        assertFalse(str.contains("proxysecret"), str);
+        assertFalse(str.contains("uisecret"), str);
+        assertTrue(str.contains("proxy.example"), str);
+    }
 }
