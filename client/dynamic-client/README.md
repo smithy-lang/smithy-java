@@ -33,6 +33,21 @@ var result = client.call("CreateOrder", input).get();
 System.out.println(result);
 ```
 
+### Waiters and paginators
+Waiters modeled with the `smithy.waiters#waitable` trait and operations modeled with the `paginated` trait can be
+used by name:
+
+```java
+// Wait for a modeled waiter, converting the input to the operation's input structure
+var result = client.waiter("OrderReady").waitFor(Map.of("id", "1234"), Duration.ofMinutes(5));
+System.out.println(result.expectOutput());
+
+// Paginate an operation. Service-level paginated settings are merged with the operation's.
+for (var page : client.paginate("ListOrders", Map.of("status", "OPEN"))) {
+    System.out.println(page.getMember("orders"));
+}
+```
+
 ### Protocol selection
 If no protocol is set, the client picks one from the protocol traits applied to the service that have an
 implementation on the classpath. When more than one is available, the protocols in the protocol priority list come

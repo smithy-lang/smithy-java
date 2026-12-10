@@ -45,7 +45,9 @@ final class DefaultSyncPaginator<I extends SerializableStruct, O extends Seriali
 
         if (pageSizeMember != null) {
             var pageSizeSchema = input.schema().member(pageSizeMember);
-            pageSize = input.getMemberValue(pageSizeSchema);
+            // The page size is optional: when it isn't set, the service's default page size is used.
+            Number value = input.getMemberValue(pageSizeSchema);
+            pageSize = value == null ? 0 : value.intValue();
         }
 
         this.extractor = new PaginationTokenExtractor(
@@ -85,7 +87,8 @@ final class DefaultSyncPaginator<I extends SerializableStruct, O extends Seriali
                 }
 
                 // Get a new version of the original input with the new token and max value injected.
-                var input = inputFactory.create(nextToken, maxItems);
+                // A page size of 0 means none was set, so the input's own page size (if any) is left unchanged.
+                var input = inputFactory.create(nextToken, maxItems > 0 ? maxItems : null);
                 var output = call.call(input, overrideConfig);
                 var res = extractor.extract(output);
 

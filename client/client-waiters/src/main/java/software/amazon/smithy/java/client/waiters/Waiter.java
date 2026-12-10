@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import software.amazon.smithy.java.client.core.RequestOverrideConfig;
 import software.amazon.smithy.java.client.waiters.backoff.BackoffStrategy;
 import software.amazon.smithy.java.client.waiters.matching.Matcher;
@@ -38,13 +39,19 @@ import software.amazon.smithy.utils.SmithyInternalApi;
  * waiter.wait(GetFooInput.builder().id("my-id").build(), 1000);
  * }</pre>
  *
+ * <p>Waiters may be subclassed to add convenience overloads, such as methods that accept other input types and
+ * delegate to {@link #waitFor(SerializableStruct, Duration)}. Subclasses are created from an existing waiter using
+ * {@link #Waiter(Waiter)}. The waiting and configuration methods are final, so a subclass adds behavior but can't
+ * change how waiting works.
+ *
  * @param <I> Input type of resource polling function.
  * @param <O> Output type of resource polling function.
  * @see <a href="https://smithy.io/2.0/additional-specs/waiters.html">Waiter Specification</a>
  */
-public final class Waiter<I extends SerializableStruct, O extends SerializableStruct> implements WaiterSettings {
+public class Waiter<I extends SerializableStruct, O extends SerializableStruct> implements WaiterSettings {
     private final Waitable<I, O> pollingFunction;
     private final List<Acceptor<I, O>> acceptors;
+    private final String name;
     private BackoffStrategy backoffStrategy;
     private RequestOverrideConfig overrideConfig;
 
@@ -52,6 +59,25 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
         this.pollingFunction = builder.pollingFunction;
         this.acceptors = Collections.unmodifiableList(builder.acceptors);
         this.backoffStrategy = Objects.requireNonNullElse(builder.backoffStrategy, BackoffStrategy.getDefault());
+        this.name = builder.name;
+    }
+
+    /**
+     * Create a waiter that uses the configuration of another waiter.
+     *
+     * <p>The new waiter uses the polling function, acceptors, and name of {@code other}, along with the backoff
+     * strategy and override config {@code other} has when this constructor is called. Later changes to either waiter's
+     * settings don't affect the other.
+     *
+     * @param other Waiter to copy the configuration of.
+     */
+    protected Waiter(Waiter<I, O> other) {
+        Objects.requireNonNull(other, "other cannot be null");
+        this.pollingFunction = other.pollingFunction;
+        this.acceptors = other.acceptors;
+        this.name = other.name;
+        this.backoffStrategy = other.backoffStrategy;
+        this.overrideConfig = other.overrideConfig;
     }
 
     /**
@@ -61,7 +87,7 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
      * @param maxWaitTime maximum amount of time for waiter to wait.
      * @throws WaiterFailureException if the waiter reaches a FAILURE state
      */
-    public void wait(I input, Duration maxWaitTime) {
+    public final void wait(I input, Duration maxWaitTime) {
         wait(input, maxWaitTime.toMillis());
     }
 
@@ -72,9 +98,50 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
      * @param maxWaitTimeMillis maximum wait time
      * @throws WaiterFailureException if the waiter reaches a FAILURE state
      */
-    public void wait(I input, long maxWaitTimeMillis) {
+    public final void wait(I input, long maxWaitTimeMillis) {
+        poll(input, maxWaitTimeMillis, backoffStrategy, overrideConfig);
+    }
+
+    /**
+     * Wait for the resource to reach a terminal state and return the result of the wait.
+     *
+     * <p>Uses the backoff strategy and override config configured on this waiter.
+     *
+     * @param input Input to use for polling function.
+     * @param maxWaitTime maximum amount of time for waiter to wait.
+     * @return the result of the wait, including the output of the final poll, if any.
+     * @throws WaiterFailureException if the waiter reaches a FAILURE state, times out, or fails while polling.
+     */
+    public final WaiterResult<O> waitFor(I input, Duration maxWaitTime) {
+        return poll(input, maxWaitTime.toMillis(), backoffStrategy, overrideConfig);
+    }
+
+    /**
+     * Wait for the resource to reach a terminal state using the given options, and return the result of the wait.
+     *
+     * <p>Settings that {@code options} leaves unset fall back to the backoff strategy and override config configured
+     * on this waiter.
+     *
+     * @param input Input to use for polling function.
+     * @param options Options that configure this wait.
+     * @return the result of the wait, including the output of the final poll, if any.
+     * @throws WaiterFailureException if the waiter reaches a FAILURE state, times out, or fails while polling.
+     */
+    public final WaiterResult<O> waitFor(I input, WaitOptions options) {
+        Objects.requireNonNull(options, "options cannot be null");
+        var backoff = Objects.requireNonNullElse(options.backoffStrategy(), backoffStrategy);
+        var override = options.overrideConfig() != null ? options.overrideConfig() : overrideConfig;
+        return poll(input, options.maxWaitTime().toMillis(), backoff, override);
+    }
+
+    private WaiterResult<O> poll(
+            I input,
+            long maxWaitTimeMillis,
+            BackoffStrategy backoff,
+            RequestOverrideConfig override
+    ) {
         int attemptNumber = 0;
-        long startTime = System.currentTimeMillis();
+        long startNanos = System.nanoTime();
 
         while (true) {
             attemptNumber++;
@@ -83,7 +150,7 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
             O output = null;
             // Execute call to get input and output types
             try {
-                output = pollingFunction.poll(input, overrideConfig);
+                output = pollingFunction.poll(input, override);
             } catch (ModeledException modeledException) {
                 exception = modeledException;
             } catch (Exception exc) {
@@ -91,7 +158,7 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
                         .message("Waiter encountered unexpected, unmodeled exception while polling.")
                         .attemptNumber(attemptNumber)
                         .cause(exc)
-                        .totalTimeMillis(System.currentTimeMillis() - startTime)
+                        .totalTimeMillis(elapsedMillis(startNanos))
                         .build();
             }
 
@@ -103,24 +170,30 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
                         .message("Waiter encountered unexpected exception.")
                         .cause(exc)
                         .attemptNumber(attemptNumber)
-                        .totalTimeMillis(System.currentTimeMillis() - startTime)
+                        .totalTimeMillis(elapsedMillis(startNanos))
                         .build();
             }
 
             switch (state) {
                 case SUCCESS:
-                    return;
+                    var errorType = exception == null ? null : exception.schema().id().getName();
+                    var elapsed = Duration.ofNanos(System.nanoTime() - startNanos);
+                    return new WaiterResult<>(name, output, errorType, attemptNumber, elapsed);
                 case RETRY:
-                    waitToRetry(attemptNumber, maxWaitTimeMillis, startTime);
+                    waitToRetry(attemptNumber, maxWaitTimeMillis, startNanos, backoff);
                     break;
                 case FAILURE:
                     throw WaiterFailureException.builder()
                             .message("Waiter reached terminal, FAILURE state")
                             .attemptNumber(attemptNumber)
-                            .totalTimeMillis(System.currentTimeMillis() - startTime)
+                            .totalTimeMillis(elapsedMillis(startNanos))
                             .build();
             }
         }
+    }
+
+    private static long elapsedMillis(long startNanos) {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
     }
 
     private WaiterState resolveState(I input, O output, ModeledException exception) {
@@ -140,8 +213,13 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
         return WaiterState.RETRY;
     }
 
-    private void waitToRetry(int attemptNumber, long maxWaitTimeMillis, long startTimeMillis) {
-        long elapsedTimeMillis = System.currentTimeMillis() - startTimeMillis;
+    private static void waitToRetry(
+            int attemptNumber,
+            long maxWaitTimeMillis,
+            long startNanos,
+            BackoffStrategy backoff
+    ) {
+        long elapsedTimeMillis = elapsedMillis(startNanos);
         long remainingTime = maxWaitTimeMillis - elapsedTimeMillis;
 
         if (remainingTime < 0) {
@@ -151,7 +229,7 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
                     .totalTimeMillis(elapsedTimeMillis)
                     .build();
         }
-        var delay = backoffStrategy.computeNextDelayInMills(attemptNumber, remainingTime);
+        var delay = backoff.computeNextDelayInMills(attemptNumber, remainingTime);
         try {
             Thread.sleep(delay);
         } catch (InterruptedException e) {
@@ -159,18 +237,30 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
             throw WaiterFailureException.builder()
                     .message("Waiter interrupted while waiting to retry.")
                     .attemptNumber(attemptNumber)
-                    .totalTimeMillis(System.currentTimeMillis() - startTimeMillis)
+                    .totalTimeMillis(elapsedMillis(startNanos))
                     .build();
         }
     }
 
+    /**
+     * Get the name of the waiter.
+     *
+     * <p>Waiters created from a modeled {@code waitable} trait with {@link #fromModel} or {@link #fromResource} use
+     * the modeled waiter name. Other waiters have the name given to {@link Builder#name(String)}, if any.
+     *
+     * @return the waiter name, or null if the waiter has no name.
+     */
+    public final String name() {
+        return name;
+    }
+
     @Override
-    public void backoffStrategy(BackoffStrategy backoffStrategy) {
+    public final void backoffStrategy(BackoffStrategy backoffStrategy) {
         this.backoffStrategy = Objects.requireNonNull(backoffStrategy, "backoffStrategy cannot be null.");
     }
 
     @Override
-    public void overrideConfig(RequestOverrideConfig overrideConfig) {
+    public final void overrideConfig(RequestOverrideConfig overrideConfig) {
         this.overrideConfig = Objects.requireNonNull(overrideConfig, "overrideConfig cannot be null.");
     }
 
@@ -194,31 +284,34 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
      * used by dynamic clients, include it.
      *
      * <p>Example usage with a dynamic client<pre>{@code
-     * var operation = client.getOperation("GetFoo");
+     * ApiOperation<StructDocument, StructDocument> operation = client.getOperation("GetFoo");
      * Waiter<StructDocument, StructDocument> waiter = Waiter.fromModel(
-     *         (input, override) -> (StructDocument) client.call("GetFoo", input, override),
      *         operation,
-     *         "FooExists");
+     *         "FooExists",
+     *         (input, override) -> (StructDocument) client.call("GetFoo", input, override));
      * var input = (StructDocument) client.createStruct(
      *         operation.inputSchema().id(),
      *         Document.ofObject(Map.of("id", "my-id")));
-     * waiter.wait(input, Duration.ofMinutes(5));
+     * WaiterResult<StructDocument> result = waiter.waitFor(input, Duration.ofMinutes(5));
      * }</pre>
      *
-     * @param pollingFunction Client call that will be used to poll for the resource state.
+     * <p>{@code DynamicClient#waiter(String)} wraps this method and is the simpler way to use modeled waiters with a
+     * dynamic client.
+     *
      * @param operation Operation that defines the waiter.
      * @param waiterName Name of the waiter, as modeled in the {@code waitable} trait.
+     * @param pollingFunction Client call that will be used to poll for the resource state.
      * @return the waiter.
      * @param <I> Input shape type
      * @param <O> Output shape type
      * @throws IllegalArgumentException if the operation does not define the waiter.
      */
     public static <I extends SerializableStruct, O extends SerializableStruct> Waiter<I, O> fromModel(
-            Waitable<I, O> pollingFunction,
             ApiOperation<I, O> operation,
-            String waiterName
+            String waiterName,
+            Waitable<I, O> pollingFunction
     ) {
-        return WaiterDefinitions.fromModel(pollingFunction, operation, waiterName);
+        return WaiterDefinitions.fromModel(operation, waiterName, pollingFunction);
     }
 
     /**
@@ -275,6 +368,7 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
         private final List<Acceptor<I, O>> acceptors = new ArrayList<>();
         private final Waitable<I, O> pollingFunction;
         private BackoffStrategy backoffStrategy;
+        private String name;
 
         private Builder(Waitable<I, O> pollingFunction) {
             this.pollingFunction = pollingFunction;
@@ -321,6 +415,17 @@ public final class Waiter<I extends SerializableStruct, O extends SerializableSt
          */
         public Builder<I, O> backoffStrategy(BackoffStrategy backoffStrategy) {
             this.backoffStrategy = Objects.requireNonNull(backoffStrategy, "backoffStrategy cannot be null");
+            return this;
+        }
+
+        /**
+         * Set the name of the waiter, used to describe the waiter in results and errors.
+         *
+         * @param name Name of the waiter.
+         * @return this builder
+         */
+        public Builder<I, O> name(String name) {
+            this.name = name;
             return this;
         }
 

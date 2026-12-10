@@ -5,19 +5,24 @@
 
 package software.amazon.smithy.java.dynamicclient;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import software.amazon.smithy.java.client.core.Client;
 import software.amazon.smithy.java.client.core.RequestOverrideConfig;
+import software.amazon.smithy.java.client.core.pagination.Paginator;
+import software.amazon.smithy.java.client.waiters.Waiter;
 import software.amazon.smithy.java.core.error.CallException;
 import software.amazon.smithy.java.core.error.ModeledException;
 import software.amazon.smithy.java.core.schema.ApiOperation;
 import software.amazon.smithy.java.core.schema.ApiService;
 import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
+import software.amazon.smithy.java.core.schema.TraitKey;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.dynamicclient.plugins.DetectProtocolPlugin;
@@ -32,6 +37,7 @@ import software.amazon.smithy.model.shapes.OperationShape;
 import software.amazon.smithy.model.shapes.ServiceShape;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.shapes.ToShapeId;
+import software.amazon.smithy.waiters.WaitableTrait;
 
 /**
  * A client that can call a service using a Smithy model directly without any codegen.
@@ -56,6 +62,9 @@ import software.amazon.smithy.model.shapes.ToShapeId;
  * document as a {@code DataStream} or {@code EventStream} value (see {@link Document#of(software.amazon.smithy.java
  * .core.schema.Schema, software.amazon.smithy.java.io.datastream.DataStream)} and the {@code EventStream} overload),
  * rather than being buffered into a finite document.
+ *
+ * <p>Modeled waiters are available by name using {@link #waiter(String)}, and paginated operations can be paginated
+ * using {@link #paginate(String, Document)}.
  */
 public final class DynamicClient extends Client {
 
@@ -68,6 +77,9 @@ public final class DynamicClient extends Client {
     private final Map<ShapeId, OperationShape> operationIds = new HashMap<>();
     private final TypeRegistry serviceErrorRegistry;
     private final ApiService apiService;
+    // Waiter names are unique within a service closure, so they map to the single operation that defines them.
+    private final Map<String, OperationShape> waiterOperations = new TreeMap<>();
+    private final ConcurrentMap<String, DynamicWaiter> waiters = new ConcurrentHashMap<>();
 
     private DynamicClient(
             Builder builder,
@@ -86,6 +98,12 @@ public final class DynamicClient extends Client {
         for (var operation : TopDownIndex.of(model).getContainedOperations(service)) {
             operationNames.put(operation.getId().getName(), operation);
             operationIds.put(operation.getId(), operation);
+            var waitable = operation.getTrait(WaitableTrait.class).orElse(null);
+            if (waitable != null) {
+                for (var waiterName : waitable.getWaiters().keySet()) {
+                    waiterOperations.put(waiterName, operation);
+                }
+            }
         }
 
         // Build and register service-wide errors.
@@ -178,6 +196,87 @@ public final class DynamicClient extends Client {
     }
 
     /**
+     * Get a waiter modeled with the {@code smithy.waiters#waitable} trait on an operation of the service.
+     *
+     * <p>Waiters are created once and reused.
+     *
+     * @param name Name of the waiter, as modeled in the {@code waitable} trait.
+     * @return the waiter.
+     * @throws IllegalArgumentException if no operation of the service defines a waiter with the given name.
+     */
+    public DynamicWaiter waiter(String name) {
+        var waiter = waiters.get(name);
+        if (waiter != null) {
+            return waiter;
+        }
+        var shape = waiterOperations.get(name);
+        if (shape == null) {
+            throw new IllegalArgumentException(String.format(
+                    "Waiter '%s' not found in service '%s'. Available waiters: %s",
+                    name,
+                    service.getId(),
+                    waiterOperations.keySet()));
+        }
+        return waiters.computeIfAbsent(name, n -> createWaiter(n, shape));
+    }
+
+    private DynamicWaiter createWaiter(String name, OperationShape shape) {
+        var operation = getApiOperation(shape.getId());
+        Waiter<StructDocument, StructDocument> waiter = Waiter.fromModel(
+                operation,
+                name,
+                (input, override) -> call(input, operation, override));
+        return new DynamicWaiter(waiter, operation, service.getId());
+    }
+
+    /**
+     * Get the names of the waiters modeled on operations of the service.
+     *
+     * @return the sorted waiter names.
+     */
+    public Set<String> waiterNames() {
+        return Collections.unmodifiableSet(waiterOperations.keySet());
+    }
+
+    /**
+     * Paginate a paginated operation, using {@link Document#ofObject(Object)} to create the input.
+     *
+     * @param operation Name of the paginated operation.
+     * @param input Input to use as the basis of each paginated request.
+     * @return the paginator.
+     * @throws IllegalArgumentException if the operation is not found or is not paginated.
+     * @see #paginate(String, Document)
+     */
+    public Paginator<StructDocument> paginate(String operation, Map<String, Object> input) {
+        return paginate(operation, Document.ofObject(input));
+    }
+
+    /**
+     * Paginate a paginated operation.
+     *
+     * <p>The operation's {@code paginated} trait is merged with the service's {@code paginated} trait, so operations
+     * that rely on service-level pagination settings can be paginated. No requests are sent until the paginator is
+     * iterated.
+     *
+     * @param operation Name of the paginated operation.
+     * @param input Input to use as the basis of each paginated request.
+     * @return the paginator.
+     * @throws IllegalArgumentException if the operation is not found or is not paginated.
+     */
+    public Paginator<StructDocument> paginate(String operation, Document input) {
+        var apiOperation = getApiOperation(operation);
+        var trait = apiOperation.schema().getTrait(TraitKey.PAGINATED_TRAIT);
+        if (trait == null || trait.getInputToken().isEmpty() || trait.getOutputToken().isEmpty()) {
+            throw new IllegalArgumentException(String.format(
+                    "Operation '%s' in service '%s' is not paginated",
+                    operation,
+                    service.getId()));
+        }
+        var inputStruct = StructDocument.of(apiOperation.inputSchema(), input, service.getId());
+        return Paginator.paginate(inputStruct, apiOperation, (i, override) -> call(i, apiOperation, override));
+    }
+
+    /**
      * Create a {@link SerializableStruct} from a schema and document.
      *
      * @param shape Shape to mimic by the struct. The shape ID must be found in the model.
@@ -231,9 +330,19 @@ public final class DynamicClient extends Client {
 
         private Builder() {}
 
+        /**
+         * Create the client.
+         *
+         * @return the created client.
+         * @throws IllegalStateException if no model is set, or if no service is set and the model doesn't contain
+         *     exactly one service.
+         */
         @Override
         public DynamicClient build() {
-            var model = configBuilder().context().expect(MODEL);
+            var model = configBuilder().context().get(MODEL);
+            if (model == null) {
+                throw new IllegalStateException("Missing required context property: " + MODEL);
+            }
 
             // This stuff really can't be a plugin.
             var service = serviceId();
@@ -247,10 +356,10 @@ public final class DynamicClient extends Client {
                     shape = serviceShapes.iterator().next();
                     putConfig(SERVICE_ID, shape.getId());
                 } else if (serviceShapes.size() > 1) {
-                    throw new NullPointerException(
+                    throw new IllegalStateException(
                             "No `service` set, and the model contains multiple services: " + serviceShapes);
                 } else {
-                    throw new NullPointerException("`service` is not set, and the model contains no services");
+                    throw new IllegalStateException("`service` is not set, and the model contains no services");
                 }
             }
 

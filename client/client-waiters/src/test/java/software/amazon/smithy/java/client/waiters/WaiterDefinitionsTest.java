@@ -7,6 +7,7 @@ package software.amazon.smithy.java.client.waiters;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -106,7 +107,7 @@ public class WaiterDefinitionsTest {
         var client = new MockClient(ID, List.of());
 
         var e = assertThrows(IllegalArgumentException.class,
-                () -> Waiter.fromModel(client::getFoosSync, new TestOperationWaitable(), "FooDone"));
+                () -> Waiter.fromModel(new TestOperationWaitable(), "FooDone", client::getFoosSync));
 
         assertThat(e.getMessage(), containsString("smithy.waiters#waitable"));
     }
@@ -185,14 +186,15 @@ public class WaiterDefinitionsTest {
 
         var operation = client.getOperation("GetBuild");
         Waiter<StructDocument, StructDocument> waiter = Waiter.fromModel(
-                (input, override) -> (StructDocument) client.call("GetBuild", input, override),
                 operation,
-                "BuildDone");
+                "BuildDone",
+                (input, override) -> (StructDocument) client.call("GetBuild", input, override));
         waiter.backoffStrategy((attempt, remaining) -> 0);
         var input = (StructDocument) client.createStruct(
                 operation.inputSchema().id(),
                 Document.ofObject(Map.of("id", "1")));
 
+        assertThat(waiter.name(), equalTo("BuildDone"));
         assertDoesNotThrow(() -> waiter.wait(input, Duration.ofSeconds(5)));
         assertThat(queue.remaining(), is(0));
     }
@@ -211,15 +213,15 @@ public class WaiterDefinitionsTest {
                 .build();
         var operation = client.getOperation("GetBuild");
         Waiter<StructDocument, StructDocument> waiter = Waiter.fromModel(
-                (input, override) -> (StructDocument) client.call("GetBuild", input, override),
                 operation,
-                "BuildDone");
+                "BuildDone",
+                (input, override) -> (StructDocument) client.call("GetBuild", input, override));
         var input = (StructDocument) client.createStruct(operation.inputSchema().id(), Document.ofObject(Map.of()));
 
         assertThrows(WaiterFailureException.class, () -> waiter.wait(input, Duration.ofSeconds(5)));
 
         var e = assertThrows(IllegalArgumentException.class,
-                () -> Waiter.fromModel((i, o) -> i, operation, "Missing"));
+                () -> Waiter.fromModel(operation, "Missing", (i, o) -> i));
         assertThat(e.getMessage(), containsString("BuildDone"));
     }
 

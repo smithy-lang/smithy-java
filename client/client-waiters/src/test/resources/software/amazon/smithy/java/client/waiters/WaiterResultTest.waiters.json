@@ -1,0 +1,9 @@
+{
+  "SprocketDeleted": {
+    "minDelay": 1,
+    "maxDelay": 1,
+    "acceptors": [
+      {"state": "success", "matcher": {"errorType": "NotFound"}}
+    ]
+  }
+}
