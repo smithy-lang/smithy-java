@@ -82,7 +82,6 @@ public class ClientTest {
 
     // TODO: this requires updates each time we add new auto or default plugins, but it's a useful test.
     private static final List<Class<?>> EXPECTED_PLUGIN_CLASSES = Arrays.asList(
-            DetectProtocolPlugin.class,
             DefaultPlugin.class,
             DiscoverTransportPlugin.class,
             ApplyModelRetryInfoPlugin.class,
@@ -93,7 +92,9 @@ public class ClientTest {
             RequestCompressionPlugin.class,
             HttpChecksumPlugin.class,
             SimpleAuthDetectionPlugin.class,
-            FooPlugin.class);
+            FooPlugin.class,
+            // DynamicClient adds DetectProtocolPlugin after the plugins added to its builder.
+            DetectProtocolPlugin.class);
 
     @Test
     public void pluginIntegrationTest() {

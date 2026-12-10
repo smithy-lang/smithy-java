@@ -12,6 +12,11 @@ dependencies {
     api(project(":aws:aws-auth-api"))
     api(project(":auth-api"))
     implementation(project(":aws:aws-credential-chain"))
+    implementation(libs.smithy.aws.traits)
+
+    testImplementation(project(":client:dynamic-client"))
+    testImplementation(project(":aws:client:aws-client-awsjson"))
+    testImplementation(project(":client:client-rpcv2-cbor"))
 }
 
 tasks {

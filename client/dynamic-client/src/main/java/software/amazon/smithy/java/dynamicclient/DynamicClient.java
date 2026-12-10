@@ -22,6 +22,7 @@ import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.dynamicclient.plugins.DetectProtocolPlugin;
 import software.amazon.smithy.java.dynamicclient.settings.ModelSetting;
+import software.amazon.smithy.java.dynamicclient.settings.ProtocolPrioritySetting;
 import software.amazon.smithy.java.dynamicclient.settings.ServiceIdSetting;
 import software.amazon.smithy.java.dynamicschemas.SchemaConverter;
 import software.amazon.smithy.java.dynamicschemas.StructDocument;
@@ -226,7 +227,7 @@ public final class DynamicClient extends Client {
      * Builder used to create a DynamicClient.
      */
     public static final class Builder extends Client.Builder<DynamicClient, Builder>
-            implements ModelSetting<Builder>, ServiceIdSetting<Builder> {
+            implements ModelSetting<Builder>, ServiceIdSetting<Builder>, ProtocolPrioritySetting<Builder> {
 
         private Builder() {}
 
@@ -260,11 +261,9 @@ public final class DynamicClient extends Client {
             var apiService = new DynamicApiService(serviceSchema);
             configBuilder().service(apiService);
 
-            // Detecting a transport happens first when building a client. But we need to detect a protocol before
-            // event that happens. So do that here manually.
-            if (configBuilder().pluginPredicate().test(DetectProtocolPlugin.INSTANCE)) {
-                DetectProtocolPlugin.INSTANCE.configureClient(configBuilder());
-            }
+            // Detect the protocol in the FIRST phase, after the plugins added before it (including auto plugins), so
+            // they can supply a protocol priority list. The plugin also discovers a transport for the protocol.
+            configBuilder().addPlugin(DetectProtocolPlugin.INSTANCE);
 
             var client = new DynamicClient(this, converter, shape, model, apiService);
             apiService.bind(client);
