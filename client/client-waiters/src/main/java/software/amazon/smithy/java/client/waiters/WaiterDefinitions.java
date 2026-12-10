@@ -49,8 +49,17 @@ final class WaiterDefinitions {
             Waiter.Waitable<I, O> pollingFunction,
             software.amazon.smithy.waiters.Waiter definition
     ) {
+        return fromDefinition(pollingFunction, definition, null);
+    }
+
+    private static <I extends SerializableStruct, O extends SerializableStruct> Waiter<I, O> fromDefinition(
+            Waiter.Waitable<I, O> pollingFunction,
+            software.amazon.smithy.waiters.Waiter definition,
+            String waiterName
+    ) {
         // Min and max delay are always modeled in seconds.
         var builder = Waiter.builder(pollingFunction)
+                .name(waiterName)
                 .backoffStrategy(BackoffStrategy.getDefault(
                         definition.getMinDelay() * 1000L,
                         definition.getMaxDelay() * 1000L));
@@ -67,9 +76,9 @@ final class WaiterDefinitions {
     }
 
     static <I extends SerializableStruct, O extends SerializableStruct> Waiter<I, O> fromModel(
-            Waiter.Waitable<I, O> pollingFunction,
             ApiOperation<I, O> operation,
-            String waiterName
+            String waiterName,
+            Waiter.Waitable<I, O> pollingFunction
     ) {
         var operationId = operation.schema().id();
         var trait = operation.schema().getTrait(WAITABLE_TRAIT);
@@ -82,7 +91,7 @@ final class WaiterDefinitions {
             throw new IllegalArgumentException("Operation " + operationId + " has no waiter named '"
                     + waiterName + "'. Available waiters: " + trait.getWaiters().keySet());
         }
-        return fromDefinition(pollingFunction, definition);
+        return fromDefinition(pollingFunction, definition, waiterName);
     }
 
     static <I extends SerializableStruct, O extends SerializableStruct> Waiter<I, O> fromResource(
@@ -96,7 +105,7 @@ final class WaiterDefinitions {
             throw new IllegalArgumentException("No waiter named '" + waiterName + "' is bundled with "
                     + owner.getName() + ". Available waiters: " + definitions.keySet());
         }
-        return fromDefinition(pollingFunction, definition);
+        return fromDefinition(pollingFunction, definition, waiterName);
     }
 
     private static Map<String, software.amazon.smithy.waiters.Waiter> loadBundled(Class<?> owner) {

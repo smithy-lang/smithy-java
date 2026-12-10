@@ -57,18 +57,24 @@ final class PaginationTokenExtractor {
         return new Result(token, totalItems);
     }
 
+    @SuppressWarnings("unchecked")
     private static <T, O extends SerializableStruct> T getValueForPath(List<Schema> schemaPath, O outputShape) {
-        SerializableStruct shape = outputShape;
-        var iter = schemaPath.iterator();
-        while (iter.hasNext() && shape != null) {
-            var schema = iter.next();
-            if (iter.hasNext()) {
-                shape = shape.getMemberValue(schema);
-            } else {
-                return shape.getMemberValue(schema);
+        if (schemaPath.isEmpty()) {
+            return null;
+        }
+        Object current = outputShape;
+        for (var schema : schemaPath) {
+            current = switch (current) {
+                case SerializableStruct struct -> struct.getMemberValue(schema);
+                // Document-based shapes, like those used by dynamic clients, return nested structures as maps.
+                case Map<?, ?> map -> map.get(schema.memberName());
+                case null, default -> null;
+            };
+            if (current == null) {
+                return null;
             }
         }
-        return null;
+        return (T) current;
     }
 
     record Result(String token, int totalItems) {}

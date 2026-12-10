@@ -9,6 +9,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.startsWith;
 
 import java.util.List;
 import java.util.Map;
@@ -121,8 +122,49 @@ public class DynamicClientTest {
     }
 
     @Test
-    public void requiresServiceAndModel() {
-        Assertions.assertThrows(NullPointerException.class, () -> DynamicClient.builder().build());
+    public void requiresModel() {
+        var e = Assertions.assertThrows(IllegalStateException.class, () -> DynamicClient.builder().build());
+
+        assertThat(e.getMessage(), equalTo("Missing required context property: Smithy model"));
+    }
+
+    @Test
+    public void requiresServiceWhenModelHasMultipleServices() {
+        var multiServiceModel = Model.assembler()
+                .addUnparsedModel("multi.smithy", """
+                        $version: "2"
+                        namespace smithy.example
+
+                        service A {}
+                        service B {}
+                        """)
+                .assemble()
+                .unwrap();
+
+        var e = Assertions.assertThrows(
+                IllegalStateException.class,
+                () -> DynamicClient.builder().model(multiServiceModel).build());
+
+        assertThat(e.getMessage(), startsWith("No `service` set, and the model contains multiple services: "));
+    }
+
+    @Test
+    public void requiresServiceWhenModelHasNoServices() {
+        var noServiceModel = Model.assembler()
+                .addUnparsedModel("none.smithy", """
+                        $version: "2"
+                        namespace smithy.example
+
+                        string Foo
+                        """)
+                .assemble()
+                .unwrap();
+
+        var e = Assertions.assertThrows(
+                IllegalStateException.class,
+                () -> DynamicClient.builder().model(noServiceModel).build());
+
+        assertThat(e.getMessage(), equalTo("`service` is not set, and the model contains no services"));
     }
 
     @Test

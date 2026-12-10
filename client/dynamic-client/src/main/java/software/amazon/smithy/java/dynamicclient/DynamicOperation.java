@@ -5,6 +5,7 @@
 
 package software.amazon.smithy.java.dynamicclient;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -26,6 +27,8 @@ import software.amazon.smithy.model.shapes.OperationShape;
 import software.amazon.smithy.model.shapes.ServiceShape;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.shapes.ShapeType;
+import software.amazon.smithy.model.traits.PaginatedTrait;
+import software.amazon.smithy.model.traits.Trait;
 
 /**
  * Represents an operation called using the {@link DynamicClient} without any codegen.
@@ -141,7 +144,7 @@ public final class DynamicOperation implements ApiOperation<StructDocument, Stru
             TypeRegistry serviceErrorRegistry,
             BiConsumer<ShapeId, TypeRegistry.Builder> registerErrorCallback
     ) {
-        var operationSchema = schemaConverter.getSchema(shape);
+        var operationSchema = withResolvedPagination(schemaConverter.getSchema(shape), shape, service);
 
         var authSchemes = List.copyOf(
                 ServiceIndex.of(model)
@@ -192,5 +195,24 @@ public final class DynamicOperation implements ApiOperation<StructDocument, Stru
                 authSchemes,
                 inputEventSupplier,
                 outputEventSupplier);
+    }
+
+    // Paginators read the paginated trait from the operation schema and expect it to be fully resolved, so merge in
+    // any service-level paginated defaults the same way Smithy's PaginatedIndex does.
+    private static Schema withResolvedPagination(Schema operationSchema, OperationShape shape, ServiceShape service) {
+        var operationTrait = shape.getTrait(PaginatedTrait.class).orElse(null);
+        var serviceTrait = service.getTrait(PaginatedTrait.class).orElse(null);
+        if (operationTrait == null || serviceTrait == null) {
+            return operationSchema;
+        }
+        var merged = operationTrait.merge(serviceTrait);
+        if (merged.equals(operationTrait)) {
+            return operationSchema;
+        }
+        List<Trait> traits = new ArrayList<>(shape.getAllTraits().size());
+        for (var trait : shape.getAllTraits().values()) {
+            traits.add(trait instanceof PaginatedTrait ? merged : trait);
+        }
+        return Schema.createOperation(operationSchema.id(), traits.toArray(new Trait[0]));
     }
 }
