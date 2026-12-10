@@ -41,7 +41,7 @@ dependencies {
     testImplementation("io.netty:netty-all:4.2.21.Final")
     testImplementation("org.bouncycastle:bcpkix-jdk18on:1.87")
     // Jackson for HPACK test suite JSON parsing
-    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.22.4")
+    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.0")
 
     // Jazzer for fuzz testing
     testImplementation(libs.jazzer.junit)
@@ -51,7 +51,7 @@ dependencies {
     jmh("org.apache.httpcomponents.client5:httpclient5:5.6.5")
 
     // Helidon WebClient for benchmarking comparison
-    jmh("io.helidon.webclient:helidon-webclient:4.5.4")
+    jmh("io.helidon.webclient:helidon-webclient:27.0.2")
     jmh("io.helidon.webclient:helidon-webclient-http2:4.5.4")
 
     // Netty for raw HTTP/2 benchmarking

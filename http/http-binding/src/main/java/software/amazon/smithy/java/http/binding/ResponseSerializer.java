@@ -16,7 +16,10 @@ import software.amazon.smithy.java.core.serde.RuntimeCodegenMode;
 import software.amazon.smithy.java.core.serde.event.EventEncoderFactory;
 import software.amazon.smithy.java.core.serde.event.Frame;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
+import software.amazon.smithy.java.http.api.HeaderName;
+import software.amazon.smithy.java.http.api.HeaderUtils;
 import software.amazon.smithy.java.http.api.HttpResponse;
+import software.amazon.smithy.java.io.datastream.DataStream;
 
 /**
  * Serializes HTTP responses.
@@ -169,20 +172,50 @@ public final class ResponseSerializer {
         shapeValue.serialize(serializer);
         serializer.flush();
 
-        var builder = HttpResponse.create().setStatusCode(serializer.getResponseStatus());
-
+        int status = serializer.getResponseStatus();
+        String method = operationBinding.httpTrait().getMethod();
+        DataStream body = null;
         var eventStream = serializer.getEventStream();
-        if (eventStream != null && operation.outputEventBuilderSupplier() != null) {
+        long bodyLength;
+        if (!HeaderUtils.canContainContent(status, method)) {
+            // The body is dropped, so release what the output carried: close a payload stream, and fail an event
+            // stream so its producer stops instead of waiting for an activation that won't happen. A payload's length
+            // can still describe the representation of a HEAD or 304 response.
+            bodyLength = -1;
+            if (eventStream != null) {
+                eventStream.closeWithError(new IllegalStateException(
+                        "A " + method + " response with status " + status + " cannot contain content"));
+            } else if (serializer.hasBody()) {
+                var dropped = serializer.getBody();
+                bodyLength = dropped.contentLength();
+                dropped.close();
+            }
+        } else if (eventStream != null && operation.outputEventBuilderSupplier() != null) {
             ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
                     ProtocolEventStreamWriter.of(eventStream);
             writer.setEventEncoderFactory(eventEncoderFactory);
             writer.activate();
-            builder.setBody(writer.toDataStream());
+            body = writer.toDataStream();
             serializer.setContentType(eventEncoderFactory.contentType());
+            bodyLength = -1;
         } else if (serializer.hasBody()) {
-            builder.setBody(serializer.getBody());
+            body = serializer.getBody();
+            bodyLength = body.contentLength();
+        } else {
+            bodyLength = 0;
         }
 
-        return builder.setHeaders(serializer.getHeaders());
+        long declared = HeaderUtils.parseContentLength(serializer.getHeaders().allValues(HeaderName.CONTENT_LENGTH));
+        long contentLength = HeaderUtils.responseContentLength(status, method, declared, bodyLength);
+        if (contentLength < 0) {
+            serializer.removeContentLength();
+        } else {
+            serializer.setContentLength(contentLength);
+        }
+
+        // The serializer's headers go first, so setBody only adds what they lack: a streaming blob's own Content-Type
+        // when none is modeled or set.
+        var response = HttpResponse.create().setStatusCode(status).setHeaders(serializer.getHeaders());
+        return body == null ? response : response.setBody(body);
     }
 }

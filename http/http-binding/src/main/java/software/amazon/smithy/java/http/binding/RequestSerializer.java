@@ -16,6 +16,7 @@ import software.amazon.smithy.java.core.serde.event.EventEncoderFactory;
 import software.amazon.smithy.java.core.serde.event.Frame;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamWriter;
 import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 
 /**
@@ -155,21 +156,29 @@ public final class RequestSerializer {
             resolvedUri = resolvedUri.withQuery(serializer.getQueryString());
         }
 
-        var builder = HttpRequest.create()
-                .setMethod(operationBinding.httpTrait().getMethod())
-                .setUri(resolvedUri);
-
+        DataStream body = null;
         var eventStream = serializer.getEventStream();
         if (eventStream != null && operation.inputEventBuilderSupplier() != null) {
             ProtocolEventStreamWriter<SerializableStruct, SerializableStruct, Frame<?>> writer =
                     ProtocolEventStreamWriter.of(eventStream);
             writer.setEventEncoderFactory((EventEncoderFactory) eventStreamEncodingFactory);
-            builder.setBody(writer.toDataStream());
+            body = writer.toDataStream();
             serializer.setContentType(eventStreamEncodingFactory.contentType());
         } else if (serializer.hasBody()) {
-            builder.setBody(serializer.getBody());
+            body = serializer.getBody();
+            // A known length is authoritative; for a body of unknown length, a modeled Content-Length is kept or the
+            // transport frames it.
+            if (body.hasKnownLength()) {
+                serializer.setContentLength(body.contentLength());
+            }
         }
 
-        return builder.setHeaders(serializer.getHeaders());
+        // The serializer's headers go first, so setBody only adds what they lack: a streaming blob's own Content-Type
+        // when none is modeled or set.
+        var request = HttpRequest.create()
+                .setMethod(operationBinding.httpTrait().getMethod())
+                .setUri(resolvedUri)
+                .setHeaders(serializer.getHeaders());
+        return body == null ? request : request.setBody(body);
     }
 }
