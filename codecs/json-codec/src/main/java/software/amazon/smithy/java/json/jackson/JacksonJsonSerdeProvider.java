@@ -7,6 +7,7 @@ package software.amazon.smithy.java.json.jackson;
 
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import software.amazon.smithy.java.core.serde.BigNumbers;
 import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.ShapeDeserializer;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
@@ -14,9 +15,11 @@ import software.amazon.smithy.java.json.JsonSerdeProvider;
 import software.amazon.smithy.java.json.JsonSettings;
 import software.amazon.smithy.utils.SmithyInternalApi;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonParser;
 import tools.jackson.core.ObjectReadContext;
 import tools.jackson.core.ObjectWriteContext;
 import tools.jackson.core.PrettyPrinter;
+import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.json.JsonFactory;
 import tools.jackson.core.util.DefaultPrettyPrinter;
@@ -31,6 +34,9 @@ public class JacksonJsonSerdeProvider implements JsonSerdeProvider {
     static {
         FACTORY = JsonFactory.builder()
                 .recyclerPool(JsonRecyclerPools.sharedBoundedPool())
+                .streamReadConstraints(StreamReadConstraints.builder()
+                        .maxNumberLength(BigNumbers.MAX_TEXT_DIGITS)
+                        .build())
                 .enable(StreamReadFeature.USE_FAST_DOUBLE_PARSER)
                 .enable(StreamReadFeature.USE_FAST_BIG_NUMBER_PARSER)
                 .build();
@@ -58,7 +64,16 @@ public class JacksonJsonSerdeProvider implements JsonSerdeProvider {
             JsonSettings settings
     ) {
         try {
-            return new JacksonJsonDeserializer(FACTORY.createParser(readCtx(settings), source), settings);
+            var utf8 = JsonInputEncoding.toUtf8(source, 0, source.length);
+            if (utf8 != null) {
+                source = utf8;
+            }
+            return new JacksonJsonDeserializer(
+                    FACTORY.createParser(readCtx(settings), source),
+                    settings,
+                    source,
+                    0,
+                    source.length);
         } catch (JacksonException e) {
             throw new SerializationException(e);
         }
@@ -81,7 +96,18 @@ public class JacksonJsonSerdeProvider implements JsonSerdeProvider {
                 dup.get(array);
                 offset = 0;
             }
-            return new JacksonJsonDeserializer(FACTORY.createParser(ctx, array, offset, length), settings);
+            var utf8 = JsonInputEncoding.toUtf8(array, offset, length);
+            if (utf8 != null) {
+                array = utf8;
+                offset = 0;
+                length = utf8.length;
+            }
+            return new JacksonJsonDeserializer(
+                    FACTORY.createParser(ctx, array, offset, length),
+                    settings,
+                    array,
+                    offset,
+                    length);
         } catch (JacksonException e) {
             throw new SerializationException(e);
         }
@@ -94,6 +120,13 @@ public class JacksonJsonSerdeProvider implements JsonSerdeProvider {
     ) {
         var ctx = writeCtx(settings);
         return new JacksonJsonSerializer(FACTORY.createGenerator(ctx, sink), settings);
+    }
+
+    /**
+     * Creates a parser over bytes that the codec already holds, such as the fields in front of a discriminator.
+     */
+    static JsonParser newParser(byte[] source, int offset, int length) {
+        return FACTORY.createParser(ObjectReadContext.empty(), source, offset, length);
     }
 
     private static ObjectWriteContext writeCtx(JsonSettings settings) {

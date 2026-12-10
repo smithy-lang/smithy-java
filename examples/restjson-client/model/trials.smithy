@@ -31,7 +31,7 @@ structure AttributeUpdates {
     timestamp: String
 
     // TODO: move this and related tests to an actual timestamp
-    metadata: AttributeValueUpdateMetadata
+    metadata: {String: String}
 }
 
 @sparse
@@ -51,12 +51,7 @@ structure AttributeMetadataValue {
     timestamp: String
 
     // TODO: move this and related tests to an actual timestamp
-    metadata: AttributeValueUpdateMetadata
-}
-
-map AttributeValueUpdateMetadata {
-    key: String
-    value: String
+    metadata: {String: String}
 }
 
 union UpdateAttributeValue {
@@ -64,27 +59,11 @@ union UpdateAttributeValue {
     longValue: Long
     doubleValue: Double
     booleanValue: Boolean
-    longList: LongList
-    stringList: StringList
-    doubleList: DoubleList
-    booleanList: BooleanList
+    longList: [Long]
+    stringList: [String]
+    doubleList: [Double]
+    booleanList: [Boolean]
     complexAttributeValue: String
-}
-
-list LongList {
-    member: Long
-}
-
-list StringList {
-    member: String
-}
-
-list DoubleList {
-    member: Double
-}
-
-list BooleanList {
-    member: Boolean
 }
 
 // ------------------- Struct test ---------------------------------------
@@ -93,9 +72,9 @@ structure CodegenStruct {
     string: String
 
     @required
-    stringMap: StringMap
+    stringMap: {String: String}
 
-    structList: StructList
+    structList: [CodegenStruct]
 
     @required
     requiredStruct: CodegenOptionalStruct
@@ -125,40 +104,40 @@ structure CodegenStruct {
 
     optionalLong: Long
 
-    optionalStructList: OptionalStructList
+    optionalStructList: [CodegenOptionalStruct]
 
     optionalStruct: CodegenStruct
 
     @required
     bool1: PrimitiveBoolean = false
 
-    intList: IntList
+    intList: [Integer]
 
     blob: Blob
 
-    stringList: StringList
+    stringList: [String]
 
-    floatList: FloatList
+    floatList: [Float]
 
-    doubleList: DoubleList
+    doubleList: [Double]
 
-    intMap: IntMap
+    intMap: {String: Integer}
 
-    optionalStructMap: OptionalStructMap
+    optionalStructMap: {String: CodegenOptionalStruct}
 
     time: Timestamp
 
-    unionMap: UnionMap
+    unionMap: {String: UnionStruct}
 
-    enumList: EnumList
+    enumList: [StringEnum]
 
     intEnumField: IntegerEnum
 
-    intEnumList: IntegerEnumList
+    intEnumList: [IntegerEnum]
 
-    intEnumMap: IntegerEnumMap
+    intEnumMap: {String: IntegerEnum}
 
-    enumMap: StringEnumMap
+    enumMap: {String: StringEnum}
 
     sparseStringList: SparseStringList
 
@@ -179,35 +158,12 @@ intEnum IntegerEnum {
     TWO = 2
 }
 
-list IntegerEnumList {
-    member: IntegerEnum
-}
-
-map IntegerEnumMap {
-    key: String
-    value: IntegerEnum
-}
-
-list EnumList {
-    member: StringEnum
-}
-
 enum StringEnum {
     ONE
     TWO
     THREE
     FOUR
     FIVE
-}
-
-map StringEnumMap {
-    key: String
-    value: StringEnum
-}
-
-map UnionMap {
-    key: String
-    value: UnionStruct
 }
 
 union UnionStruct {
@@ -223,30 +179,9 @@ structure CodegenOptionalStruct {
     timestamp: Double
 }
 
-map StringMap {
-    key: String
-    value: String
-}
-
-list StructList {
-    member: CodegenStruct
-}
-
-list OptionalStructList {
-    member: CodegenOptionalStruct
-}
-
 @sparse
 list SparseStructList {
     member: CodegenOptionalStruct
-}
-
-list IntList {
-    member: Integer
-}
-
-list LongList {
-    member: Long
 }
 
 list ByteList {
@@ -257,27 +192,9 @@ list ShortList {
     member: Short
 }
 
-list FloatList {
-    member: Float
-}
-
-list StringList {
-    member: String
-}
-
 @sparse
 list SparseStringList {
     member: String
-}
-
-map IntMap {
-    key: String
-    value: Integer
-}
-
-map OptionalStructMap {
-    key: String
-    value: CodegenOptionalStruct
 }
 
 // ------------- SendMessageRequest ----------------

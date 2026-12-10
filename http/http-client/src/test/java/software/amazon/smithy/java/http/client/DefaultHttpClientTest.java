@@ -479,6 +479,73 @@ class DefaultHttpClientTest {
         }
     }
 
+    private static HttpRequest sentRequest(HttpRequest request) throws IOException {
+        var sent = new AtomicReference<HttpRequest>();
+        var pool = new TestConnectionPool() {
+            @Override
+            public HttpConnection acquire(Route route, long exchangeId, RequestOptions options) {
+                return new TestConnection() {
+                    @Override
+                    public HttpExchange newExchange(HttpRequest request, RequestOptions options) {
+                        sent.set(request);
+                        return new TestHttpExchange();
+                    }
+                };
+            }
+        };
+        try (var client = HttpClient.builder().connectionPoolFactory(config -> pool).build()) {
+            client.send(request);
+        }
+        return sent.get();
+    }
+
+    private static HttpRequest post(DataStream body, String... contentLengths) {
+        var request = HttpRequest.create()
+                .setMethod("POST")
+                .setUri(SmithyUri.of("http://example.com/test"))
+                .setBody(body);
+        request.removeHeader("Content-Length");
+        for (var value : contentLengths) {
+            request.addHeader("Content-Length", value);
+        }
+        return request.toUnmodifiable();
+    }
+
+    @Test
+    void correctsContentLengthThatDisagreesWithBody() throws IOException {
+        // The client sends request.body(), so its known length is authoritative.
+        assertEquals(List.of("5"),
+                sentRequest(post(DataStream.ofString("hello"), "99")).headers()
+                        .allValues("content-length"));
+        assertEquals(List.of("0"),
+                sentRequest(post(DataStream.ofEmpty(), "42")).headers()
+                        .allValues("content-length"));
+    }
+
+    @Test
+    void rejectsInvalidOrConflictingContentLengthWhateverTheBody() {
+        // Rejected before a connection is acquired, the same for known- and unknown-length bodies.
+        var unknown = DataStream.ofInputStream(new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8)));
+        assertThrows(IllegalArgumentException.class,
+                () -> sentRequest(post(DataStream.ofString("hello"), "5", "99")));
+        assertThrows(IllegalArgumentException.class,
+                () -> sentRequest(post(DataStream.ofString("hello"), "abc")));
+        assertThrows(IllegalArgumentException.class, () -> sentRequest(post(unknown, "abc")));
+    }
+
+    @Test
+    void keepsContentLengthThatAgreesWithBodyOrCannotBeChecked() throws IOException {
+        // Numerically equal values are left as written, since a custom signer may have signed them.
+        assertEquals(List.of("0005"),
+                sentRequest(post(DataStream.ofString("hello"), "0005")).headers()
+                        .allValues("content-length"));
+        var padded = "0".repeat(30) + "5";
+        assertEquals(List.of(padded),
+                sentRequest(post(DataStream.ofString("hello"), padded)).headers().allValues("content-length"));
+        var unknown = DataStream.ofInputStream(new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8)));
+        assertEquals(List.of("5"), sentRequest(post(unknown, "5")).headers().allValues("content-length"));
+    }
+
     @Test
     void requestTimeoutThrowsOnTimeout() throws IOException {
         var pool = new TestConnectionPool() {

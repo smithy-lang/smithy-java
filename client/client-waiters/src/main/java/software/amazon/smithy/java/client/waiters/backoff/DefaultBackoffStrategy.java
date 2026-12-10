@@ -25,15 +25,15 @@ final class DefaultBackoffStrategy implements BackoffStrategy {
 
     @Override
     public long computeNextDelayInMills(int attempt, long remainingTime) {
+        // Per the Smithy waiter spec: delay = minDelay * 2^(attempt - 1), capped at maxDelay once attempt exceeds
+        // log2(maxDelay / minDelay) + 1, then a random delay between minDelay and that value.
         var attemptCeiling = (Math.log((double) maxDelayMillis / minDelayMillis) / Math.log(2)) + 1;
         long delay = maxDelayMillis;
-        if (((double) attempt) < attemptCeiling) {
-            delay = Math.min(maxDelayMillis, (long) Math.pow(minDelayMillis * 2, attempt));
+        if (attempt <= attemptCeiling) {
+            delay = Math.min(maxDelayMillis, (long) (minDelayMillis * Math.pow(2, Math.max(0, attempt - 1))));
         }
-        // Math.pow can return a delay <= minDelayMillis on early attempts (e.g. attempt=0
-        // gives 1 when minDelayMillis=2). Random.nextLong(origin, bound) requires bound > origin,
-        // so floor the upper bound at minDelayMillis + 1.
-        long upper = Math.max(minDelayMillis + 1, delay);
+        // Random.nextLong(origin, bound) excludes bound, so add one to make delay inclusive.
+        long upper = Math.max(minDelayMillis, delay) + 1;
         delay = rng.nextLong(minDelayMillis, upper);
         if (remainingTime - delay <= minDelayMillis) {
             delay = remainingTime;

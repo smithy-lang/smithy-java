@@ -11,10 +11,16 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.DigestException;
+import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.NoSuchProviderException;
+import java.security.PrivateKey;
+import java.security.Signature;
+import java.security.interfaces.ECPrivateKey;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import javax.crypto.Mac;
 import javax.crypto.ShortBufferException;
@@ -27,9 +33,19 @@ import software.amazon.smithy.java.io.datastream.DataStream;
  * Canonical requests use ASCII except for header values, which use UTF-8.
  */
 final class SigningResources {
+    private static final String SHA_256 = "SHA-256";
     private static final String HMAC_SHA_256 = "HmacSHA256";
+    private static final String SHA_256_WITH_ECDSA = "SHA256withECDSA";
+    private static final String JDK_DIGEST_PROVIDER = "SUN";
+    private static final String JDK_MAC_PROVIDER = "SunJCE";
+    static final String PREFER_BUILTIN_HASH_PROVIDERS_PROPERTY = "smithy.java.sigv4.preferBuiltinHashProviders";
+    private static final boolean PREFER_BUILTIN_HASH_PROVIDERS =
+            Boolean.getBoolean(PREFER_BUILTIN_HASH_PROVIDERS_PROPERTY);
+    /** A DER-encoded P-256 ECDSA signature requires at most 144 hexadecimal characters (72 bytes). */
+    static final int MAX_SIGNATURE_HEX_LENGTH = 144;
     private static final int BUFFER_SIZE = 512;
     private static final int INITIAL_HEADER_CAPACITY = 16;
+    private static final int INSERTION_SORT_THRESHOLD = 32;
     private static final long ONES = 0x0101010101010101L;
     private static final long HIGH_BITS = 0x8080808080808080L;
     private static final VarHandle LONGS = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
@@ -75,12 +91,13 @@ final class SigningResources {
     byte[] out;
     int outLength;
     byte[] stringToSignBytes;
+    int stringToSignLength;
     byte[] authorizationBytes;
     byte[] signedHeadersBytes;
     int signedHeadersLength;
     final byte[] hashBytes;
     final byte[] signatureBytes;
-    final byte[] signatureHexBytes;
+    final byte[] signatureHex;
     private byte[] scratch;
     final byte[] payloadHashHex;
     private final byte[] timestampBytes;
@@ -96,6 +113,14 @@ final class SigningResources {
     private long keyDays = Long.MIN_VALUE;
     private byte[] signingKey;
 
+    private Signature ecdsa;
+    private PrivateKey ecdsaInitializedKey;
+    private String ecdsaAccessKeyId;
+    private String ecdsaSecretAccessKey;
+    private ECPrivateKey ecdsaKey;
+    private List<String> regionSetList;
+    private String regionSetValue;
+
     private String[] memoNames = new String[0];
     private int[] memoOrder = new int[0];
     private String[] sortScratch = new String[INITIAL_HEADER_CAPACITY * 2];
@@ -110,17 +135,35 @@ final class SigningResources {
         this.signedHeadersBytes = new byte[256];
         this.hashBytes = new byte[32];
         this.signatureBytes = new byte[32];
-        this.signatureHexBytes = new byte[64];
+        this.signatureHex = new byte[MAX_SIGNATURE_HEX_LENGTH];
         this.payloadHashHex = new byte[64];
         this.timestampBytes = new byte[16];
 
+        this.sha256Digest = newSha256(PREFER_BUILTIN_HASH_PROVIDERS);
+        this.sha256Mac = newHmacSha256(PREFER_BUILTIN_HASH_PROVIDERS);
+    }
+
+    static MessageDigest newSha256(boolean preferBuiltin) {
+        if (preferBuiltin) {
+            try {
+                return MessageDigest.getInstance(SHA_256, JDK_DIGEST_PROVIDER);
+            } catch (NoSuchAlgorithmException | NoSuchProviderException e) {}
+        }
         try {
-            this.sha256Digest = MessageDigest.getInstance("SHA-256");
+            return MessageDigest.getInstance(SHA_256);
         } catch (NoSuchAlgorithmException e) {
             throw new RuntimeException("Unable to fetch message digest instance for SHA-256", e);
         }
+    }
+
+    static Mac newHmacSha256(boolean preferBuiltin) {
+        if (preferBuiltin) {
+            try {
+                return Mac.getInstance(HMAC_SHA_256, JDK_MAC_PROVIDER);
+            } catch (NoSuchAlgorithmException | NoSuchProviderException e) {}
+        }
         try {
-            this.sha256Mac = Mac.getInstance(HMAC_SHA_256);
+            return Mac.getInstance(HMAC_SHA_256);
         } catch (NoSuchAlgorithmException e) {
             throw new RuntimeException("Unable to fetch Mac instance for HmacSHA256", e);
         }
@@ -162,6 +205,7 @@ final class SigningResources {
         queryPairCount = 0;
         outLength = 0;
         signedHeadersLength = 0;
+        stringToSignLength = 0;
         sb.setLength(0);
     }
 
@@ -384,6 +428,51 @@ final class SigningResources {
         this.signingKey = key;
     }
 
+    ECPrivateKey memoizedEcdsaKey(String accessKeyId, String secretAccessKey) {
+        if (ecdsaKey != null
+                && ecdsaAccessKeyId.equals(accessKeyId)
+                && ecdsaSecretAccessKey.equals(secretAccessKey)) {
+            return ecdsaKey;
+        }
+        return null;
+    }
+
+    void memoizeEcdsaKey(String accessKeyId, String secretAccessKey, ECPrivateKey key) {
+        this.ecdsaAccessKeyId = accessKeyId;
+        this.ecdsaSecretAccessKey = secretAccessKey;
+        this.ecdsaKey = key;
+    }
+
+    byte[] ecdsaSign(PrivateKey key, byte[] data, int offset, int length) {
+        try {
+            Signature signature = ecdsa;
+            if (signature == null) {
+                signature = ecdsa = Signature.getInstance(SHA_256_WITH_ECDSA);
+            }
+            if (ecdsaInitializedKey != key) {
+                signature.initSign(key);
+                ecdsaInitializedKey = key;
+            }
+            signature.update(data, offset, length);
+            return signature.sign();
+        } catch (GeneralSecurityException | RuntimeException e) {
+            // The engine may retain partial input after a failure. Initialize it again on the next call.
+            ecdsaInitializedKey = null;
+            throw e instanceof RuntimeException re ? re : new RuntimeException("Unable to compute ECDSA signature", e);
+        }
+    }
+
+    String regionSetHeaderValue(List<String> regions) {
+        // Callers can change the same region list between requests.
+        if (regions.equals(regionSetList)) {
+            return regionSetValue;
+        }
+        String joined = SigV4aSigner.joinRegionSet(regions);
+        regionSetList = List.copyOf(regions);
+        regionSetValue = joined;
+        return joined;
+    }
+
     void addHeaderForSigning(String name, String value) {
         String canonical = lowercaseIfNeeded(name);
         if (!isExcludedFromSigning(canonical)) {
@@ -483,13 +572,10 @@ final class SigningResources {
     private void sortAndMemoize(int n) {
         String[] h = headers;
         int[] order = memoOrder.length == n ? memoOrder : new int[n];
-        for (int i = 0; i < n; i++) {
-            int j = i - 1;
-            while (j >= 0 && h[order[j] * 2].compareTo(h[i * 2]) > 0) {
-                order[j + 1] = order[j];
-                j--;
-            }
-            order[j + 1] = i;
+        if (n > INSERTION_SORT_THRESHOLD) {
+            sortHeaderOrderLarge(h, order, n);
+        } else {
+            sortHeaderOrderSmall(h, order, n);
         }
         String[] names = memoNames.length == n ? memoNames : new String[n];
         for (int i = 0; i < n; i++) {
@@ -498,6 +584,31 @@ final class SigningResources {
         memoNames = names;
         memoOrder = order;
         applyOrder(order, n);
+    }
+
+    private static void sortHeaderOrderSmall(String[] h, int[] order, int n) {
+        for (int i = 0; i < n; i++) {
+            int j = i - 1;
+            while (j >= 0 && h[order[j] * 2].compareTo(h[i * 2]) > 0) {
+                order[j + 1] = order[j];
+                j--;
+            }
+            order[j + 1] = i;
+        }
+    }
+
+    /**
+     * Arrays.sort on objects is stable, so repeated names keep their insertion order.
+     */
+    private static void sortHeaderOrderLarge(String[] h, int[] order, int n) {
+        Integer[] idx = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            idx[i] = i;
+        }
+        Arrays.sort(idx, (a, b) -> h[a * 2].compareTo(h[b * 2]));
+        for (int k = 0; k < n; k++) {
+            order[k] = idx[k];
+        }
     }
 
     private void applyOrder(int[] order, int n) {
@@ -527,10 +638,15 @@ final class SigningResources {
     }
 
     /**
-     * In-place insertion sort of the query pairs by encoded key, breaking ties by encoded value.
+     * Sort the query pairs in place by encoded key, breaking ties by encoded value.
      */
     void sortQueryPairs() {
-        for (int i = 1; i < queryPairCount; i++) {
+        int n = queryPairCount;
+        if (n > INSERTION_SORT_THRESHOLD) {
+            sortQueryPairsLarge(n);
+            return;
+        }
+        for (int i = 1; i < n; i++) {
             int srcSlot = i * 2;
             String key = queryPairs[srcSlot];
             String value = queryPairs[srcSlot + 1];
@@ -544,6 +660,21 @@ final class SigningResources {
 
             queryPairs[(j + 1) * 2] = key;
             queryPairs[(j + 1) * 2 + 1] = value;
+        }
+    }
+
+    private void sortQueryPairsLarge(int n) {
+        String[] qp = queryPairs;
+        Integer[] idx = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            idx[i] = i;
+        }
+        Arrays.sort(idx, (a, b) -> compareKeyValue(qp[a * 2], qp[a * 2 + 1], qp[b * 2], qp[b * 2 + 1]));
+        String[] src = Arrays.copyOf(qp, n * 2);
+        for (int k = 0; k < n; k++) {
+            int from = idx[k] * 2;
+            qp[k * 2] = src[from];
+            qp[k * 2 + 1] = src[from + 1];
         }
     }
 
