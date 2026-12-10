@@ -133,7 +133,7 @@ operation ListSightings {
 
     output := {
         @required
-        sightings: Sightings
+        sightings: [Sighting]
     }
 }
 
@@ -149,10 +149,6 @@ operation WithdrawSighting {
     }
 
     output := {}
-}
-
-list Sightings {
-    member: Sighting
 }
 
 /// Returned when no sighting has the requested identifier.

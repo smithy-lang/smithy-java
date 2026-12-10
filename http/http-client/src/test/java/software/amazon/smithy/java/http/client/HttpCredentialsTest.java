@@ -86,4 +86,19 @@ class HttpCredentialsTest {
 
         assertFalse(result);
     }
+
+    @Test
+    void basicToStringRedactsPassword() {
+        var str = new HttpCredentials.Basic("someuser", "secretpw", true).toString();
+
+        assertFalse(str.contains("secretpw"), str);
+        assertTrue(str.contains("someuser"), str);
+    }
+
+    @Test
+    void bearerToStringRedactsToken() {
+        var str = new HttpCredentials.Bearer("tok123").toString();
+
+        assertFalse(str.contains("tok123"), str);
+    }
 }

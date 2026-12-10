@@ -8,6 +8,7 @@ package software.amazon.smithy.java.http.api;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
+import java.util.List;
 import software.amazon.smithy.java.codecs.commons.CompactStringAccess;
 
 /**
@@ -32,6 +33,116 @@ public final class HeaderUtils {
     }
 
     private HeaderUtils() {}
+
+    /**
+     * Parses the values of a Content-Length header (RFC 9110 Section 8.6).
+     *
+     * <p>Each value may be a comma-separated list, as when repeated headers are combined. Every element must be
+     * {@code 1*DIGIT}, optionally surrounded by SP or HTAB, and all elements must be the same number. Leading zeros
+     * are allowed.
+     *
+     * @param values the Content-Length header values
+     * @return the length, or -1 if there are no values, or any element is empty, not a number, larger than
+     *         {@link Long#MAX_VALUE}, or different from another element
+     */
+    public static long parseContentLength(List<String> values) {
+        long result = -1;
+        for (String value : values) {
+            int start = 0;
+            while (true) {
+                int comma = value.indexOf(',', start);
+                int end = comma < 0 ? value.length() : comma;
+                long parsed = parseContentLengthElement(value, start, end);
+                if (parsed < 0 || (result >= 0 && parsed != result)) {
+                    return -1;
+                }
+                result = parsed;
+                if (comma < 0) {
+                    break;
+                }
+                start = comma + 1;
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Whether a response with this status, to a request with this method, can contain content.
+     *
+     * <p>RFC 9110 forbids content in 1xx (Section 15.2), 204 (15.3.5), 205 (15.3.6) and 304 (15.4.5) responses, in
+     * responses to HEAD (9.3.2), and in 2xx responses to CONNECT (9.3.6). Methods are case-sensitive (9.1).
+     *
+     * @param status the response status code
+     * @param method the request method
+     * @return true if the response can contain content
+     */
+    public static boolean canContainContent(int status, String method) {
+        return status >= 200
+                && status != 204
+                && status != 205
+                && status != 304
+                && !"HEAD".equals(method)
+                && !isSuccessfulConnect(status, method);
+    }
+
+    /**
+     * The Content-Length to send on a response, following RFC 9110.
+     *
+     * <ul>
+     *     <li>1xx, 204, and 2xx responses to CONNECT: none, since it's forbidden (Section 8.6).</li>
+     *     <li>205: 0, for its empty content (Section 15.3.6).</li>
+     *     <li>304 and responses to HEAD: the representation length (Sections 8.6, 9.3.2, 15.4.5), which is the
+     *     declared length if there is one, or else the body's length if the body isn't empty. An empty or unknown
+     *     body doesn't say what the representation length is, so none is sent.</li>
+     *     <li>Otherwise: the body's length, which is authoritative. For a body of unknown length, the declared length
+     *     is kept, or none is sent and the transport frames the body.</li>
+     * </ul>
+     *
+     * @param status the response status code
+     * @param method the request method
+     * @param declared the Content-Length already set on the response, or -1 if absent or invalid
+     * @param bodyLength the length of the body, or -1 if unknown
+     * @return the Content-Length to send, or -1 to send none
+     */
+    public static long responseContentLength(int status, String method, long declared, long bodyLength) {
+        if (status < 200 || status == 204 || isSuccessfulConnect(status, method)) {
+            return -1;
+        } else if (status == 205) {
+            return 0;
+        } else if (status == 304 || "HEAD".equals(method)) {
+            return declared >= 0 ? declared : bodyLength > 0 ? bodyLength : -1;
+        }
+        return bodyLength >= 0 ? bodyLength : declared;
+    }
+
+    private static boolean isSuccessfulConnect(int status, String method) {
+        return status >= 200 && status < 300 && "CONNECT".equals(method);
+    }
+
+    private static long parseContentLengthElement(String value, int start, int end) {
+        while (start < end && isOws(value.charAt(start))) {
+            start++;
+        }
+        while (end > start && isOws(value.charAt(end - 1))) {
+            end--;
+        }
+        if (start == end) {
+            return -1;
+        }
+        long result = 0;
+        for (int i = start; i < end; i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9' || result > (Long.MAX_VALUE - (c - '0')) / 10) {
+                return -1;
+            }
+            result = result * 10 + (c - '0');
+        }
+        return result;
+    }
+
+    private static boolean isOws(char c) {
+        return c == ' ' || c == '\t';
+    }
 
     /**
      * Normalizes an HTTP header name by trimming OWS (SP/HTAB), converting ASCII uppercase to lowercase, and

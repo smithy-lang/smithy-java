@@ -23,6 +23,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import software.amazon.smithy.java.http.api.HeaderName;
+import software.amazon.smithy.java.http.api.HeaderUtils;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
 import software.amazon.smithy.java.http.api.HttpResponse;
@@ -91,6 +93,7 @@ final class DefaultHttpClient implements HttpClient {
             long exchangeId,
             AtomicBoolean requestEnded
     ) throws IOException {
+        request = withBodyContentLength(request);
         var target = request.uri();
         List<ProxyConfiguration> proxies = proxySelector.select(target);
         if (proxies.isEmpty()) {
@@ -192,6 +195,35 @@ final class DefaultHttpClient implements HttpClient {
             // proxy, and send() owns the single terminal failure event.
             throw e;
         }
+    }
+
+    /**
+     * Reconcile a request's Content-Length with the body this client sends, which is always {@code request.body()}.
+     *
+     * <p>Content-Length values must be valid and agree (RFC 9110 Section 8.6), whatever the body, so a malformed request
+     * fails here, before a connection is acquired. When the body's length is known it's authoritative, so a valid
+     * value that doesn't equal it is replaced with it, keeping a stale value from truncating the body or stalling the
+     * server. Values that already equal it numerically are left as written, since a custom signer may have signed
+     * them. Requests using Transfer-Encoding are left to the transport.
+     *
+     * @throws IllegalArgumentException if the Content-Length values are invalid or conflict.
+     */
+    static HttpRequest withBodyContentLength(HttpRequest request) {
+        var headers = request.headers();
+        DataStream body = request.body();
+        long bodyLength = body == null ? 0 : body.contentLength();
+        List<String> values = headers.allValues(HeaderName.CONTENT_LENGTH);
+        if (values.isEmpty() || headers.hasHeader(HeaderName.TRANSFER_ENCODING)) {
+            return request;
+        }
+        long declared = HeaderUtils.parseContentLength(values);
+        if (declared < 0) {
+            throw new IllegalArgumentException("Invalid or conflicting Content-Length values: " + values);
+        } else if (bodyLength < 0 || declared == bodyLength) {
+            return request;
+        }
+        // A copy, so the caller's request isn't changed even if it's modifiable.
+        return request.toModifiableCopy().setHeader(HeaderName.CONTENT_LENGTH, Long.toString(bodyLength));
     }
 
     private static boolean shouldWriteH2BodyInline(DataStream body) {
