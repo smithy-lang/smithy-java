@@ -13,6 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -22,8 +24,13 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +42,7 @@ import software.amazon.smithy.java.dynamicschemas.StructDocument;
 import software.amazon.smithy.java.json.JsonCodec;
 import software.amazon.smithy.java.json.JsonSettings;
 import software.amazon.smithy.java.mcp.model.JsonObjectSchema;
+import software.amazon.smithy.java.mcp.model.JsonRpcErrorResponse;
 import software.amazon.smithy.java.mcp.model.JsonRpcRequest;
 import software.amazon.smithy.java.mcp.model.JsonRpcResponse;
 import software.amazon.smithy.java.mcp.model.PromptInfo;
@@ -1571,6 +1579,255 @@ public class StdioMcpServerTest {
         var nestedRecursive = recursiveProperties.get("nested").asStringMap();
         assertEquals("object", nestedRecursive.get("type").asString());
         assertEquals("http://json-schema.org/draft-07/schema#", nestedRecursive.get("$schema").asString());
+    }
+
+    @Test
+    void sendServerRequestWritesAProxyIdAndRestoresTheUpstreamIdOnResponse() throws Exception {
+        var stdioServer = StdioMcpServer.builder()
+                .engine(McpEngine.builder().build())
+                .input(input)
+                .output(output)
+                .build();
+        server = stdioServer;
+        server.start();
+
+        var upstreamId = Document.of(42);
+        var upstreamRequest = JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(upstreamId)
+                .method("elicitation/create")
+                .params(Document.of(Map.of("message", Document.of("confirm?"))))
+                .build();
+
+        var future = CompletableFuture.supplyAsync(() -> stdioServer.sendServerRequest(upstreamRequest));
+
+        var forwarded = CODEC.deserializeShape(
+                assertTimeoutPreemptively(Duration.ofSeconds(2), output::read),
+                JsonRpcRequest.builder());
+        assertEquals("elicitation/create", forwarded.getMethod());
+        assertEquals("confirm?", forwarded.getParams().getMember("message").asString());
+        assertFalse(upstreamId.equals(forwarded.getId()), "The outer client must see a different id");
+
+        input.write(CODEC.serializeToString(JsonRpcResponse.builder()
+                .jsonrpc("2.0")
+                .id(forwarded.getId())
+                .result(Document.of(Map.of("action", Document.of("accept"))))
+                .build()) + "\n");
+
+        var response = future.get(2, TimeUnit.SECONDS);
+        assertEquals(upstreamId, response.getId());
+        assertEquals("accept", response.getResult().getMember("action").asString());
+    }
+
+    @Test
+    void sendServerRequestCorrelatesConcurrentRequestsIndependently() throws Exception {
+        var stdioServer = StdioMcpServer.builder()
+                .engine(McpEngine.builder().build())
+                .input(input)
+                .output(output)
+                .build();
+        server = stdioServer;
+        server.start();
+
+        var firstUpstreamId = Document.of("first");
+        var secondUpstreamId = Document.of("second");
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var firstFuture = executor.submit(() -> stdioServer.sendServerRequest(JsonRpcRequest.builder()
+                    .jsonrpc("2.0")
+                    .id(firstUpstreamId)
+                    .method("elicitation/create")
+                    .build()));
+            var secondFuture = executor.submit(() -> stdioServer.sendServerRequest(JsonRpcRequest.builder()
+                    .jsonrpc("2.0")
+                    .id(secondUpstreamId)
+                    .method("elicitation/create")
+                    .build()));
+
+            var forwardedFirst = CODEC.deserializeShape(
+                    assertTimeoutPreemptively(Duration.ofSeconds(2), output::read),
+                    JsonRpcRequest.builder());
+            var forwardedSecond = CODEC.deserializeShape(
+                    assertTimeoutPreemptively(Duration.ofSeconds(2), output::read),
+                    JsonRpcRequest.builder());
+            assertFalse(forwardedFirst.getId().equals(forwardedSecond.getId()));
+
+            // Answer in reverse order to prove correlation does not depend on ordering.
+            input.write(CODEC.serializeToString(JsonRpcResponse.builder()
+                    .jsonrpc("2.0")
+                    .id(forwardedSecond.getId())
+                    .result(Document.of("second-answer"))
+                    .build()) + "\n");
+            input.write(CODEC.serializeToString(JsonRpcResponse.builder()
+                    .jsonrpc("2.0")
+                    .id(forwardedFirst.getId())
+                    .result(Document.of("first-answer"))
+                    .build()) + "\n");
+
+            assertEquals(firstUpstreamId, firstFuture.get(2, TimeUnit.SECONDS).getId());
+            assertEquals("first-answer", firstFuture.get().getResult().asString());
+            assertEquals(secondUpstreamId, secondFuture.get(2, TimeUnit.SECONDS).getId());
+            assertEquals("second-answer", secondFuture.get().getResult().asString());
+        }
+    }
+
+    @Test
+    void unknownServerRequestResponseIsDroppedWithoutDisruptingTheListener() {
+        server = StdioMcpServer.builder()
+                .engine(McpEngine.builder().build())
+                .input(input)
+                .output(output)
+                .build();
+        server.start();
+
+        input.write("{\"jsonrpc\":\"2.0\",\"id\":\"unknown-id\",\"result\":{}}\n");
+
+        write(McpMethod.Standard.PING.wireName(), null);
+        var response = read();
+        assertNull(response.getError());
+        assertEquals(id - 1, response.getId().asInteger());
+    }
+
+    @Test
+    void malformedServerRequestResponseIdIsDroppedWithoutDisruptingTheListener() {
+        server = StdioMcpServer.builder()
+                .engine(McpEngine.builder().build())
+                .input(input)
+                .output(output)
+                .build();
+        server.start();
+
+        input.write("{\"jsonrpc\":\"2.0\",\"id\":true,\"result\":{}}\n");
+
+        write(McpMethod.Standard.PING.wireName(), null);
+        var response = read();
+        assertNull(response.getError());
+        assertEquals(id - 1, response.getId().asInteger());
+    }
+
+    @Test
+    void sendServerRequestFailsClosedOnTimeout() throws Exception {
+        var stdioServer = StdioMcpServer.builder()
+                .engine(McpEngine.builder().build())
+                .input(input)
+                .output(output)
+                .serverRequestTimeout(Duration.ofMillis(200))
+                .build();
+        server = stdioServer;
+        server.start();
+
+        var upstreamId = Document.of(7);
+        var response = stdioServer.sendServerRequest(JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(upstreamId)
+                .method("elicitation/create")
+                .build());
+
+        assertEquals(upstreamId, response.getId());
+        assertNotNull(response.getError());
+    }
+
+    @Test
+    void sendServerRequestFailsClosedWhenShuttingDown() throws Exception {
+        var stdioServer = StdioMcpServer.builder()
+                .engine(McpEngine.builder().build())
+                .input(input)
+                .output(output)
+                .build();
+        server = stdioServer;
+        server.start();
+        server.shutdown().join();
+        server = null;
+
+        var upstreamId = Document.of(9);
+        var response = assertTimeoutPreemptively(Duration.ofSeconds(1),
+                () -> stdioServer.sendServerRequest(JsonRpcRequest.builder()
+                        .jsonrpc("2.0")
+                        .id(upstreamId)
+                        .method("elicitation/create")
+                        .build()));
+
+        assertEquals(upstreamId, response.getId());
+        assertNotNull(response.getError());
+    }
+
+    @Test
+    void closingInputWithoutShutdownFailsPendingServerRequestsPromptly() throws Exception {
+        var pipeOutput = new PipedOutputStream();
+        var pipeInput = new PipedInputStream(pipeOutput);
+        var localOutput = new TestOutputStream();
+        var stdioServer = StdioMcpServer.builder()
+                .engine(McpEngine.builder().build())
+                .input(pipeInput)
+                .output(localOutput)
+                .serverRequestTimeout(Duration.ofSeconds(5))
+                .build();
+        server = stdioServer;
+        server.start();
+
+        var upstreamId = Document.of(11);
+        var future = CompletableFuture.supplyAsync(() -> stdioServer.sendServerRequest(JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(upstreamId)
+                .method("elicitation/create")
+                .build()));
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2), localOutput::read);
+        pipeOutput.close();
+
+        var response = assertTimeoutPreemptively(
+                Duration.ofSeconds(1),
+                () -> future.get(4, TimeUnit.SECONDS),
+                "Pending server request must fail promptly on EOF, not wait for the 5s timeout");
+
+        assertEquals(upstreamId, response.getId());
+        assertNotNull(response.getError());
+    }
+
+    @Test
+    void invalidServerRequestResponseWithNeitherResultNorErrorFailsClosedPromptly() throws Exception {
+        assertInvalidServerRequestResponseFailsClosed(
+                forwardedId -> JsonRpcResponse.builder().jsonrpc("2.0").id(forwardedId).build());
+    }
+
+    @Test
+    void invalidServerRequestResponseWithBothResultAndErrorFailsClosedPromptly() throws Exception {
+        assertInvalidServerRequestResponseFailsClosed(
+                forwardedId -> JsonRpcResponse.builder()
+                        .jsonrpc("2.0")
+                        .id(forwardedId)
+                        .result(Document.of(Map.of()))
+                        .error(JsonRpcErrorResponse.builder().code(-1).message("both").build())
+                        .build());
+    }
+
+    private void assertInvalidServerRequestResponseFailsClosed(
+            Function<Document, JsonRpcResponse> invalidResponse
+    ) throws Exception {
+        var stdioServer = StdioMcpServer.builder()
+                .engine(McpEngine.builder().build())
+                .input(input)
+                .output(output)
+                .build();
+        server = stdioServer;
+        server.start();
+
+        var upstreamId = Document.of(77);
+        var future = CompletableFuture.supplyAsync(() -> stdioServer.sendServerRequest(JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(upstreamId)
+                .method("elicitation/create")
+                .build()));
+
+        var forwarded = CODEC.deserializeShape(
+                assertTimeoutPreemptively(Duration.ofSeconds(2), output::read),
+                JsonRpcRequest.builder());
+
+        input.write(CODEC.serializeToString(invalidResponse.apply(forwarded.getId())) + "\n");
+
+        var response = assertTimeoutPreemptively(Duration.ofSeconds(2), () -> future.get(2, TimeUnit.SECONDS));
+        assertEquals(upstreamId, response.getId());
+        assertNotNull(response.getError());
+        assertNull(response.getResult(), "A fail-closed response must not carry the invalid envelope's result");
     }
 
     private void write(String method, Document document) {

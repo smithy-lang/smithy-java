@@ -62,7 +62,8 @@ final class McpCatalog implements McpSources {
             new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Consumer<JsonRpcResponse>> responseWriters =
             new CopyOnWriteArrayList<>();
-    private volatile JsonRpcRequest initializeRequest;
+    // Used only when initializing or retrying remotes after outer initialization, never for routing.
+    private volatile Document initializeOuterCapabilities;
     private volatile McpProtocol initializeProtocol;
 
     McpCatalog(Map<String, Service> services, List<McpRemoteClient> remoteClients) {
@@ -207,21 +208,22 @@ final class McpCatalog implements McpSources {
     }
 
     @Override
-    public void initializeRemoteClients(McpProtocol protocol) {
-        var request = initializeRequest(protocol);
-        initializeRequest = request;
+    public void initializeRemoteClients(McpProtocol protocol, Document outerCapabilities) {
+        var capabilities = outerCapabilities == null ? Document.of(Map.of()) : outerCapabilities;
+        initializeOuterCapabilities = capabilities;
         initializeProtocol = protocol;
         forEachRemoteInParallel(
                 "initialize",
-                client -> loadRemoteCatalog(client, protocol));
+                client -> loadRemoteCatalog(client, protocol, capabilities));
     }
 
     @Override
     public void ensureRemoteCatalogLoaded(McpProtocol requestedProtocol) {
         var protocol = catalogProtocol(requestedProtocol);
+        var capabilities = initializeOuterCapabilities == null ? Document.of(Map.of()) : initializeOuterCapabilities;
         forEachRemoteInParallel(
                 "refresh",
-                client -> loadRemoteCatalog(client, protocol));
+                client -> loadRemoteCatalog(client, protocol, capabilities));
     }
 
     private McpProtocol catalogProtocol(McpProtocol requestedProtocol) {
@@ -285,11 +287,11 @@ final class McpCatalog implements McpSources {
 
         try {
             client.start();
-            var currentInitializeRequest = initializeRequest;
-            if (currentInitializeRequest != null) {
-                loadRemoteCatalog(client, initializeProtocol);
+            var capabilities = initializeOuterCapabilities;
+            if (capabilities != null) {
+                loadRemoteCatalog(client, initializeProtocol, capabilities);
             } else {
-                loadRemoteCatalog(client, protocols.defaultProtocol());
+                loadRemoteCatalog(client, protocols.defaultProtocol(), Document.of(Map.of()));
             }
         } catch (RuntimeException e) {
             LOG.error("Failed to add remote MCP client: " + client.name(), e);
@@ -326,7 +328,7 @@ final class McpCatalog implements McpSources {
                 protocols);
     }
 
-    private void loadRemoteCatalog(McpRemoteClient client, McpProtocol requestedProtocol) {
+    private void loadRemoteCatalog(McpRemoteClient client, McpProtocol requestedProtocol, Document outerCapabilities) {
         var key = new RemoteCatalogKey(client, requestedProtocol.id());
         var load = remoteCatalogLoads.computeIfAbsent(key, ignored -> new RemoteLoadState());
         if (load.retryAfterNanos().get() > nanoTime.getAsLong()) {
@@ -335,7 +337,7 @@ final class McpCatalog implements McpSources {
 
         runOnce(load.operation(), () -> {
             try {
-                var protocol = prepareRemoteClient(client, requestedProtocol);
+                var protocol = prepareRemoteClient(client, requestedProtocol, outerCapabilities);
                 load.selectedProtocol().set(protocol);
                 client.usingProtocol(protocol, () -> {
                     refresh(client);
@@ -367,7 +369,8 @@ final class McpCatalog implements McpSources {
 
     private McpProtocol prepareRemoteClient(
             McpRemoteClient client,
-            McpProtocol requestedProtocol
+            McpProtocol requestedProtocol,
+            Document outerCapabilities
     ) {
         if (requestedProtocol.usesStatelessMetadata()) {
             if (client.supportsStatelessProtocol(requestedProtocol)) {
@@ -384,12 +387,17 @@ final class McpCatalog implements McpSources {
                 .contains(McpMethod.Standard.INITIALIZE)
                         ? requestedProtocol
                         : protocols.initializationFallbackProtocol();
-        var request = initializeRequest(initializationProtocol);
+        var request = initializeRequest(initializationProtocol, client, outerCapabilities);
         initializeRemote(client, request, initializationProtocol);
         return client.negotiatedProtocol();
     }
 
-    private JsonRpcRequest initializeRequest(McpProtocol protocol) {
+    private JsonRpcRequest initializeRequest(
+            McpProtocol protocol,
+            McpRemoteClient client,
+            Document outerCapabilities
+    ) {
+        var capabilities = client.supportsServerRequests() ? outerCapabilities : Document.of(Map.of());
         return JsonRpcRequest.builder()
                 .jsonrpc("2.0")
                 .id(Document.of(0))
@@ -398,7 +406,7 @@ final class McpCatalog implements McpSources {
                         "protocolVersion",
                         Document.of(protocol.id().identifier()),
                         "capabilities",
-                        Document.of(Map.of()),
+                        capabilities,
                         "clientInfo",
                         Document.of(Map.of(
                                 "name",
