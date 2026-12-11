@@ -124,16 +124,16 @@ abstract class RegisterFiller {
     /**
      * Factory method to create the appropriate RegisterFiller implementation.
      *
-     * @param bytecode the bytecode containing register definitions and indices
+     * @param program the program whose register definitions and indices to use
      * @param builtinProviders map from builtin names to provider functions
      * @return the appropriate RegisterFiller implementation
      */
-    static RegisterFiller of(Bytecode bytecode, Map<String, Function<Context, Object>> builtinProviders) {
-        RegisterDefinition[] registerDefinitions = bytecode.getRegisterDefinitions();
-        int[] builtinIndices = bytecode.getBuiltinIndices();
-        int[] hardRequiredIndices = bytecode.getHardRequiredIndices();
-        Map<String, Integer> inputRegisterMap = bytecode.getInputRegisterMap();
-        Object[] registerTemplate = bytecode.getRegisterTemplate();
+    static RegisterFiller of(RulesProgram program, Map<String, Function<Context, Object>> builtinProviders) {
+        RegisterDefinition[] registerDefinitions = program.getRegisterDefinitions();
+        int[] builtinIndices = program.builtinIndices;
+        int[] hardRequiredIndices = program.hardRequiredIndices;
+        Map<String, Integer> inputRegisterMap = program.inputRegisterMap;
+        Object[] registerTemplate = program.registerTemplate;
 
         if (registerDefinitions.length < 64) {
             return new FastRegisterFiller(registerDefinitions,

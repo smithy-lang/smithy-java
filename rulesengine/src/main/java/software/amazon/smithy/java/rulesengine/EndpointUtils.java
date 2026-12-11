@@ -96,10 +96,15 @@ public final class EndpointUtils {
      * subfields use {@link SmithyUri}.
      */
     public static Object getProperty(Object target, String propertyName) {
-        return switch (target) {
-            case PropertyGetter pg -> pg.getProperty(propertyName);
-            case Map<?, ?> m -> m.get(propertyName);
-            case SmithyUri u -> switch (propertyName) {
+        // An instanceof chain rather than a type-pattern switch: this runs for every property read during
+        // resolution, and on Java 21 a pattern switch dispatches through an invokedynamic bootstrap that
+        // tests each case reflectively.
+        if (target instanceof PropertyGetter pg) {
+            return pg.getProperty(propertyName);
+        } else if (target instanceof Map<?, ?> m) {
+            return m.get(propertyName);
+        } else if (target instanceof SmithyUri u) {
+            return switch (propertyName) {
                 case "scheme" -> u.getScheme();
                 case "path" -> u.getPath();
                 case "normalizedPath" -> ParseUrl.normalizePath(u.getPath());
@@ -107,8 +112,8 @@ public final class EndpointUtils {
                 case "isIp" -> ParseUrl.isIpAddr(u.getHost());
                 default -> null;
             };
-            case null, default -> null;
-        };
+        }
+        return null;
     }
 
     // Get a value by index from a list. Returns null if not a list or out of bounds.

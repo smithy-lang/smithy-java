@@ -5,6 +5,23 @@
 
 package software.amazon.smithy.java.rulesengine;
 
+import java.util.Arrays;
+
+/**
+ * The instructions of the bytecode format.
+ *
+ * <p>Each condition and result is a stack-encoded expression tree: instructions appear in post-order, each
+ * popping its operands and pushing its value. Jumps are forward only and may appear only in two structured
+ * patterns, which readers rely on to recover the tree:
+ *
+ * <ul>
+ *   <li>{@code coalesce(a, b, ...)}: {@code a JNN_OR_POP(end) b JNN_OR_POP(end) ... z end:}, where every
+ *       {@code JNN_OR_POP} of one coalesce targets the same label just after its last option.</li>
+ *   <li>{@code ite(c, t, f)}: {@code c JMP_IF_FALSE(else) t JUMP(end) else: f end:}.</li>
+ * </ul>
+ *
+ * <p>Bytecode that jumps any other way is rejected when the affected condition or result is first compiled.
+ */
 public final class Opcodes {
 
     private Opcodes() {}
@@ -539,4 +556,121 @@ public final class Opcodes {
      * <p><code>STRUCTN [size:byte]</code>
      */
     public static final byte STRUCTN = 54;
+
+    /** Operand widths in bytes, 1 or 2, by unsigned opcode; null for an opcode that does not exist. */
+    private static final byte[][] OPERANDS = new byte[256][];
+
+    /** Total instruction length in bytes, opcode included, by unsigned opcode; -1 if it does not exist. */
+    private static final int[] LENGTHS = new int[256];
+
+    static {
+        Arrays.fill(LENGTHS, -1);
+        define(new byte[0],
+                NOT,
+                ISSET,
+                LIST0,
+                LIST1,
+                LIST2,
+                MAP0,
+                MAP1,
+                MAP2,
+                MAP3,
+                MAP4,
+                IS_TRUE,
+                EQUALS,
+                STRING_EQUALS,
+                BOOLEAN_EQUALS,
+                IS_VALID_HOST_LABEL,
+                PARSE_URL,
+                URI_ENCODE,
+                SPLIT,
+                RETURN_ERROR,
+                RETURN_VALUE);
+        define(new byte[] {1},
+                LOAD_CONST,
+                SET_REGISTER,
+                LOAD_REGISTER,
+                TEST_REGISTER_ISSET,
+                TEST_REGISTER_NOT_SET,
+                TEST_REGISTER_IS_TRUE,
+                TEST_REGISTER_IS_FALSE,
+                LISTN,
+                MAPN,
+                STRUCTN,
+                RESOLVE_TEMPLATE,
+                FN0,
+                FN1,
+                FN2,
+                FN3,
+                FN,
+                GET_INDEX,
+                GET_NEGATIVE_INDEX,
+                RETURN_ENDPOINT,
+                SET_REG_RETURN);
+        define(new byte[] {2}, LOAD_CONST_W, GET_PROPERTY, JNN_OR_POP, JMP_IF_FALSE, JUMP, BUILD_URI);
+        define(new byte[] {1, 1}, GET_INDEX_REG, GET_NEGATIVE_INDEX_REG);
+        define(new byte[] {1, 2}, GET_PROPERTY_REG, STRING_EQUALS_REG_CONST);
+        define(new byte[] {1, 1, 1}, SUBSTRING);
+        define(new byte[] {1, 2, 1}, SPLIT_GET);
+        define(new byte[] {1, 2, 2}, SELECT_BOOL_REG);
+        define(new byte[] {1, 1, 1, 1, 2}, SUBSTRING_EQ);
+    }
+
+    private static void define(byte[] widths, byte... opcodes) {
+        int length = 1;
+        for (byte width : widths) {
+            length += width;
+        }
+        for (byte opcode : opcodes) {
+            if (OPERANDS[opcode & 0xFF] != null) {
+                throw new IllegalStateException("Opcode defined twice: " + opcode);
+            }
+            OPERANDS[opcode & 0xFF] = widths;
+            LENGTHS[opcode & 0xFF] = length;
+        }
+    }
+
+    /**
+     * The widths of an instruction's operands, in the order they follow the opcode. This is the single
+     * description of the instruction layout that everything reading bytecode decodes operands with.
+     *
+     * @param opcode the opcode.
+     * @return each operand's width in bytes, 1 or 2, or null if the opcode does not exist.
+     */
+    static byte[] operandWidths(int opcode) {
+        return OPERANDS[opcode & 0xFF];
+    }
+
+    /**
+     * The length of an instruction, opcode included.
+     *
+     * @param opcode the opcode.
+     * @return the length in bytes, or -1 if the opcode does not exist.
+     */
+    static int instructionLength(int opcode) {
+        return LENGTHS[opcode & 0xFF];
+    }
+
+    /**
+     * Reads an instruction's operand as an unsigned value.
+     *
+     * @param code the bytecode.
+     * @param pc offset of the instruction's opcode.
+     * @param index which operand.
+     * @return the operand.
+     * @throws IllegalArgumentException if the opcode does not exist or has no such operand.
+     */
+    static int operand(byte[] code, int pc, int index) {
+        byte[] widths = OPERANDS[code[pc] & 0xFF];
+        if (widths == null || index < 0 || index >= widths.length) {
+            throw new IllegalArgumentException("Invalid operand index " + index + " for opcode " + code[pc]);
+        }
+        int offset = pc + 1;
+        for (int i = 0; i < index; i++) {
+            offset += widths[i];
+        }
+        return widths[index] == 1
+                ? code[offset] & 0xFF
+                : ((code[offset] & 0xFF) << 8) | (code[offset + 1] & 0xFF);
+    }
 }
