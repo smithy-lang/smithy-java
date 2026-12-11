@@ -23,8 +23,8 @@ import software.amazon.smithy.java.endpoints.Endpoint;
 import software.amazon.smithy.java.endpoints.EndpointContext;
 
 /**
- * Covers {@link NodeCompiler}, which is the only way a rules program is evaluated now that the bytecode
- * interpreter is gone.
+ * Covers the compiled evaluation trees ({@link CompiledNode}) that every rules program, bytecode or BDD
+ * trait, is evaluated through.
  *
  * <p>The broad correctness gate is {@code EndpointRulesetConformanceTest}, which resolves every endpoint
  * test case every AWS ruleset declares. These cases pin down the shapes those rulesets do not happen to
@@ -32,7 +32,7 @@ import software.amazon.smithy.java.endpoints.EndpointContext;
  * bounded {@code regionMatches}. They verify that those cases still specialize without changing the
  * semantics the rules language defines.
  */
-class NodeCompilerTest {
+class CompiledNodeTest {
 
     // LOAD_REGISTER 0; SUBSTRING start end reverse; JNN_OR_POP -> past the ""; LOAD_CONST ""; LOAD_CONST x;
     // STRING_EQUALS; RETURN_VALUE -- the generic encoding of the prefix/suffix test idiom.
@@ -173,7 +173,7 @@ class NodeCompilerTest {
 
         assertInstanceOf(CompiledNode.IsValidHostLabelNode.class, bytecode.conditionNode(0));
 
-        var evaluator = new BytecodeEvaluator(
+        var evaluator = new RulesEvaluator(
                 bytecode,
                 new RulesExtension[0],
                 RegisterFiller.of(bytecode, Map.of()));
@@ -347,7 +347,7 @@ class NodeCompilerTest {
         Bytecode bytecode = condition(
                 new byte[] {Opcodes.LOAD_CONST, 0, Opcodes.RETURN_VALUE},
                 new Object[] {Boolean.TRUE});
-        var evaluator = new BytecodeEvaluator(bytecode, new RulesExtension[0], RegisterFiller.of(bytecode, Map.of()));
+        var evaluator = new RulesEvaluator(bytecode, new RulesExtension[0], RegisterFiller.of(bytecode, Map.of()));
         bind(evaluator, Context.create(), params("bucket", "key"));
 
         Object first = node.eval(evaluator);
@@ -378,7 +378,7 @@ class NodeCompilerTest {
         Bytecode bytecode = condition(
                 new byte[] {Opcodes.LOAD_CONST, 0, Opcodes.RETURN_VALUE},
                 new Object[] {Boolean.TRUE});
-        var evaluator = new BytecodeEvaluator(bytecode, new RulesExtension[0], RegisterFiller.of(bytecode, Map.of()));
+        var evaluator = new RulesEvaluator(bytecode, new RulesExtension[0], RegisterFiller.of(bytecode, Map.of()));
 
         assertEquals("https://example.com", node.eval(evaluator).toString());
     }
@@ -558,7 +558,7 @@ class NodeCompilerTest {
         };
         var bytecode = result(code, new Object[] {"backend", "https://example.com"});
         var extension = new DirectPropertyExtension();
-        var evaluator = new BytecodeEvaluator(
+        var evaluator = new RulesEvaluator(
                 bytecode,
                 new RulesExtension[] {new StdExtension(), extension},
                 RegisterFiller.of(bytecode, Map.of()));
@@ -598,7 +598,7 @@ class NodeCompilerTest {
                 new int[] {0, result.length},
                 new Object[] {"backend", "https://example.com"});
         var extension = new DirectPropertyExtension();
-        var evaluator = new BytecodeEvaluator(
+        var evaluator = new RulesEvaluator(
                 bytecode,
                 new RulesExtension[] {extension},
                 RegisterFiller.of(bytecode, Map.of()));
@@ -624,7 +624,7 @@ class NodeCompilerTest {
                 1 // headers present, properties absent
         };
         var bytecode = result(code, new Object[] {"x-test", "https://example.com"});
-        var evaluator = new BytecodeEvaluator(
+        var evaluator = new RulesEvaluator(
                 bytecode,
                 new RulesExtension[0],
                 RegisterFiller.of(bytecode, Map.of()));
@@ -700,7 +700,7 @@ class NodeCompilerTest {
         var factory = new EndpointFactory(bytecode, new RulesExtension[0]);
         assertEquals(0, bytecode.getCompiledNodeCount(), "constructing a resolver must not compile unused results");
 
-        var evaluator = new BytecodeEvaluator(
+        var evaluator = new RulesEvaluator(
                 bytecode,
                 RegisterFiller.of(bytecode, Map.of()),
                 factory);
@@ -775,7 +775,7 @@ class NodeCompilerTest {
      * Binds parameters the way {@link BytecodeEndpointResolver} does, so these tests exercise the same
      * register setup a real resolution performs rather than a test-only shortcut.
      */
-    private static void bind(BytecodeEvaluator evaluator, Context context, Map<String, Object> parameters) {
+    private static void bind(RulesEvaluator evaluator, Context context, Map<String, Object> parameters) {
         evaluator.prepareRegisters(context);
         evaluator.registerSink.putAll(parameters);
         evaluator.finishRegisters(context);
@@ -808,7 +808,7 @@ class NodeCompilerTest {
     }
 
     private static boolean evaluate(Bytecode bytecode, Object value) {
-        var evaluator = new BytecodeEvaluator(bytecode,
+        var evaluator = new RulesEvaluator(bytecode,
                 new RulesExtension[0],
                 RegisterFiller.of(bytecode, Map.of()));
         bind(evaluator, Context.create(), params(value, null));
@@ -832,7 +832,7 @@ class NodeCompilerTest {
         var extensions = extension == null
                 ? new RulesExtension[0]
                 : new RulesExtension[] {extension};
-        var evaluator = new BytecodeEvaluator(bytecode, extensions, RegisterFiller.of(bytecode, Map.of()));
+        var evaluator = new RulesEvaluator(bytecode, extensions, RegisterFiller.of(bytecode, Map.of()));
         bind(evaluator, Context.create(), parameters);
         return evaluator.resolveResult(0);
     }

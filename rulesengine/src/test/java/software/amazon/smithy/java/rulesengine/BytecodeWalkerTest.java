@@ -7,9 +7,12 @@ package software.amazon.smithy.java.rulesengine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import org.junit.jupiter.api.Test;
 
 class BytecodeWalkerTest {
@@ -132,5 +135,18 @@ class BytecodeWalkerTest {
         assertTrue(walker.advance());
         assertEquals(2, walker.getPosition());
         assertEquals(Opcodes.RETURN_VALUE, walker.currentOpcode());
+    }
+
+    @Test
+    void everyOpcodeHasALayout() throws IllegalAccessException {
+        int opcodes = 0;
+        for (Field field : Opcodes.class.getFields()) {
+            if (Modifier.isStatic(field.getModifiers()) && field.getType() == byte.class) {
+                byte opcode = field.getByte(null);
+                assertNotNull(Opcodes.operandWidths(opcode), field.getName() + " has no operand layout");
+                opcodes++;
+            }
+        }
+        assertTrue(opcodes > 50, "expected to find the opcode constants");
     }
 }

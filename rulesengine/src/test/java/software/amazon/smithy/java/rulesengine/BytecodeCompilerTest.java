@@ -14,10 +14,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.rulesengine.language.Endpoint;
 import software.amazon.smithy.rulesengine.language.evaluation.value.Value;
 import software.amazon.smithy.rulesengine.language.syntax.Identifier;
@@ -49,14 +47,10 @@ import software.amazon.smithy.rulesengine.traits.EndpointBddTrait;
 class BytecodeCompilerTest {
 
     private Map<String, RulesFunction> functions;
-    private Map<String, Function<Context, Object>> builtinProviders;
-    private List<RulesExtension> extensions;
 
     @BeforeEach
     void setUp() {
         functions = new HashMap<>();
-        builtinProviders = new HashMap<>();
-        extensions = new ArrayList<>();
 
         functions.put("testFunc", new TestFunction("testFunc", 1));
         functions.put("concat", new TestFunction("concat", 2));
@@ -65,7 +59,7 @@ class BytecodeCompilerTest {
     @Test
     void testCompileEmptyBdd() {
         EndpointBddTrait bdd = createEmptyBdd();
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -88,7 +82,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -112,7 +106,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -147,7 +141,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -176,7 +170,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -198,7 +192,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -214,7 +208,7 @@ class BytecodeCompilerTest {
 
         List<Rule> results = List.of(NoMatchRule.INSTANCE, rule);
         EndpointBddTrait bdd = createBddWithResults(results);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -235,7 +229,7 @@ class BytecodeCompilerTest {
 
         List<Rule> results = List.of(NoMatchRule.INSTANCE, rule);
         EndpointBddTrait bdd = createBddWithResults(results);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -257,7 +251,7 @@ class BytecodeCompilerTest {
 
         List<Rule> results = List.of(NoMatchRule.INSTANCE, rule);
         EndpointBddTrait bdd = createBddWithResults(results);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -270,7 +264,7 @@ class BytecodeCompilerTest {
 
         List<Rule> results = List.of(NoMatchRule.INSTANCE, rule);
         EndpointBddTrait bdd = createBddWithResults(results);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -295,7 +289,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -318,7 +312,7 @@ class BytecodeCompilerTest {
                         .build());
 
         EndpointBddTrait bdd = createBddWithResults(List.of(NoMatchRule.INSTANCE, rule));
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -342,7 +336,7 @@ class BytecodeCompilerTest {
                         .build());
 
         EndpointBddTrait bdd = createBddWithResults(List.of(NoMatchRule.INSTANCE, rule));
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -388,7 +382,7 @@ class BytecodeCompilerTest {
                     nc.accept(1, 100000000, -1); // Condition node at index 2
                 }))
                 .build();
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -412,7 +406,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -436,7 +430,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -462,7 +456,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -489,7 +483,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -512,7 +506,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -548,9 +542,7 @@ class BytecodeCompilerTest {
 
         EndpointBddTrait bdd = createBddWithParameters(params);
 
-        builtinProviders.put("SDK::Endpoint", ctx -> "https://custom.endpoint");
-
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -588,7 +580,7 @@ class BytecodeCompilerTest {
                         .build());
 
         EndpointBddTrait bdd = createBddWithResults(List.of(NoMatchRule.INSTANCE, rule));
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -615,7 +607,7 @@ class BytecodeCompilerTest {
                         .build());
 
         EndpointBddTrait bdd = createBddWithResults(List.of(NoMatchRule.INSTANCE, rule));
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -643,7 +635,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 
@@ -669,7 +661,7 @@ class BytecodeCompilerTest {
                 .build();
 
         EndpointBddTrait bdd = createBddWithConditionAndParams(condition, params);
-        BytecodeCompiler compiler = new BytecodeCompiler(extensions, bdd, functions, builtinProviders, Map.of());
+        BytecodeCompiler compiler = new BytecodeCompiler(bdd, functions, Map.of());
 
         Bytecode bytecode = compiler.compile();
 

@@ -77,12 +77,12 @@
     </Match>
 
     <Match>
-        <Class name="software.amazon.smithy.java.rulesengine.BytecodeEvaluator" />
+        <Class name="software.amazon.smithy.java.rulesengine.RulesEvaluator" />
         <Bug pattern="RC_REF_COMPARISON_BAD_PRACTICE_BOOLEAN" />
     </Match>
 
     <Match>
-        <Class name="software.amazon.smithy.java.rulesengine.BytecodeEvaluator" />
+        <Class name="software.amazon.smithy.java.rulesengine.RulesEvaluator" />
         <Bug pattern="DCN_NULLPOINTER_EXCEPTION" />
     </Match>
 

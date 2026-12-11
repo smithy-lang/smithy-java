@@ -712,8 +712,8 @@ class BytecodeEndpointResolverTest {
     // Helper methods
 
     /**
-     * Resolves {@code params} twice: once untraced ({@link BytecodeEvaluator#evaluateBdd}) and once with
-     * a no-op trace sink attached ({@link BytecodeEvaluator#evaluateBddTraced}), asserts both produce the
+     * Resolves {@code params} twice: once untraced ({@link RulesEvaluator#evaluateBdd}) and once with
+     * a no-op trace sink attached ({@link RulesEvaluator#evaluateBddTraced}), asserts both produce the
      * same endpoint, and returns it. The two methods duplicate the BDD traversal loop, so routing the
      * outcome assertions through here guards against them de-syncing.
      */

@@ -119,17 +119,26 @@ public class S3EndpointBenchmark {
             GET_OBJECT = CLIENT.getOperation("GetObject");
         }
 
-        static EndpointResolver getResolver(String treeMode) {
-            return RESOLVERS.computeIfAbsent(treeMode, mode -> {
-                var transforms = TRANSFORM_COMBOS.get(mode);
-                var bytecode = compileBytecode(SERVICE, ENGINE, mode, transforms);
+        static EndpointResolver getResolver(String treeMode, String engine) {
+            return RESOLVERS.computeIfAbsent(treeMode + "/" + engine, key -> {
+                var trait = TRAITS.computeIfAbsent(treeMode,
+                        mode -> buildTrait(SERVICE, mode, TRANSFORM_COMBOS.get(mode)));
+                if ("trait".equals(engine)) {
+                    return ENGINE.createResolver(trait);
+                }
+                var bytecode = ENGINE.compile(trait);
+                System.out.println("[bytecode] " + treeMode
+                        + ": " + bytecode.getBytecode().length + " bytes"
+                        + ", " + bytecode.getConditionCount() + " conditions"
+                        + ", " + bytecode.getResultCount() + " results");
                 return new BytecodeEndpointResolver(bytecode, EXTENSIONS, BUILTINS);
             });
         }
 
-        private static Bytecode compileBytecode(
+        static final Map<String, EndpointBddTrait> TRAITS = new ConcurrentHashMap<>();
+
+        static EndpointBddTrait buildTrait(
                 ServiceShape service,
-                RulesEngineBuilder engine,
                 String label,
                 S3TreeRewriter.Transform[] transforms
         ) {
@@ -144,13 +153,7 @@ public class S3EndpointBenchmark {
             var bddTrait = EndpointBddTrait.from(cfg);
             var siftedTrait = SiftingOptimization.builder().cfg(cfg).build().apply(bddTrait);
             var costOptimizedTrait = CostOptimization.builder().cfg(cfg).build().apply(siftedTrait);
-            var finalTrait = new NodeReversal().apply(costOptimizedTrait);
-            var bytecode = engine.compile(finalTrait);
-            System.out.println("[bytecode] " + label
-                    + ": " + bytecode.getBytecode().length + " bytes"
-                    + ", " + bytecode.getConditionCount() + " conditions"
-                    + ", " + bytecode.getResultCount() + " results");
-            return bytecode;
+            return new NodeReversal().apply(costOptimizedTrait);
         }
 
         // Remove the streaming trait (not supported here). S3Plugin handles bucket-in-path removal.
@@ -170,11 +173,12 @@ public class S3EndpointBenchmark {
 
         @Setup
         public void setup(ParamState params) {
-            var bytecode = ((BytecodeEndpointResolver) params.resolver).getBytecode();
-            conditions = bytecode.getConditionCount();
-            results = bytecode.getResultCount();
-            bddNodes = bytecode.getBddNodeCount();
-            bytecodeBytes = bytecode.getBytecode().length;
+            var bdd = SharedResolver.TRAITS.get(params.treeMode).getBdd();
+            conditions = bdd.getConditionCount();
+            results = bdd.getResultCount();
+            bddNodes = bdd.getNodeCount();
+            bytecodeBytes =
+                    params.resolver instanceof BytecodeEndpointResolver r ? r.getBytecode().getBytecode().length : 0;
         }
     }
 
@@ -202,6 +206,13 @@ public class S3EndpointBenchmark {
         @Param({"none", "az", "express", "az+express"})
         private String treeMode;
 
+        /**
+         * Where the program comes from: {@code bytecode} compiles the BDD trait to bytecode first, and
+         * {@code trait} builds node trees straight from the trait. Both run the same evaluator.
+         */
+        @Param({"bytecode", "trait"})
+        private String engine;
+
         EndpointResolver resolver;
         EndpointResolverParams vanillaVirtualAddressingParams;
         EndpointResolverParams vanillaPathStyleParams;
@@ -215,7 +226,7 @@ public class S3EndpointBenchmark {
 
         @Setup
         public void setup() {
-            resolver = SharedResolver.getResolver(treeMode);
+            resolver = SharedResolver.getResolver(treeMode, engine);
             var client = SharedResolver.CLIENT;
             var getObject = SharedResolver.GET_OBJECT;
 
@@ -345,7 +356,10 @@ public class S3EndpointBenchmark {
 
         private void dumpDisassembly(String label) {
             try {
-                var bytecode = ((BytecodeEndpointResolver) resolver).getBytecode();
+                if (!(resolver instanceof BytecodeEndpointResolver r)) {
+                    return;
+                }
+                var bytecode = r.getBytecode();
                 var path = SharedResolver.CACHE_DIR.resolve("s3-bytecode-" + label + ".txt");
                 Files.writeString(path, bytecode.toString());
                 System.out.println("[disasm] Wrote " + path);
@@ -519,5 +533,33 @@ public class S3EndpointBenchmark {
     public Object vanillaVirtualAddressingVaryingBucket(ParamState params, VaryingBucketState varying) {
         var p = varying.paramVariants[varying.index++ & (VaryingBucketState.BUCKET_COUNT - 1)];
         return params.resolver.resolveEndpoint(p);
+    }
+
+    /**
+     * Cost of creating a resolver from an already-built BDD trait: compiling it to bytecode and loading
+     * that, or building a trait program. Neither compiles any node trees up front.
+     */
+    @Benchmark
+    public Object createResolver(ParamState params) {
+        return newResolver(params);
+    }
+
+    /**
+     * Creating a resolver and resolving once, which also pays for lazily compiling the conditions and
+     * result on that path: the cold cost a new client pays on its first request.
+     */
+    @Benchmark
+    public Object createResolverAndResolve(ParamState params) {
+        return newResolver(params).resolveEndpoint(params.vanillaVirtualAddressingParams);
+    }
+
+    private static EndpointResolver newResolver(ParamState params) {
+        var trait = SharedResolver.TRAITS.get(params.treeMode);
+        if ("trait".equals(params.engine)) {
+            return SharedResolver.ENGINE.createResolver(trait);
+        }
+        return new BytecodeEndpointResolver(SharedResolver.ENGINE.compile(trait),
+                SharedResolver.EXTENSIONS,
+                SharedResolver.BUILTINS);
     }
 }
