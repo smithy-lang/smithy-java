@@ -778,7 +778,7 @@ class BytecodeEndpointResolverTest {
 
     private static final Schema INPUT_SCHEMA = Schema.structureBuilder(ShapeId.from("smithy.example#I")).build();
 
-    private static class TestOperation implements ApiOperation<TestInput, TestInput> {
+    static class TestOperation implements ApiOperation<TestInput, TestInput> {
         @Override
         public ShapeBuilder<TestInput> inputBuilder() {
             throw new UnsupportedOperationException();
@@ -825,7 +825,7 @@ class BytecodeEndpointResolverTest {
         }
     }
 
-    private static class TestInput implements SerializableStruct {
+    static class TestInput implements SerializableStruct {
         @Override
         public Schema schema() {
             return INPUT_SCHEMA;

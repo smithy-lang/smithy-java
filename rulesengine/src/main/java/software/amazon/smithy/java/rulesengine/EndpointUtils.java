@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.io.uri.URLEncoding;
 import software.amazon.smithy.model.node.ArrayNode;
 import software.amazon.smithy.model.node.BooleanNode;
 import software.amazon.smithy.model.node.Node;
@@ -270,6 +271,22 @@ public final class EndpointUtils {
             }
         }
         return false;
+    }
+
+    /**
+     * {@code uriEncode}: percent-encodes everything but RFC 3986 unreserved characters, returning the
+     * value itself when it has nothing to encode, as bucket names and other labels almost never do.
+     *
+     * @param value the value to encode.
+     * @return the encoded value.
+     */
+    static String uriEncode(String value) {
+        for (int i = 0, n = value.length(); i < n; i++) {
+            if (!URLEncoding.isUnreserved(value.charAt(i))) {
+                return URLEncoding.encodeUnreserved(value, false);
+            }
+        }
+        return value;
     }
 
     // Split and get element at index without allocating array

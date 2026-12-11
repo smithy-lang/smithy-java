@@ -22,6 +22,11 @@
   the faster `SUBSTRING_EQ` and `STRING_EQUALS_REG_CONST` instructions. The
   bytecode for such rules changes, but resolution results do not.
   ([#1496](https://github.com/smithy-lang/smithy-java/pull/1496))
+* Changed the rules engine to stop extracting a substring that a ruleset
+  only tests for presence or compares with string literals; those tests now
+  read the original string directly. `uriEncode` now returns its input
+  unchanged when nothing needs encoding. The bytecode for such rules
+  changes, but resolution results do not.
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,

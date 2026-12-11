@@ -6,8 +6,11 @@
 package software.amazon.smithy.java.rulesengine;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.rulesengine.language.evaluation.value.Value;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.Expression;
@@ -19,6 +22,7 @@ import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.FunctionDefinition;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.GetAttr;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.IsSet;
+import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.LibraryFunction;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.Not;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.Split;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.StringEquals;
@@ -56,6 +60,19 @@ final class ExprCompiler {
     private final ExpressionVisitor<Expr> visitor = new Visitor();
 
     /**
+     * A variable a condition assigns as {@code substring(source, start, end, reverse)}. When every read of
+     * it is a presence test or a comparison with a string literal, it never has to be allocated: each read
+     * is answered from {@code source} directly (see {@link #lazySubstrings}).
+     */
+    private record LazySubstring(String source, int start, int end, boolean reverse) {}
+
+    /** Variables assigned a substring, found by shape when the compiler is created. */
+    private final Map<String, LazySubstring> substringCandidates = new HashMap<>();
+
+    /** The candidates whose every read can be answered without the substring, found on first compile. */
+    private volatile Map<String, LazySubstring> lazySubstrings;
+
+    /**
      * @param bdd the trait to compile.
      * @param functions functions available to the rules, by name.
      * @param builtinKeys context keys for builtins, by builtin name.
@@ -70,12 +87,140 @@ final class ExprCompiler {
             registers.allocate(param.getName().toString(), param.isRequired(), defaultValue, builtin, false);
         }
         var conditions = bdd.getConditions();
+        var assignments = new HashMap<String, Integer>();
         for (int i = 0; i < conditions.size(); i++) {
             var result = conditions.get(i).getResult();
             if (result.isPresent()) {
-                registers.getOrAllocateRegister(result.get().toString());
+                String name = result.get().toString();
+                registers.getOrAllocateRegister(name);
+                assignments.merge(name, 1, Integer::sum);
+                LazySubstring substring = substringOf(conditions.get(i).getFunction());
+                if (substring != null) {
+                    substringCandidates.put(name, substring);
+                }
             }
         }
+        // The source must hold the same value whenever the variable is read: an input, or a variable
+        // assigned once and not itself lazy.
+        substringCandidates.entrySet()
+                .removeIf(e -> assignments.get(e.getKey()) != 1
+                        || assignments.getOrDefault(e.getValue().source(), 0) > 1
+                        || substringCandidates.containsKey(e.getValue().source()));
+    }
+
+    /** {@code substring(ref, start, end, reverse)} with a non-empty range, or null for anything else. */
+    private static LazySubstring substringOf(Expression expression) {
+        if (expression instanceof Substring substring
+                && substring.getArguments().get(0) instanceof Reference source) {
+            var args = substring.getArguments();
+            int start = intArgument(args.get(1));
+            int end = intArgument(args.get(2));
+            if (start < end) {
+                return new LazySubstring(source.getName().toString(),
+                        start,
+                        end,
+                        args.get(3).toNode().expectBooleanNode().getValue());
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The substring variables that are never allocated, found the first time anything is compiled by
+     * checking every read of each candidate across all conditions and results. A variable is lazy when it
+     * is only ever tested with {@code isSet} or compared with a string literal: presence is then "the range
+     * can be extracted", and equality with a literal is a bounded region comparison of the source.
+     */
+    private Map<String, LazySubstring> lazySubstrings() {
+        Map<String, LazySubstring> lazy = lazySubstrings;
+        if (lazy == null) {
+            lazy = Map.of();
+            if (!substringCandidates.isEmpty()) {
+                var otherReads = new HashSet<String>();
+                for (Condition condition : bdd.getConditions()) {
+                    findOtherReads(condition.getFunction(), otherReads);
+                }
+                for (Rule rule : bdd.getResults()) {
+                    if (rule instanceof EndpointRule e) {
+                        var endpoint = e.getEndpoint();
+                        findOtherReads(endpoint.getUrl(), otherReads);
+                        endpoint.getProperties().values().forEach(v -> findOtherReads(v, otherReads));
+                        endpoint.getHeaders().values().forEach(l -> l.forEach(v -> findOtherReads(v, otherReads)));
+                    } else if (rule instanceof ErrorRule e) {
+                        findOtherReads(e.getError(), otherReads);
+                    }
+                }
+                var found = new HashMap<>(substringCandidates);
+                found.keySet().removeAll(otherReads);
+                lazy = Map.copyOf(found);
+            }
+            lazySubstrings = lazy;
+        }
+        return lazy;
+    }
+
+    /** Collects variables read other than by {@code isSet(ref)} or {@code stringEquals(ref, "literal")}. */
+    private static void findOtherReads(Expression expression, Set<String> reads) {
+        if (expression instanceof IsSet isSet && isSet.getArguments().getFirst() instanceof Reference) {
+            return;
+        } else if (expression instanceof StringEquals eq && literalComparison(eq) != null) {
+            return;
+        } else if (expression instanceof Reference ref) {
+            reads.add(ref.getName().toString());
+        } else if (expression instanceof StringLiteral sl) {
+            for (var part : sl.value().getParts()) {
+                if (part instanceof Template.Dynamic d) {
+                    findOtherReads(d.toExpression(), reads);
+                }
+            }
+        } else if (expression instanceof TupleLiteral t) {
+            t.members().forEach(m -> findOtherReads(m, reads));
+        } else if (expression instanceof RecordLiteral r) {
+            r.members().values().forEach(m -> findOtherReads(m, reads));
+        } else if (expression instanceof GetAttr getAttr) {
+            findOtherReads(getAttr.getTarget(), reads);
+        } else if (expression instanceof LibraryFunction fn) {
+            fn.getArguments().forEach(a -> findOtherReads(a, reads));
+        }
+    }
+
+    /** The reference a {@code stringEquals} compares with a string literal, or null. */
+    private static Reference literalComparison(StringEquals eq) {
+        Expression left = eq.getArguments().get(0);
+        Expression right = eq.getArguments().get(1);
+        if (left instanceof Reference ref && literalString(right) != null) {
+            return ref;
+        } else if (right instanceof Reference ref && literalString(left) != null) {
+            return ref;
+        }
+        return null;
+    }
+
+    private LazySubstring lazy(Expression expression) {
+        return expression instanceof Reference ref ? lazySubstrings().get(ref.getName().toString()) : null;
+    }
+
+    /** Whether a lazy substring is set: whether its range can be extracted from the source. */
+    private Expr present(LazySubstring lazy) {
+        return new Expr.Not(absent(lazy));
+    }
+
+    /** {@code substringEquals} with an empty literal is true exactly when the range cannot be extracted. */
+    private Expr absent(LazySubstring lazy) {
+        return new Expr.SubstringEquals(register(lazy.source()), lazy.start(), lazy.end(), lazy.reverse(), "");
+    }
+
+    /** A lazy substring compared with a literal, without extracting it. */
+    private Expr lazyEquals(LazySubstring lazy, String expected) {
+        // An extracted range is never empty, so it never equals "". For anything else, SubstringEquals is
+        // the same comparison: equal to an ASCII literal of the range's length, and nothing else.
+        return expected.isEmpty()
+                ? new Expr.Const(Boolean.FALSE)
+                : new Expr.SubstringEquals(register(lazy.source()),
+                        lazy.start(),
+                        lazy.end(),
+                        lazy.reverse(),
+                        expected);
     }
 
     RegisterDefinition[] registerDefinitions() {
@@ -98,8 +243,20 @@ final class ExprCompiler {
      */
     Expr condition(int index) {
         Condition condition = bdd.getConditions().get(index);
-        Expr value = compile(condition.getFunction());
         var result = condition.getResult();
+        if (result.isPresent()) {
+            LazySubstring lazy = lazySubstrings().get(result.get().toString());
+            if (lazy != null) {
+                return present(lazy);
+            }
+        } else {
+            // A substring condition whose value is discarded only asks whether the range can be extracted.
+            LazySubstring unassigned = substringOf(condition.getFunction());
+            if (unassigned != null) {
+                return present(unassigned);
+            }
+        }
+        Expr value = compile(condition.getFunction());
         return result.isPresent() ? new Expr.SetReg(register(result.get().toString()), value) : value;
     }
 
@@ -114,11 +271,29 @@ final class ExprCompiler {
         var tests = new Expr[conditions.size()];
         for (int i = 0; i < tests.length; i++) {
             Condition condition = conditions.get(i);
-            if (condition.getResult().isEmpty()) {
+            if (condition.getResult().isEmpty() && !readsSubstringCandidate(condition.getFunction())) {
                 tests[i] = registerTest(condition.getFunction());
             }
         }
         return tests;
+    }
+
+    /**
+     * Whether a condition tests a variable that may be a lazy substring, which has no register value to
+     * test inline. Checked by shape, so creating a program still compiles nothing.
+     */
+    private boolean readsSubstringCandidate(Expression fn) {
+        if (substringCandidates.isEmpty() || !(fn instanceof LibraryFunction f)) {
+            return false;
+        }
+        for (Expression arg : f.getArguments()) {
+            if (arg instanceof Reference ref && substringCandidates.containsKey(ref.getName().toString())) {
+                return true;
+            } else if (arg instanceof IsSet && readsSubstringCandidate(arg)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -334,12 +509,22 @@ final class ExprCompiler {
 
         @Override
         public Expr visitIsSet(Expression value) {
+            LazySubstring lazy = lazy(value);
+            if (lazy != null) {
+                return present(lazy);
+            }
             var test = isSetTest(value);
             return test != null ? test : new Expr.IsSet(compile(value));
         }
 
         @Override
         public Expr visitNot(Expression value) {
+            if (value instanceof IsSet isSet) {
+                LazySubstring lazy = lazy(isSet.getArguments().getFirst());
+                if (lazy != null) {
+                    return absent(lazy);
+                }
+            }
             var test = notSetTest(value);
             return test != null ? test : new Expr.Not(compile(value));
         }
@@ -364,6 +549,14 @@ final class ExprCompiler {
 
         @Override
         public Expr visitStringEquals(Expression left, Expression right) {
+            LazySubstring lazy = lazy(left);
+            if (lazy != null && literalString(right) != null) {
+                return lazyEquals(lazy, literalString(right));
+            }
+            lazy = lazy(right);
+            if (lazy != null && literalString(left) != null) {
+                return lazyEquals(lazy, literalString(left));
+            }
             // stringEquals(coalesce(substring(ref, start, end, reverse), ""), "literal") is a prefix or
             // suffix test.
             String rightLiteral = literalString(right);

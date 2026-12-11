@@ -14,7 +14,6 @@ import java.util.Objects;
 import software.amazon.smithy.java.codecs.commons.CompactStringAccess;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.io.uri.SmithyUriTemplate;
-import software.amazon.smithy.java.io.uri.URLEncoding;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.Split;
 
 /**
@@ -386,7 +385,7 @@ abstract sealed class CompiledNode {
 
         @Override
         Object eval(RulesEvaluator ev) {
-            return URLEncoding.encodeUnreserved((String) target.eval(ev), false);
+            return EndpointUtils.uriEncode((String) target.eval(ev));
         }
     }
 
