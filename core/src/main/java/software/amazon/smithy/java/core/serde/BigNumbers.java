@@ -13,6 +13,11 @@ import java.nio.charset.StandardCharsets;
  * Limits and bounded conversions for {@link BigInteger} and {@link BigDecimal} values at serialization boundaries.
  *
  * <p>Methods throw {@link SerializationException} when input or conversions exceed their limits.
+ *
+ * <p>Parsing limits the number of digits, not the exponent. This is intentional: a value such as
+ * {@code 1e-50000000} is cheap to parse and is kept exactly as sent. Serialization and conversion to
+ * {@code BigInteger} are bounded, but calling methods such as {@link BigDecimal#setScale} on a value with a
+ * very large scale can be slow. Check {@link BigDecimal#scale()} before doing that on untrusted values.
  */
 public final class BigNumbers {
 
