@@ -23,13 +23,13 @@ import software.amazon.smithy.rulesengine.logic.bdd.Bdd;
  *
  * <p>Holds the per-resolution state — registers, operand scratch, the URI hot-slot cache — that the
  * shared, immutable {@link CompiledNode} trees read through. One evaluator is used by one thread at a
- * time; {@link BytecodeEndpointResolver} pools them.
+ * time; {@link RulesEndpointResolver} pools them.
  */
-final class BytecodeEvaluator implements ConditionEvaluator {
+final class RulesEvaluator implements ConditionEvaluator {
 
     final ContextProvider.RegisterSink registerSink;
 
-    private final Bytecode bytecode;
+    private final RulesProgram program;
     // Package-private so the CompiledNode trees can reach the per-resolution state they need. The trees
     // are shared across evaluators and threads, so they hold no mutable state of their own.
     final Object[] registers;
@@ -56,17 +56,17 @@ final class BytecodeEvaluator implements ConditionEvaluator {
     String cachedUriPath;
     SmithyUri cachedUri;
 
-    BytecodeEvaluator(Bytecode bytecode, RulesExtension[] extensions, RegisterFiller registerFiller) {
-        this(bytecode, registerFiller, new EndpointFactory(bytecode, extensions));
+    RulesEvaluator(RulesProgram program, RulesExtension[] extensions, RegisterFiller registerFiller) {
+        this(program, registerFiller, new EndpointFactory(program, extensions));
     }
 
-    BytecodeEvaluator(Bytecode bytecode, RegisterFiller registerFiller, EndpointFactory endpointFactory) {
-        this.bytecode = bytecode;
+    RulesEvaluator(RulesProgram program, RegisterFiller registerFiller, EndpointFactory endpointFactory) {
+        this.program = program;
         this.endpointFactory = endpointFactory;
-        this.registers = new Object[bytecode.getRegisterDefinitions().length];
-        this.registerView = new RegisterView(registers, bytecode.getRegisterNameMap());
+        this.registers = new Object[program.getRegisterDefinitions().length];
+        this.registerView = new RegisterView(registers, program.getRegisterNameMap());
         this.registerFiller = registerFiller;
-        this.registerSink = new ContextProvider.RegisterSink(registers, bytecode.getInputRegisterMap());
+        this.registerSink = new ContextProvider.RegisterSink(registers, program.inputRegisterMap);
     }
 
     /**
@@ -102,97 +102,53 @@ final class BytecodeEvaluator implements ConditionEvaluator {
         // Reset stack position for fresh evaluation
         stackPosition = 0;
         try {
-            return bytecode.conditionNode(conditionIndex).test(this);
+            return program.conditionNode(conditionIndex).test(this);
         } catch (ArrayIndexOutOfBoundsException | ClassCastException | NullPointerException e) {
             throw new RulesEvaluationError("Rules evaluation error: " + e.getMessage(), -1);
         }
     }
 
     /**
-     * Evaluates the BDD with inline condition optimization.
-     * Trivial conditions (register checks, string equality) are evaluated directly
-     * without entering the full bytecode dispatch loop.
+     * Walks the BDD from the root to a result. Trivial conditions are tested straight from the packed node
+     * (see {@link RulesProgram#evalNodes}); the rest run their compiled node.
      */
     Endpoint evaluateBdd() {
-        int ref = bytecode.getBddRootRef();
-        int[] nodes = bytecode.getBddNodes();
-        byte[] condTypes = bytecode.conditionTypes;
-        int[] condOps = bytecode.conditionOperands;
+        int ref = program.getBddRootRef();
+        int[] nodes = program.evalNodes;
         Object[] regs = this.registers;
-        Object[] cpool = bytecode.getConstantPool();
 
         while (Bdd.isNodeReference(ref)) {
             int base = (ref > 0 ? ref - 1 : -ref - 1) * 3;
-            int condIdx = nodes[base];
-
-            boolean result = switch (condTypes[condIdx]) {
-                case Bytecode.COND_ISSET -> regs[condOps[condIdx]] != null;
-                case Bytecode.COND_IS_TRUE -> regs[condOps[condIdx]] == Boolean.TRUE;
-                case Bytecode.COND_IS_FALSE -> regs[condOps[condIdx]] == Boolean.FALSE;
-                case Bytecode.COND_NOT_SET -> regs[condOps[condIdx]] == null;
-                case Bytecode.COND_STRING_EQ_REG_CONST -> {
-                    int packed = condOps[condIdx];
-                    String s = (String) regs[packed & 0xFF];
-                    String expected = (String) cpool[packed >>> 8];
-                    yield s != null && s.equals(expected);
-                }
-                default -> test(condIdx);
-            };
-
-            // `branch` applies the node's complement bit to the condition result to pick high/low.
-            boolean branch = result ^ (ref < 0);
-            ref = branch ? nodes[base + 1] : nodes[base + 2];
+            // The complement bit of the reference flips the condition's result to pick high or low.
+            ref = test(nodes[base], regs) ^ (ref < 0) ? nodes[base + 1] : nodes[base + 2];
         }
 
-        if (Bdd.isTerminal(ref)) {
-            return null;
-        }
-        return resolveResult(ref - Bdd.RESULT_OFFSET);
+        return Bdd.isTerminal(ref) ? null : resolveResult(ref - Bdd.RESULT_OFFSET);
     }
 
     /**
-     * Traced twin of {@link #evaluateBdd()}. The traversal loop is intentionally kept line-for-line
-     * identical to the fast path, differing only by the {@link BddTrace#node} / {@link BddTrace#result}
-     * callbacks: keep the two in sync if either changes. It is a separate method (rather than a flag in
-     * the fast loop) so the hot path carries no per-node trace branch; the resolver calls this only when
-     * a sink is present, and it falls back to {@link #evaluateBdd()} if the sink declines to trace.
+     * Traced twin of {@link #evaluateBdd()}, differing only by the {@link BddTrace#node} and
+     * {@link BddTrace#result} callbacks. It is a separate method, rather than a flag in the fast loop, so the
+     * hot path carries no per-node trace branch; it falls back to {@link #evaluateBdd()} if the sink declines
+     * to trace.
      */
     Endpoint evaluateBddTraced(BddTraceSink sink) {
-        BddTrace trace = sink.begin(bytecode, registerView);
+        // Only bytecode programs are traced: BddTraceSink is public API, and other program types are not.
+        BddTrace trace = program instanceof Bytecode bytecode ? sink.begin(bytecode, registerView) : null;
         if (trace == null) {
-            // Sampled out by the sink: run the untraced fast path.
             return evaluateBdd();
         }
 
-        int ref = bytecode.getBddRootRef();
-        int[] nodes = bytecode.getBddNodes();
-        byte[] condTypes = bytecode.conditionTypes;
-        int[] condOps = bytecode.conditionOperands;
+        int ref = program.getBddRootRef();
+        int[] nodes = program.evalNodes;
+        int[] conditions = program.getBddNodes();
         Object[] regs = this.registers;
-        Object[] cpool = bytecode.getConstantPool();
 
         while (Bdd.isNodeReference(ref)) {
             int base = (ref > 0 ? ref - 1 : -ref - 1) * 3;
-            int condIdx = nodes[base];
-
-            boolean result = switch (condTypes[condIdx]) {
-                case Bytecode.COND_ISSET -> regs[condOps[condIdx]] != null;
-                case Bytecode.COND_IS_TRUE -> regs[condOps[condIdx]] == Boolean.TRUE;
-                case Bytecode.COND_IS_FALSE -> regs[condOps[condIdx]] == Boolean.FALSE;
-                case Bytecode.COND_NOT_SET -> regs[condOps[condIdx]] == null;
-                case Bytecode.COND_STRING_EQ_REG_CONST -> {
-                    int packed = condOps[condIdx];
-                    String s = (String) regs[packed & 0xFF];
-                    String expected = (String) cpool[packed >>> 8];
-                    yield s != null && s.equals(expected);
-                }
-                default -> test(condIdx);
-            };
-
-            // `branch` applies the node's complement bit to the condition result to pick high/low.
-            // Reported to the trace alongside `result` (they differ only on a complemented node ref).
+            boolean result = test(nodes[base], regs);
             boolean branch = result ^ (ref < 0);
-            trace.node(ref, condIdx, result, branch);
+            trace.node(ref, conditions[base], result, branch);
             ref = branch ? nodes[base + 1] : nodes[base + 2];
         }
 
@@ -207,6 +163,20 @@ final class BytecodeEvaluator implements ConditionEvaluator {
         return endpoint;
     }
 
+    /** Evaluates one packed node test. */
+    private boolean test(int packed, Object[] regs) {
+        int operand = packed >>> RulesProgram.TEST_BITS;
+        return switch (packed & RulesProgram.TEST_MASK) {
+            case RulesProgram.TEST_IS_SET -> regs[operand] != null;
+            case RulesProgram.TEST_IS_TRUE -> regs[operand] == Boolean.TRUE;
+            case RulesProgram.TEST_IS_FALSE -> regs[operand] == Boolean.FALSE;
+            case RulesProgram.TEST_NOT_SET -> regs[operand] == null;
+            case RulesProgram.TEST_STRING_EQ ->
+                program.stringTestValues[operand].equals(regs[program.stringTestRegisters[operand]]);
+            default -> test(operand);
+        };
+    }
+
     public Endpoint resolveResult(int resultIndex) {
         if (resultIndex <= -1) {
             return null;
@@ -214,7 +184,7 @@ final class BytecodeEvaluator implements ConditionEvaluator {
         stackPosition = 0;
         this.resultIndex = resultIndex;
         try {
-            return (Endpoint) bytecode.resultNode(resultIndex).eval(this);
+            return (Endpoint) program.resultNode(resultIndex).eval(this);
         } catch (ArrayIndexOutOfBoundsException | ClassCastException | NullPointerException e) {
             throw new RulesEvaluationError("Rules evaluation error: " + e.getMessage(), -1);
         }

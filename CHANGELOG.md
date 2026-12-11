@@ -4,6 +4,25 @@
 
 ### Features
 
+* Changed dynamic clients to evaluate an `endpointBdd` trait directly
+  instead of compiling it to bytecode first. Creating the endpoint resolver
+  is about 120 times faster (2 µs instead of 245 µs for S3), and resolving
+  endpoints is as fast as before. Added
+  `RulesEngineBuilder.createResolver(EndpointBddTrait)` to create such a
+  resolver.
+  ([#1496](https://github.com/smithy-lang/smithy-java/pull/1496))
+* Dynamic clients that evaluate an `endpointBdd` trait no longer set
+  `RulesEngineSettings.BYTECODE`, and a `BddTraceSink` does not trace
+  them. If a condition or result in the trait
+  calls a function that no rules engine extension registers, the first
+  resolution that reaches it fails with `RulesEvaluationError`. Previously
+  this failed when the client was built.
+  ([#1496](https://github.com/smithy-lang/smithy-java/pull/1496))
+* Changed rules that compare against an empty string literal to compile to
+  the faster `SUBSTRING_EQ` and `STRING_EQUALS_REG_CONST` instructions. The
+  bytecode for such rules changes, but resolution results do not.
+  ([#1496](https://github.com/smithy-lang/smithy-java/pull/1496))
+
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,
   `ChainAssemblyException`, and `IdentityResolver.isInvalidationSupported()`

@@ -171,7 +171,7 @@ abstract sealed class PropertyPlan {
 
         int slotCount();
 
-        Object resolve(BytecodeEvaluator evaluator);
+        Object resolve(RulesEvaluator evaluator);
 
         CompiledNode dynamic(int index);
 
@@ -189,7 +189,7 @@ abstract sealed class PropertyPlan {
         }
 
         @Override
-        public Object resolve(BytecodeEvaluator evaluator) {
+        public Object resolve(RulesEvaluator evaluator) {
             return value;
         }
 
@@ -206,7 +206,7 @@ abstract sealed class PropertyPlan {
         }
 
         @Override
-        public Object resolve(BytecodeEvaluator evaluator) {
+        public Object resolve(RulesEvaluator evaluator) {
             return PropertyViews.materialize(plan, dynamic0.eval(evaluator));
         }
 
@@ -229,7 +229,7 @@ abstract sealed class PropertyPlan {
         }
 
         @Override
-        public Object resolve(BytecodeEvaluator evaluator) {
+        public Object resolve(RulesEvaluator evaluator) {
             Object value0 = dynamic0.eval(evaluator);
             Object value1 = dynamic1.eval(evaluator);
             return PropertyViews.materialize(plan, value0, value1);
@@ -256,7 +256,7 @@ abstract sealed class PropertyPlan {
         }
 
         @Override
-        public Object resolve(BytecodeEvaluator evaluator) {
+        public Object resolve(RulesEvaluator evaluator) {
             Object value0 = dynamic0.eval(evaluator);
             Object value1 = dynamic1.eval(evaluator);
             Object value2 = dynamic2.eval(evaluator);
@@ -294,7 +294,7 @@ abstract sealed class PropertyPlan {
         }
 
         @Override
-        public Object resolve(BytecodeEvaluator evaluator) {
+        public Object resolve(RulesEvaluator evaluator) {
             var values = new Object[dynamics.length];
             for (int i = 0; i < dynamics.length; i++) {
                 values[i] = dynamics[i].eval(evaluator);
