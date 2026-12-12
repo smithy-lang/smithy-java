@@ -27,6 +27,8 @@
   read the original string directly. `uriEncode` now returns its input
   unchanged when nothing needs encoding. The bytecode for such rules
   changes, but resolution results do not.
+* Changed `aws.parseArn` to cut each ARN field out once instead of
+  splitting the resource twice. Results are unchanged.
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,

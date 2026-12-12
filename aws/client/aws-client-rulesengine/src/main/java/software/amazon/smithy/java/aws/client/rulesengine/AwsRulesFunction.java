@@ -10,7 +10,6 @@ import software.amazon.smithy.java.rulesengine.PropertyGetter;
 import software.amazon.smithy.java.rulesengine.RulesFunction;
 import software.amazon.smithy.model.node.Node;
 import software.amazon.smithy.model.node.ToNode;
-import software.amazon.smithy.rulesengine.aws.language.functions.AwsArn;
 import software.amazon.smithy.rulesengine.aws.language.functions.AwsPartition;
 import software.amazon.smithy.rulesengine.aws.language.functions.IsVirtualHostableS3Bucket;
 import software.amazon.smithy.rulesengine.aws.language.functions.partition.Partition;
@@ -75,7 +74,7 @@ enum AwsRulesFunction implements RulesFunction {
 
     AWS_PARSE_ARN("aws.parseArn", 1) {
         // Single volatile reference for thread-safe hot-key caching without ThreadLocal overhead.
-        private transient volatile ArnMap cache;
+        private transient volatile ParsedArn cache;
 
         @Override
         public Object apply1(Object arg1) {
@@ -86,29 +85,11 @@ enum AwsRulesFunction implements RulesFunction {
                 return c;
             }
 
-            var awsArn = AwsArn.parse(value).orElse(null);
-            if (awsArn == null) {
-                return null;
+            var result = ParsedArn.parse(value);
+            if (result != null) {
+                cache = result;
             }
-
-            var result = new ArnMap(value, awsArn);
-            cache = result;
             return result;
-        }
-
-        // Lazy property access. Same pattern as PartitionMap above.
-        private record ArnMap(String key, AwsArn arn) implements PropertyGetter {
-            @Override
-            public Object getProperty(String name) {
-                return switch (name) {
-                    case "partition" -> arn.getPartition();
-                    case "service" -> arn.getService();
-                    case "region" -> arn.getRegion();
-                    case "accountId" -> arn.getAccountId();
-                    case "resourceId" -> arn.getResource();
-                    default -> null;
-                };
-            }
         }
     },
 
