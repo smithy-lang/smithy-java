@@ -189,66 +189,24 @@ final class BytecodeCompiler {
                 int schemeEnd = firstStr.indexOf("://");
                 if (schemeEnd > 0) {
                     String scheme = firstStr.substring(0, schemeEnd);
-                    String afterScheme = firstStr.substring(schemeEnd + 3);
-
-                    // Find where path starts: look for a part that is "/" or starts with "/"
-                    // The host is everything between "://" and the first "/" separator
-                    // In most S3 templates, there's no explicit "/" — the path is empty
-                    // In some, there's a "/" part followed by bucket + url.path
-                    int pathPartIndex = -1;
-                    for (int i = 0; i < parts.size(); i++) {
-                        if (parts.get(i) instanceof Template.Literal lit && lit.toString().startsWith("/")
-                                && i > 0) {
-                            pathPartIndex = i;
-                            break;
-                        }
-                    }
-
-                    // Compile host parts: afterScheme + parts[1..pathPartIndex)
-                    int hostPartCount = 0;
-                    if (!afterScheme.isEmpty()) {
-                        addLoadConst(afterScheme);
-                        hostPartCount++;
-                    }
-                    int hostEnd = pathPartIndex > 0 ? pathPartIndex : parts.size();
-                    for (int i = 1; i < hostEnd; i++) {
+                    // The host runs from "://" to the first '/' in any literal, which may be in the middle of
+                    // a literal like ".example.com/path"; the path is everything from there on.
+                    // Literal pieces are Strings; interpolations are Template.Dynamic.
+                    List<Object> hostParts = new ArrayList<>();
+                    List<Object> pathParts = new ArrayList<>();
+                    splitLiteral(firstStr.substring(schemeEnd + 3), hostParts, pathParts);
+                    for (int i = 1; i < parts.size(); i++) {
                         var part = parts.get(i);
-                        if (part instanceof Template.Dynamic d) {
-                            compileExpression(d.toExpression());
+                        if (!pathParts.isEmpty()) {
+                            pathParts.add(part instanceof Template.Literal lit ? lit.toString() : part);
+                        } else if (part instanceof Template.Literal lit) {
+                            splitLiteral(lit.toString(), hostParts, pathParts);
                         } else {
-                            addLoadConst(part.toString());
+                            hostParts.add(part);
                         }
-                        hostPartCount++;
                     }
-                    // Resolve host template to a single string
-                    if (hostPartCount == 1) {
-                        // Already a single value on stack
-                    } else if (hostPartCount > 1) {
-                        writer.writeByte(Opcodes.RESOLVE_TEMPLATE);
-                        writer.writeByte(hostPartCount);
-                    } else {
-                        addLoadConst("");
-                    }
-
-                    // Compile path parts
-                    if (pathPartIndex > 0) {
-                        int pathPartCount = 0;
-                        for (int i = pathPartIndex; i < parts.size(); i++) {
-                            var part = parts.get(i);
-                            if (part instanceof Template.Dynamic d) {
-                                compileExpression(d.toExpression());
-                            } else {
-                                addLoadConst(part.toString());
-                            }
-                            pathPartCount++;
-                        }
-                        if (pathPartCount > 1) {
-                            writer.writeByte(Opcodes.RESOLVE_TEMPLATE);
-                            writer.writeByte(pathPartCount);
-                        }
-                    } else {
-                        addLoadConst("");
-                    }
+                    compileUrlComponent(hostParts);
+                    compileUrlComponent(pathParts);
 
                     // BUILD_URI pops host and path, pushes SmithyUri
                     writer.writeByte(Opcodes.BUILD_URI);
@@ -259,6 +217,36 @@ final class BytecodeCompiler {
         }
         // Fallback: compile as regular string expression
         compileExpression(urlExpression);
+    }
+
+    // Appends a literal to the host, or the part of it before its first '/' to the host and the rest to
+    // the path. Empty pieces are dropped.
+    private static void splitLiteral(String literal, List<Object> hostParts, List<Object> pathParts) {
+        int slash = literal.indexOf('/');
+        String host = slash < 0 ? literal : literal.substring(0, slash);
+        if (!host.isEmpty()) {
+            hostParts.add(host);
+        }
+        if (slash >= 0) {
+            pathParts.add(literal.substring(slash));
+        }
+    }
+
+    // Pushes one string built from the parts: "" for none, the part itself for one, else a template.
+    private void compileUrlComponent(List<Object> parts) {
+        for (var part : parts) {
+            if (part instanceof Template.Dynamic d) {
+                compileExpression(d.toExpression());
+            } else {
+                addLoadConst((String) part);
+            }
+        }
+        if (parts.isEmpty()) {
+            addLoadConst("");
+        } else if (parts.size() > 1) {
+            writer.writeByte(Opcodes.RESOLVE_TEMPLATE);
+            writer.writeByte(parts.size());
+        }
     }
 
     private static boolean containsUriSpecialChars(List<Template.Part> parts) {
