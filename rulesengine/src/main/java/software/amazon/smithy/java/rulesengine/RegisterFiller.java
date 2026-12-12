@@ -156,6 +156,7 @@ abstract class RegisterFiller {
     private static final class FastRegisterFiller extends RegisterFiller {
         private final long requiredMask;
         private final long defaultMask;
+        private final KeyBuiltin[] packedKeyBuiltins;
 
         FastRegisterFiller(
                 RegisterDefinition[] registerDefinitions,
@@ -168,6 +169,25 @@ abstract class RegisterFiller {
             super(registerDefinitions, inputRegisterMap, builtinProviders, builtinIndices, registerTemplate);
             this.requiredMask = makeMask(hardRequiredIndices);
             this.defaultMask = makeDefaultMask(registerTemplate);
+            this.packedKeyBuiltins = new KeyBuiltin[keyBuiltinIndices.length];
+            for (int j = 0; j < keyBuiltinIndices.length; j++) {
+                packedKeyBuiltins[j] = new KeyBuiltin(keyBuiltinIndices[j], keyBuiltins[j], keyDefaults[j]);
+            }
+        }
+
+        // One object per builtin, so each is read from one array slot rather than one in each of three arrays.
+        private static final class KeyBuiltin {
+            final int register;
+            final long bit;
+            final Context.Key<?> key;
+            final Object defaultValue;
+
+            KeyBuiltin(int register, Context.Key<?> key, Object defaultValue) {
+                this.register = register;
+                this.bit = 1L << register;
+                this.key = key;
+                this.defaultValue = defaultValue;
+            }
         }
 
         private static long makeMask(int[] indices) {
@@ -210,16 +230,16 @@ abstract class RegisterFiller {
         private void fillBuiltinsAndValidate(Object[] sink, Context context, long filled) {
 
             // Apply key-based builtins
-            for (int j = 0; j < keyBuiltinIndices.length; j++) {
-                int regIdx = keyBuiltinIndices[j];
-                if ((filled & (1L << regIdx)) == 0) {
-                    Object result = context.get(keyBuiltins[j]);
+            for (KeyBuiltin builtin : packedKeyBuiltins) {
+                long bit = builtin.bit;
+                if ((filled & bit) == 0) {
+                    Object result = context.get(builtin.key);
+                    if (result == null) {
+                        result = builtin.defaultValue;
+                    }
                     if (result != null) {
-                        sink[regIdx] = result;
-                        filled |= 1L << regIdx;
-                    } else if (keyDefaults[j] != null) {
-                        sink[regIdx] = keyDefaults[j];
-                        filled |= 1L << regIdx;
+                        sink[builtin.register] = result;
+                        filled |= bit;
                     }
                 }
             }

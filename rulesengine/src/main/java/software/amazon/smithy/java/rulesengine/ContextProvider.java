@@ -214,14 +214,15 @@ sealed interface ContextProvider {
 
         @Override
         public void addContext(ApiOperation<?, ?> operation, SerializableStruct input, RegisterSink sink) {
-            var value = input.getMemberValue(member);
-            if (value != null) {
-                int idx = cachedIndex;
-                if (idx == -2) {
-                    idx = sink.resolveIndex(name);
-                    cachedIndex = idx;
-                }
-                if (idx >= 0) {
+            // Resolve the register first, so a member the ruleset has no parameter for is never read.
+            int idx = cachedIndex;
+            if (idx == -2) {
+                idx = sink.resolveIndex(name);
+                cachedIndex = idx;
+            }
+            if (idx >= 0) {
+                var value = input.getMemberValue(member);
+                if (value != null) {
                     sink.putIndex(idx, value);
                 }
             }
@@ -258,14 +259,14 @@ sealed interface ContextProvider {
 
         @Override
         public void addContext(ApiOperation<?, ?> operation, SerializableStruct input, RegisterSink sink) {
-            var result = evaluateJmesPath(input);
-            if (result != null) {
-                int idx = cachedIndex;
-                if (idx == -2) {
-                    idx = sink.resolveIndex(name);
-                    cachedIndex = idx;
-                }
-                if (idx >= 0) {
+            int idx = cachedIndex;
+            if (idx == -2) {
+                idx = sink.resolveIndex(name);
+                cachedIndex = idx;
+            }
+            if (idx >= 0) {
+                var result = evaluateJmesPath(input);
+                if (result != null) {
                     sink.putIndex(idx, result);
                 }
             }
@@ -295,9 +296,11 @@ sealed interface ContextProvider {
     }
 
     // Applies multiple context providers.
-    record MultiContextParamProvider(List<ContextProvider> providers) implements ContextProvider {
+    record MultiContextParamProvider(ContextProvider[] providers) implements ContextProvider {
         static ContextProvider from(List<ContextProvider> providers) {
-            return providers.size() == 1 ? providers.get(0) : new MultiContextParamProvider(providers);
+            return providers.size() == 1
+                    ? providers.get(0)
+                    : new MultiContextParamProvider(providers.toArray(new ContextProvider[0]));
         }
 
         @Override
