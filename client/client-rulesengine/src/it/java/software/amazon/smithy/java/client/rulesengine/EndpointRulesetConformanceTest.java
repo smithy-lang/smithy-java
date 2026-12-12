@@ -174,7 +174,7 @@ class EndpointRulesetConformanceTest {
         if (resolved == null) {
             fail("endpoint resolution failed where the model declares a URL:\n" + detail);
         }
-        // SmithyUri lowercases the host, so a custom endpoint with mixed case comes back folded.
+        // The rules engine lowercases endpoint hosts, so a host with mixed case comes back folded.
         if (resolved.equalsIgnoreCase(expected)) {
             return;
         }

@@ -130,6 +130,37 @@ public final class EndpointUtils {
         return null;
     }
 
+    /**
+     * Folds ASCII uppercase letters in an endpoint host to lowercase.
+     *
+     * <p>Host names are case-insensitive, and {@code SmithyUri} only accepts lowercase hosts, but rules
+     * routinely interpolate caller input such as a resource ID taken from an ARN. Only {@code 'A'} to
+     * {@code 'Z'} are folded; anything else the URI rejects is still rejected.
+     *
+     * @param host the host, or null.
+     * @return the host with ASCII uppercase letters lowercased, or the host itself if it has none.
+     */
+    static String lowercaseHost(String host) {
+        if (host == null) {
+            return null;
+        }
+        int length = host.length();
+        for (int i = 0; i < length; i++) {
+            char c = host.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                char[] chars = host.toCharArray();
+                for (int j = i; j < length; j++) {
+                    char d = chars[j];
+                    if (d >= 'A' && d <= 'Z') {
+                        chars[j] = (char) (d + ('a' - 'A'));
+                    }
+                }
+                return new String(chars);
+            }
+        }
+        return host;
+    }
+
     // TODO: Remove when Substring.getSubstring in smithy is updated to only check the substring range for ASCII.
     // Fast substring that only validates ASCII within the actual substring range, not the entire string.
     static String getSubstring(String value, int startIndex, int stopIndex, boolean reverse) {
