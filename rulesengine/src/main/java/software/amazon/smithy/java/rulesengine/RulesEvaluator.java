@@ -53,6 +53,9 @@ final class RulesEvaluator implements ConditionEvaluator {
     int templateUriCacheSkip;
     // The last value at each host placeholder position that passed CompiledNode.BuildUriTemplate's check.
     final Object[] checkedHostValues = new Object[8];
+    // The last values that passed isValidHostLabel without and with dots. See IsValidHostLabelConst.
+    Object validLabel;
+    Object validDottedLabel;
     // Hot-slot cache for BUILD_URI
     String cachedUriHost;
     String cachedUriPath;

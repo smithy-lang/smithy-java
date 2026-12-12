@@ -583,7 +583,23 @@ abstract sealed class CompiledNode {
 
         @Override
         boolean test(RulesEvaluator ev) {
-            return EndpointUtils.isValidHostLabel((String) target.eval(ev), allowDots);
+            String value = (String) target.eval(ev);
+            // The region is usually the same string instance from one resolution to the next, so each
+            // evaluator remembers the last value that passed and skips rechecking it.
+            if (allowDots) {
+                if (value != null && value == ev.validDottedLabel) {
+                    return true;
+                } else if (EndpointUtils.isValidHostLabel(value, true)) {
+                    ev.validDottedLabel = value;
+                    return true;
+                }
+            } else if (value != null && value == ev.validLabel) {
+                return true;
+            } else if (EndpointUtils.isValidHostLabel(value, false)) {
+                ev.validLabel = value;
+                return true;
+            }
+            return false;
         }
     }
 
