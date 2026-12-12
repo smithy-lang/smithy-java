@@ -271,11 +271,35 @@ final class ExprCompiler {
         var tests = new Expr[conditions.size()];
         for (int i = 0; i < tests.length; i++) {
             Condition condition = conditions.get(i);
-            if (condition.getResult().isEmpty() && !readsSubstringCandidate(condition.getFunction())) {
+            if (isSubstringTest(condition)) {
+                // Substring tests compile to a lone SubstringEquals over a source register (negated for
+                // presence). Building that Expr is cheap and compiles no node.
+                Expr test = condition(i);
+                if (test instanceof Expr.SubstringEquals
+                        || (test instanceof Expr.Not not && not.value() instanceof Expr.SubstringEquals)) {
+                    tests[i] = test;
+                }
+            } else if (condition.getResult().isEmpty() && !readsSubstringCandidate(condition.getFunction())) {
                 tests[i] = registerTest(condition.getFunction());
             }
         }
         return tests;
+    }
+
+    /** Whether a condition, by shape, may compile to a substring test of a source register. */
+    private boolean isSubstringTest(Condition condition) {
+        Expression fn = condition.getFunction();
+        var result = condition.getResult();
+        if (result.isPresent()) {
+            return substringCandidates.containsKey(result.get().toString());
+        } else if (substringOf(fn) != null || readsSubstringCandidate(fn)) {
+            return true;
+        }
+        // stringEquals(coalesce(substring(ref, ...), ""), "literal"), the shape Smithy's BDD gives a
+        // substring compared once.
+        return fn instanceof StringEquals eq
+                && eq.getArguments().get(0) instanceof Coalesce coalesce
+                && coalesce.getArguments().get(0) instanceof Substring;
     }
 
     /**

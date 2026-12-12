@@ -190,8 +190,21 @@ public final class EndpointUtils {
         if (!allowDots) {
             return isValidLabel(value, 0, len);
         }
-        // A trailing dot yields a final zero-length label, which isValidLabel rejects, matching the
-        // library's behavior of running its segment loop through i == len.
+        byte[] bytes = AsciiBytes.latin1(value);
+        if (bytes != null) {
+            // A trailing dot yields a final zero-length label, which isValidLabel rejects, matching the
+            // library's behavior of running its segment loop through i == len.
+            int start = 0;
+            for (int i = 0; i < len; i++) {
+                if (bytes[i] == '.') {
+                    if (!isValidLabel(bytes, start, i)) {
+                        return false;
+                    }
+                    start = i + 1;
+                }
+            }
+            return isValidLabel(bytes, start, len);
+        }
         int start = 0;
         for (int i = 0; i <= len; i++) {
             if (i == len || value.charAt(i) == '.') {
@@ -214,6 +227,14 @@ public final class EndpointUtils {
             // Not Latin1 coded, so it holds a character no label may contain — but fall back rather
             // than assume, since a UTF16-coded string can still be all ASCII under -XX:-CompactStrings.
             return isValidLabelChars(value, start, end);
+        }
+        return isValidLabel(bytes, start, end);
+    }
+
+    private static boolean isValidLabel(byte[] bytes, int start, int end) {
+        int len = end - start;
+        if (len < 1 || len > 63) {
+            return false;
         }
         // The first character may not be a hyphen; the rest may.
         return AsciiBytes.isAlnum(bytes[start] & 0xFF)
@@ -265,6 +286,15 @@ public final class EndpointUtils {
         }
         int actualStart = reverse ? length - end : start;
         int actualEnd = reverse ? length - start : end;
+        byte[] bytes = AsciiBytes.latin1(value);
+        if (bytes != null) {
+            for (int i = actualStart; i < actualEnd; i++) {
+                if (bytes[i] < 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
         for (int i = actualStart; i < actualEnd; i++) {
             if (value.charAt(i) > 127) {
                 return true;

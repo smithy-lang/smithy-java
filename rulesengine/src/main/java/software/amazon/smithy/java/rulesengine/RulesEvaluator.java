@@ -45,12 +45,14 @@ final class RulesEvaluator implements ConditionEvaluator {
     Context context;
     // Hot slot for CompiledNode.BuildUriTemplate, keyed on the values rather than on an assembled
     // host and path, so a hit skips assembly instead of requiring it first.
-    CompiledNode templateUriNode;
+    Object templateUriNode;
     String[] templateUriValues;
     SmithyUri templateUri;
     final IntFunction<char[]> templateUriBufferProvider = this::getCharBuffer;
     int templateUriCacheMisses;
     int templateUriCacheSkip;
+    // The last value at each host placeholder position that passed CompiledNode.BuildUriTemplate's check.
+    final Object[] checkedHostValues = new Object[8];
     // Hot-slot cache for BUILD_URI
     String cachedUriHost;
     String cachedUriPath;
@@ -117,7 +119,7 @@ final class RulesEvaluator implements ConditionEvaluator {
         int[] nodes = program.evalNodes;
         Object[] regs = this.registers;
 
-        while (Bdd.isNodeReference(ref)) {
+        while (isNodeReference(ref)) {
             int base = (ref > 0 ? ref - 1 : -ref - 1) * 3;
             // The complement bit of the reference flips the condition's result to pick high or low.
             ref = test(nodes[base], regs) ^ (ref < 0) ? nodes[base + 1] : nodes[base + 2];
@@ -144,7 +146,7 @@ final class RulesEvaluator implements ConditionEvaluator {
         int[] conditions = program.getBddNodes();
         Object[] regs = this.registers;
 
-        while (Bdd.isNodeReference(ref)) {
+        while (isNodeReference(ref)) {
             int base = (ref > 0 ? ref - 1 : -ref - 1) * 3;
             boolean result = test(nodes[base], regs);
             boolean branch = result ^ (ref < 0);
@@ -163,6 +165,11 @@ final class RulesEvaluator implements ConditionEvaluator {
         return endpoint;
     }
 
+    // Bdd.isNodeReference as one unsigned compare: a node is 1 < |ref| < RESULT_OFFSET.
+    private static boolean isNodeReference(int ref) {
+        return Integer.compareUnsigned(Math.abs(ref) - 2, Bdd.RESULT_OFFSET - 2) < 0;
+    }
+
     /** Evaluates one packed node test. */
     private boolean test(int packed, Object[] regs) {
         int operand = packed >>> RulesProgram.TEST_BITS;
@@ -173,6 +180,8 @@ final class RulesEvaluator implements ConditionEvaluator {
             case RulesProgram.TEST_NOT_SET -> regs[operand] == null;
             case RulesProgram.TEST_STRING_EQ ->
                 program.stringTestValues[operand].equals(regs[program.stringTestRegisters[operand]]);
+            case RulesProgram.TEST_SUBSTRING -> program.substringTests[operand].test(regs);
+            case RulesProgram.TEST_NOT_SUBSTRING -> !program.substringTests[operand].test(regs);
             default -> test(operand);
         };
     }

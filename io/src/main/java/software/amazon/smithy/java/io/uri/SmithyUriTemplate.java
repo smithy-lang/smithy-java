@@ -106,6 +106,7 @@ public final class SmithyUriTemplate {
     private final int pathPlaceholders;
     private final int hostLiteralLength;
     private final int pathLiteralLength;
+    private final boolean joinable;
 
     private SmithyUriTemplate(Builder builder) {
         this.scheme = builder.scheme;
@@ -123,6 +124,11 @@ public final class SmithyUriTemplate {
         this.pathPlaceholders = builder.path.placeholders;
         this.hostLiteralLength = builder.host.literalLength();
         this.pathLiteralLength = builder.path.literalLength();
+        boolean completePath = true;
+        for (boolean complete : completePathLiterals) {
+            completePath &= complete;
+        }
+        this.joinable = completePath && hostPlaceholders > 0 && hostPlaceholders <= 6 && pathPlaceholders <= 2;
     }
 
     /**
@@ -141,6 +147,17 @@ public final class SmithyUriTemplate {
      */
     public int placeholderCount() {
         return hostPlaceholders + pathPlaceholders;
+    }
+
+    /**
+     * The number of host placeholders, which come before the path placeholders.
+     *
+     * @return the host placeholder count.
+     * @hidden
+     */
+    @SmithyInternalApi
+    public int hostPlaceholderCount() {
+        return hostPlaceholders;
     }
 
     /**
@@ -247,6 +264,43 @@ public final class SmithyUriTemplate {
         return expand(values, from, buffer, hostLength, pathLength);
     }
 
+    /**
+     * Like {@link #expandInternal}, for host values the caller has already checked contain only lowercase
+     * letters, digits, {@code '-'} and {@code '.'}, so they are copied without checking each character.
+     *
+     * <p><strong>Internal use only.</strong> Passing any other host value builds an invalid URI.
+     *
+     * @param values array holding the values.
+     * @param from index of the first value.
+     * @param acquireBuffer returns scratch storage of at least the requested size.
+     * @return the URI.
+     * @throws IllegalArgumentException if a path value is not legal for the path.
+     * @hidden
+     */
+    @SmithyInternalApi
+    public SmithyUri expandInternalWithCheckedHost(Object[] values, int from, IntFunction<char[]> acquireBuffer) {
+        if (pathPlaceholders == 0 && joinable) {
+            return expandInternalChecked(values, from);
+        }
+        int hostLength = expandedLength(values, from, hostPlaceholders, hostLiteralLength);
+        int pathLength = expandedLength(
+                values,
+                from + hostPlaceholders,
+                pathPlaceholders,
+                pathLiteralLength);
+        int requiredSize = Math.max(hostLength, pathLength);
+        char[] buffer = acquireBuffer.apply(requiredSize);
+        if (buffer.length < requiredSize) {
+            throw new IllegalArgumentException("Scratch buffer is smaller than requested");
+        }
+        if (hostLength == 0) {
+            throw new IllegalArgumentException("Host must not be empty");
+        }
+        String host = normalizeHost(assembleCheckedHost(buffer, values, from, hostLength));
+        String path = assemblePath(buffer, values, from + hostPlaceholders, pathLength);
+        return new SmithyUri(scheme, null, host, port, path, query);
+    }
+
     private SmithyUri expandFixed(int count, String v0, String v1, String v2, String v3) {
         if (count != placeholderCount()) {
             throw new IllegalArgumentException(
@@ -329,6 +383,108 @@ public final class SmithyUriTemplate {
         for (int i = 0; i < hostPlaceholders; i++) {
             pos = append(buf, pos, hostLiterals[i]);
             pos = appendHostValue(buf, pos, total, (String) values[from + i]);
+        }
+        append(buf, pos, hostLiterals[hostPlaceholders]);
+        return new String(buf, 0, total);
+    }
+
+    /**
+     * Whether {@link #expandInternalChecked} can expand this template: it has at most six host and two path
+     * placeholders, and its path literals need no percent-encoding checks.
+     *
+     * @return true if the template can be joined from checked values.
+     * @hidden
+     */
+    @SmithyInternalApi
+    public boolean isJoinable() {
+        return joinable;
+    }
+
+    /**
+     * Expands a {@link #isJoinable joinable} template whose values the caller has already checked, by
+     * joining the literals and values directly.
+     *
+     * <p>Each host value must be lowercase host text (letters, digits, {@code '-'} and {@code '.'}), and
+     * each path value may hold only RFC 3986 unreserved characters. Under those conditions this builds
+     * the same URI as {@link #expandInternal}.
+     *
+     * @param values values, host placeholders first then path placeholders.
+     * @param from index of the first value.
+     * @return the expanded URI.
+     * @hidden
+     */
+    @SmithyInternalApi
+    public SmithyUri expandInternalChecked(Object[] values, int from) {
+        // Joining the parts directly sizes and copies each string once, with no scratch buffer or char
+        // round trip.
+        String host = concatCheckedHost(values, from);
+        if (host.isEmpty()) {
+            throw new IllegalArgumentException("Host must not be empty");
+        }
+        String[] l = pathLiterals;
+        int p = from + hostPlaceholders;
+        String path = switch (pathPlaceholders) {
+            case 0 -> l.length == 0 ? "" : l[0];
+            case 1 -> l[0] + (String) values[p] + l[1];
+            default -> l[0] + (String) values[p] + l[1] + (String) values[p + 1] + l[2];
+        };
+        return new SmithyUri(scheme, null, normalizeHost(host), port, path, query);
+    }
+
+    private String concatCheckedHost(Object[] values, int from) {
+        String[] l = hostLiterals;
+        return switch (hostPlaceholders) {
+            case 1 -> l[0] + (String) values[from] + l[1];
+            case 2 -> l[0] + (String) values[from] + l[1] + (String) values[from + 1] + l[2];
+            case 3 -> l[0] + (String) values[from]
+                    + l[1]
+                    + (String) values[from + 1]
+                    + l[2]
+                    + (String) values[from + 2]
+                    + l[3];
+            case 4 -> l[0] + (String) values[from]
+                    + l[1]
+                    + (String) values[from + 1]
+                    + l[2]
+                    + (String) values[from + 2]
+                    + l[3]
+                    + (String) values[from + 3]
+                    + l[4];
+            case 5 -> l[0] + (String) values[from]
+                    + l[1]
+                    + (String) values[from + 1]
+                    + l[2]
+                    + (String) values[from + 2]
+                    + l[3]
+                    + (String) values[from + 3]
+                    + l[4]
+                    + (String) values[from + 4]
+                    + l[5];
+            default -> l[0] + (String) values[from]
+                    + l[1]
+                    + (String) values[from + 1]
+                    + l[2]
+                    + (String) values[from + 2]
+                    + l[3]
+                    + (String) values[from + 3]
+                    + l[4]
+                    + (String) values[from + 4]
+                    + l[5]
+                    + (String) values[from + 5]
+                    + l[6];
+        };
+    }
+
+    // Host values contain no brackets, so the literals and values are joined as they are. Literals were
+    // validated when the template was built.
+    private String assembleCheckedHost(char[] buf, Object[] values, int from, int total) {
+        if (hostPlaceholders == 0) {
+            return hostLiterals.length == 0 ? "" : hostLiterals[0];
+        }
+        int pos = 0;
+        for (int i = 0; i < hostPlaceholders; i++) {
+            pos = append(buf, pos, hostLiterals[i]);
+            pos = append(buf, pos, (String) values[from + i]);
         }
         append(buf, pos, hostLiterals[hostPlaceholders]);
         return new String(buf, 0, total);

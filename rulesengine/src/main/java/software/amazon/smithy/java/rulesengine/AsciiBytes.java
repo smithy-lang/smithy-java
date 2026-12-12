@@ -108,6 +108,79 @@ public final class AsciiBytes {
         return true;
     }
 
+    /**
+     * True if every character of {@code value} is a lowercase letter, a digit, {@code '-'} or {@code '.'}:
+     * characters every URI host accepts. Strings that are not Latin1 coded are never accepted.
+     *
+     * @param value the string to scan.
+     * @return true if every character is in the class.
+     */
+    public static boolean isLowerHostText(String value) {
+        byte[] bytes = latin1(value);
+        if (bytes == null) {
+            return false;
+        }
+        int to = bytes.length;
+        int i = 0;
+        for (; i + Long.BYTES <= to; i += Long.BYTES) {
+            long word = (long) WORDS.get(bytes, i);
+            if ((word & HIGH) != 0) {
+                return false;
+            }
+            long accepted = inRange(word, '0', '9') | inRange(word, 'a', 'z')
+                    | isByte(word, '-')
+                    | isByte(word, '.');
+            if (accepted != HIGH) {
+                return false;
+            }
+        }
+        for (; i < to; i++) {
+            int b = bytes[i] & 0xFF;
+            if (b != '-' && b != '.' && !isLowerAlnum(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * True if {@code value} holds only RFC 3986 unreserved characters: letters, digits, {@code '-'},
+     * {@code '.'}, {@code '_'} and {@code '~'}.
+     *
+     * @param value the string to check.
+     * @return true if every character is unreserved, false otherwise or if the bytes are not reachable.
+     */
+    public static boolean isUnreservedText(String value) {
+        byte[] bytes = latin1(value);
+        if (bytes == null) {
+            return false;
+        }
+        int to = bytes.length;
+        int i = 0;
+        for (; i + Long.BYTES <= to; i += Long.BYTES) {
+            long word = (long) WORDS.get(bytes, i);
+            if ((word & HIGH) != 0) {
+                return false;
+            }
+            long accepted = inRange(word, '0', '9') | inRange(word, 'a', 'z')
+                    | inRange(word, 'A', 'Z')
+                    | isByte(word, '-')
+                    | isByte(word, '.')
+                    | isByte(word, '_')
+                    | isByte(word, '~');
+            if (accepted != HIGH) {
+                return false;
+            }
+        }
+        for (; i < to; i++) {
+            int b = bytes[i] & 0xFF;
+            if (b != '-' && b != '.' && b != '_' && b != '~' && !isAlnum(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** True if the byte is a letter of either case or a digit. */
     public static boolean isAlnum(int b) {
         return Integer.compareUnsigned(b - '0', 9) <= 0
