@@ -27,19 +27,26 @@
   read the original string directly. `uriEncode` now returns its input
   unchanged when nothing needs encoding. The bytecode for such rules
   changes, but resolution results do not.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 * Changed `aws.parseArn` to cut each ARN field out once instead of
   splitting the resource twice. Results are unchanged.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 * Changed the rules engine to read context parameters and builtins with
   fewer lookups per resolution. Results are unchanged.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 * Changed the rules engine to test substring conditions inline in the
   BDD walk, check host labels and unreserved path values a word at a time,
   and join a URL template's checked parts directly. Results are unchanged.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 * Changed the rules engine to skip rechecking a host label that passed
   the last time it was checked, such as the region.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 * Changed `aws.parseArn` to reuse the strings of the previous ARN it
   parsed for fields that are unchanged.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 * Changed the rules engine to reuse a substring it extracted last time when
   the extracted characters are unchanged, such as an S3 Express zone ID.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,
