@@ -56,6 +56,10 @@ final class RulesEvaluator implements ConditionEvaluator {
     // The last values that passed isValidHostLabel without and with dots. See IsValidHostLabelConst.
     Object validLabel;
     Object validDottedLabel;
+
+    // The last results of substring nodes, so a repeat extraction reuses its string. See CompiledNode.Substring.
+    static final int SUBSTRING_SLOTS = 8;
+    final String[] recentSubstrings = new String[SUBSTRING_SLOTS];
     // Hot-slot cache for BUILD_URI
     String cachedUriHost;
     String cachedUriPath;

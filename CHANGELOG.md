@@ -38,6 +38,8 @@
   the last time it was checked, such as the region.
 * Changed `aws.parseArn` to reuse the strings of the previous ARN it
   parsed for fields that are unchanged.
+* Changed the rules engine to reuse a substring it extracted last time when
+  the extracted characters are unchanged, such as an S3 Express zone ID.
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,

@@ -262,16 +262,44 @@ abstract sealed class CompiledNode {
         private final int end;
         private final boolean reverse;
 
+        // Which of the evaluator's recent-substring slots this node uses, from its range so the same rule
+        // always picks the same slot. Nodes that share a slot only reuse each other's strings less often.
+        private final int slot;
+
         Substring(CompiledNode target, int start, int end, boolean reverse) {
             this.target = target;
             this.start = start;
             this.end = end;
             this.reverse = reverse;
+            this.slot = (start * 31 + end * 7 + (reverse ? 1 : 0)) & (RulesEvaluator.SUBSTRING_SLOTS - 1);
         }
 
+        // The extracted part, such as an S3 Express zone ID, is often the same from one resolution to the
+        // next even when the whole value is not. Reusing the last result when it holds the same characters
+        // saves allocating it, and hands later checks that remember their last value by identity the same
+        // instance.
         @Override
         Object eval(RulesEvaluator ev) {
-            return EndpointUtils.getSubstring((String) target.eval(ev), start, end, reverse);
+            String value = (String) target.eval(ev);
+            if (value == null) {
+                return null;
+            }
+            int length = value.length();
+            if (start >= end || length < end) {
+                return null;
+            }
+            int from = reverse ? length - end : start;
+            int count = end - start;
+            String[] recent = ev.recentSubstrings;
+            String last = recent[slot];
+            if (last != null && last.length() == count && value.regionMatches(from, last, 0, count)) {
+                return last;
+            }
+            String result = EndpointUtils.getSubstring(value, start, end, reverse);
+            if (result != null) {
+                recent[slot] = result;
+            }
+            return result;
         }
     }
 

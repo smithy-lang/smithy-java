@@ -154,9 +154,18 @@ public final class EndpointUtils {
             actualStart = startIndex;
             actualEnd = stopIndex;
         }
-        for (int i = actualStart; i < actualEnd; i++) {
-            if (value.charAt(i) > 127) {
-                return null;
+        byte[] bytes = AsciiBytes.latin1(value);
+        if (bytes != null) {
+            for (int i = actualStart; i < actualEnd; i++) {
+                if (bytes[i] < 0) {
+                    return null;
+                }
+            }
+        } else {
+            for (int i = actualStart; i < actualEnd; i++) {
+                if (value.charAt(i) > 127) {
+                    return null;
+                }
             }
         }
         return value.substring(actualStart, actualEnd);
