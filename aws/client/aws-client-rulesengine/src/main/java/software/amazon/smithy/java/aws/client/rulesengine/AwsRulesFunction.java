@@ -85,7 +85,7 @@ enum AwsRulesFunction implements RulesFunction {
                 return c;
             }
 
-            var result = ParsedArn.parse(value);
+            var result = ParsedArn.parse(value, c);
             if (result != null) {
                 cache = result;
             }

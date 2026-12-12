@@ -7,9 +7,11 @@ package software.amazon.smithy.java.aws.client.rulesengine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.util.List;
 import java.util.Random;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -71,6 +73,51 @@ class ArnEquivalenceTest {
                 builder.append(alphabet[random.nextInt(alphabet.length)]);
             }
             assertAgrees(builder.toString());
+        }
+    }
+
+    @Test
+    void agreesWhenReusingAPreviousParse() {
+        char[] alphabet = {'a', 'b', ':', '/'};
+        Random random = new Random(11);
+        ParsedArn previous = null;
+        for (int n = 0; n < 20_000; n++) {
+            StringBuilder builder = new StringBuilder("arn:");
+            int length = random.nextInt(16);
+            for (int i = 0; i < length; i++) {
+                builder.append(alphabet[random.nextInt(alphabet.length)]);
+            }
+            String value = builder.toString();
+            assertEqualFields(ParsedArn.parse(value), ParsedArn.parse(value, previous), value);
+            ParsedArn parsed = ParsedArn.parse(value, previous);
+            if (parsed != null) {
+                previous = parsed;
+            }
+        }
+    }
+
+    @Test
+    void reusesUnchangedFields() {
+        ParsedArn first = ParsedArn.parse("arn:aws:s3:us-west-2:123456789012:accesspoint:myendpoint");
+        ParsedArn second = ParsedArn.parse("arn:aws:s3:us-west-2:123456789013:accesspoint:myendpoint", first);
+
+        assertSame(first.getProperty("region"), second.getProperty("region"));
+        assertSame(first.getProperty("resourceId"), second.getProperty("resourceId"));
+        assertEquals("123456789013", second.getProperty("accountId"));
+    }
+
+    private static void assertSame(Object expected, Object actual) {
+        Assertions.assertSame(expected, actual);
+    }
+
+    // Two parses agree when every field is equal.
+    private static void assertEqualFields(ParsedArn expected, ParsedArn actual, String value) {
+        if (expected == null) {
+            assertNull(actual, value);
+            return;
+        }
+        for (String field : List.of("partition", "service", "region", "accountId", "resourceId")) {
+            assertEquals(expected.getProperty(field), actual.getProperty(field), value + " " + field);
         }
     }
 

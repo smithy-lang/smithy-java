@@ -51,6 +51,21 @@ final class ParsedArn implements PropertyGetter {
      * @return the parsed ARN, or null when {@code arn} is not an ARN.
      */
     static ParsedArn parse(String arn) {
+        return parse(arn, null);
+    }
+
+    /**
+     * Parses an ARN, reusing the strings of {@code previous} for fields that are unchanged.
+     *
+     * <p>ARNs resolved one after another usually differ in one field, such as the account or resource. Reusing
+     * the other fields' strings saves allocating them, and hands later rules the same instances as before,
+     * which checks that remember their last value by identity skip.
+     *
+     * @param arn the value to parse.
+     * @param previous a previously parsed ARN, or null.
+     * @return the parsed ARN, or null when {@code arn} is not an ARN.
+     */
+    static ParsedArn parse(String arn, ParsedArn previous) {
         if (arn == null || arn.length() < 8 || !arn.startsWith("arn:")) {
             return null;
         }
@@ -72,17 +87,35 @@ final class ParsedArn implements PropertyGetter {
         if (p4 < 0 || p1 == 4 || p2 == p1 + 1 || p4 + 1 == length) {
             return null;
         }
+        if (previous == null) {
+            return new ParsedArn(arn,
+                    arn.substring(4, p1),
+                    arn.substring(p1 + 1, p2),
+                    arn.substring(p2 + 1, p3),
+                    arn.substring(p3 + 1, p4),
+                    splitResource(arn, p4 + 1, length, null));
+        }
         return new ParsedArn(arn,
-                arn.substring(4, p1),
-                arn.substring(p1 + 1, p2),
-                arn.substring(p2 + 1, p3),
-                arn.substring(p3 + 1, p4),
-                splitResource(arn, p4 + 1, length));
+                cut(arn, 4, p1, previous.partition),
+                cut(arn, p1 + 1, p2, previous.service),
+                cut(arn, p2 + 1, p3, previous.region),
+                cut(arn, p3 + 1, p4, previous.accountId),
+                splitResource(arn, p4 + 1, length, previous.resourceId));
+    }
+
+    // Returns arn[from, to), as the instance prior when it holds the same characters.
+    private static String cut(String arn, int from, int to, String prior) {
+        if (prior != null && prior.length() == to - from && arn.regionMatches(from, prior, 0, to - from)) {
+            return prior;
+        }
+        return arn.substring(from, to);
     }
 
     // The resource splits on every ':' and '/', keeping empty segments. Each separator is found with
     // String.indexOf, which scans many characters at a time.
-    private static List<String> splitResource(String arn, int from, int to) {
+    private static List<String> splitResource(String arn, int from, int to, List<String> prior) {
+        Segments priorSegments = prior instanceof Segments seg ? seg : null;
+        boolean reused = priorSegments != null;
         String[] parts = new String[4];
         int count = 0;
         int start = from;
@@ -93,7 +126,9 @@ final class ParsedArn implements PropertyGetter {
             if (count == parts.length) {
                 parts = Arrays.copyOf(parts, count * 2);
             }
-            parts[count++] = arn.substring(start, cut);
+            String part = priorPart(priorSegments, count, arn, start, cut);
+            reused &= part != null;
+            parts[count++] = part != null ? part : arn.substring(start, cut);
             start = cut + 1;
             if (cut == colon) {
                 colon = arn.indexOf(':', start);
@@ -104,8 +139,22 @@ final class ParsedArn implements PropertyGetter {
         if (count == parts.length) {
             parts = Arrays.copyOf(parts, count + 1);
         }
-        parts[count++] = arn.substring(start, to);
+        String last = priorPart(priorSegments, count, arn, start, to);
+        reused &= last != null;
+        parts[count++] = last != null ? last : arn.substring(start, to);
+        // When every segment matches, the prior list is equal to this one and can stand in for it.
+        if (reused && count == priorSegments.size) {
+            return priorSegments;
+        }
         return new Segments(parts, count);
+    }
+
+    private static String priorPart(Segments prior, int index, String arn, int from, int to) {
+        if (prior == null || index >= prior.size) {
+            return null;
+        }
+        String part = prior.parts[index];
+        return part.length() == to - from && arn.regionMatches(from, part, 0, to - from) ? part : null;
     }
 
     @Override

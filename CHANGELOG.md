@@ -36,6 +36,8 @@
   and join a URL template's checked parts directly. Results are unchanged.
 * Changed the rules engine to skip rechecking a host label that passed
   the last time it was checked, such as the region.
+* Changed `aws.parseArn` to reuse the strings of the previous ARN it
+  parsed for fields that are unchanged.
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,
