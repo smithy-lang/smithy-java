@@ -29,6 +29,9 @@
   changes, but resolution results do not.
 * Changed `aws.parseArn` to cut each ARN field out once instead of
   splitting the resource twice. Results are unchanged.
+* Changed the rules engine to test substring conditions inline in the
+  BDD walk, check host labels and unreserved path values a word at a time,
+  and join a URL template's checked parts directly. Results are unchanged.
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,
