@@ -491,6 +491,129 @@ public class S3EndpointBenchmark {
     }
 
     /**
+     * Each case alternates between two inputs that take the same path but differ in the bucket or ARN, so
+     * no single-entry cache (the URI hot slot, the parsed-ARN cache) hits. This is how the AWS SDK for
+     * Java v2 provider has to be measured to defeat its result cache, so the two compare like for like.
+     */
+    @State(Scope.Thread)
+    public static class AlternatingState {
+        EndpointResolverParams[] virtual;
+        EndpointResolverParams[] path;
+        EndpointResolverParams[] express;
+        EndpointResolverParams[] accessPoint;
+        EndpointResolverParams[] outposts;
+        int index;
+
+        @Setup
+        public void setup(ParamState params) {
+            virtual = new EndpointResolverParams[] {
+                    vanilla(params, "bucket-name", false),
+                    vanilla(params, "bucket-namf", false)};
+            path = new EndpointResolverParams[] {
+                    vanilla(params, "bucket-name", true),
+                    vanilla(params, "bucket-namf", true)};
+            express = new EndpointResolverParams[] {
+                    express(params, "mybucket--abcd-ab1--x-s3"),
+                    express(params, "mybuckeu--abcd-ab1--x-s3")};
+            accessPoint = new EndpointResolverParams[] {
+                    vanilla(params, "arn:aws:s3:us-west-2:123456789012:accesspoint:myendpoint", false),
+                    vanilla(params, "arn:aws:s3:us-west-2:123456789013:accesspoint:myendpoint", false)};
+            outposts = new EndpointResolverParams[] {
+                    outposts(params, "123456789012"),
+                    outposts(params, "123456789013")};
+        }
+
+        EndpointResolverParams next(EndpointResolverParams[] pair) {
+            return pair[index++ & 1];
+        }
+
+        private static EndpointResolverParams vanilla(ParamState params, String bucket, boolean pathStyle) {
+            return ParamState.buildParams(SharedResolver.CLIENT,
+                    SharedResolver.GET_OBJECT,
+                    params.paramMode,
+                    Map.of("Bucket", Document.of(bucket), "Key", Document.of("key")),
+                    "us-west-2",
+                    Map.of("Accelerate",
+                            false,
+                            "Bucket",
+                            bucket,
+                            "ForcePathStyle",
+                            pathStyle,
+                            "Region",
+                            "us-west-2",
+                            "UseDualStack",
+                            false,
+                            "UseFIPS",
+                            false));
+        }
+
+        private static EndpointResolverParams express(ParamState params, String bucket) {
+            return ParamState.buildParams(SharedResolver.CLIENT,
+                    SharedResolver.GET_OBJECT,
+                    params.paramMode,
+                    Map.of("Bucket", Document.of(bucket), "Key", Document.of("key")),
+                    "us-east-1",
+                    Map.of("Region",
+                            "us-east-1",
+                            "Bucket",
+                            bucket,
+                            "UseFIPS",
+                            false,
+                            "UseDualStack",
+                            false,
+                            "Accelerate",
+                            false,
+                            "UseS3ExpressControlEndpoint",
+                            false));
+        }
+
+        private static EndpointResolverParams outposts(ParamState params, String account) {
+            String bucket = "arn:aws:s3-outposts:us-west-2:" + account
+                    + ":outpost/op-01234567890123456/accesspoint/reports";
+            return ParamState.buildParams(SharedResolver.CLIENT,
+                    SharedResolver.GET_OBJECT,
+                    params.paramMode,
+                    Map.of("Bucket", Document.of(bucket), "Key", Document.of("key")),
+                    "us-west-2",
+                    Map.of("Region",
+                            "us-west-2",
+                            "UseFIPS",
+                            false,
+                            "UseDualStack",
+                            false,
+                            "Accelerate",
+                            false,
+                            "Bucket",
+                            bucket));
+        }
+    }
+
+    @Benchmark
+    public Object alternatingVirtualAddressing(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.virtual));
+    }
+
+    @Benchmark
+    public Object alternatingPathStyle(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.path));
+    }
+
+    @Benchmark
+    public Object alternatingDataPlaneShortZone(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.express));
+    }
+
+    @Benchmark
+    public Object alternatingAccessPointArn(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.accessPoint));
+    }
+
+    @Benchmark
+    public Object alternatingOutposts(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.outposts));
+    }
+
+    /**
      * Cycles through different bucket names on each invocation to defeat the URI cache hot-slot.
      * This measures the cost of URI construction on cache miss.
      */
