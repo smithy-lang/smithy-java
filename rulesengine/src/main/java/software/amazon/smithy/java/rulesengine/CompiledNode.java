@@ -980,7 +980,7 @@ abstract sealed class CompiledNode {
 
         @Override
         Object eval(BytecodeEvaluator ev) {
-            var h = (String) host.eval(ev);
+            var h = EndpointUtils.lowercaseHost((String) host.eval(ev));
             var p = (String) path.eval(ev);
             if (h != null && p != null && h.equals(ev.cachedUriHost) && p.equals(ev.cachedUriPath)) {
                 return ev.cachedUri;
@@ -1006,10 +1006,12 @@ abstract sealed class CompiledNode {
 
         private final SmithyUriTemplate template;
         private final CompiledNode[] values;
+        private final int hostValueCount;
 
-        BuildUriTemplate(SmithyUriTemplate template, CompiledNode[] values) {
+        BuildUriTemplate(SmithyUriTemplate template, CompiledNode[] values, int hostValueCount) {
             this.template = template;
             this.values = values;
+            this.hostValueCount = hostValueCount;
         }
 
         @Override
@@ -1020,6 +1022,12 @@ abstract sealed class CompiledNode {
             int base = ev.stackPosition;
             for (CompiledNode value : values) {
                 stack[ev.stackPosition++] = value.eval(ev);
+            }
+            // The host values come first. See EndpointUtils.lowercaseHost.
+            for (int i = base; i < base + hostValueCount; i++) {
+                if (stack[i] instanceof String value) {
+                    stack[i] = EndpointUtils.lowercaseHost(value);
+                }
             }
 
             ev.stackPosition = base;
@@ -1163,8 +1171,13 @@ abstract sealed class CompiledNode {
         try {
             var builder = SmithyUriTemplate.builder().scheme(scheme).port(-1);
             var dynamics = new ArrayList<CompiledNode>();
-            if (appendTemplate(host, dynamics, builder, true) && appendTemplate(path, dynamics, builder, false)) {
-                return new BuildUriTemplate(builder.build(), dynamics.toArray(new CompiledNode[0]));
+            if (appendTemplate(host, dynamics, builder, true)) {
+                int hostValueCount = dynamics.size();
+                if (appendTemplate(path, dynamics, builder, false)) {
+                    return new BuildUriTemplate(builder.build(),
+                            dynamics.toArray(new CompiledNode[0]),
+                            hostValueCount);
+                }
             }
         } catch (IllegalArgumentException e) {
             // A literal the validator rejects, which BuildUri reports when the result runs.
