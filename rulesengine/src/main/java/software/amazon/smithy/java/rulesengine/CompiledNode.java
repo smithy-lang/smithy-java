@@ -14,7 +14,6 @@ import java.util.Objects;
 import software.amazon.smithy.java.codecs.commons.CompactStringAccess;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.io.uri.SmithyUriTemplate;
-import software.amazon.smithy.java.io.uri.URLEncoding;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.Split;
 
 /**
@@ -263,16 +262,44 @@ abstract sealed class CompiledNode {
         private final int end;
         private final boolean reverse;
 
+        // Which of the evaluator's recent-substring slots this node uses, from its range so the same rule
+        // always picks the same slot. Nodes that share a slot only reuse each other's strings less often.
+        private final int slot;
+
         Substring(CompiledNode target, int start, int end, boolean reverse) {
             this.target = target;
             this.start = start;
             this.end = end;
             this.reverse = reverse;
+            this.slot = (start * 31 + end * 7 + (reverse ? 1 : 0)) & (RulesEvaluator.SUBSTRING_SLOTS - 1);
         }
 
+        // The extracted part, such as an S3 Express zone ID, is often the same from one resolution to the
+        // next even when the whole value is not. Reusing the last result when it holds the same characters
+        // saves allocating it, and hands later checks that remember their last value by identity the same
+        // instance.
         @Override
         Object eval(RulesEvaluator ev) {
-            return EndpointUtils.getSubstring((String) target.eval(ev), start, end, reverse);
+            String value = (String) target.eval(ev);
+            if (value == null) {
+                return null;
+            }
+            int length = value.length();
+            if (start >= end || length < end) {
+                return null;
+            }
+            int from = reverse ? length - end : start;
+            int count = end - start;
+            String[] recent = ev.recentSubstrings;
+            String last = recent[slot];
+            if (last != null && last.length() == count && value.regionMatches(from, last, 0, count)) {
+                return last;
+            }
+            String result = EndpointUtils.getSubstring(value, start, end, reverse);
+            if (result != null) {
+                recent[slot] = result;
+            }
+            return result;
         }
     }
 
@@ -386,7 +413,7 @@ abstract sealed class CompiledNode {
 
         @Override
         Object eval(RulesEvaluator ev) {
-            return URLEncoding.encodeUnreserved((String) target.eval(ev), false);
+            return EndpointUtils.uriEncode((String) target.eval(ev));
         }
     }
 
@@ -584,7 +611,23 @@ abstract sealed class CompiledNode {
 
         @Override
         boolean test(RulesEvaluator ev) {
-            return EndpointUtils.isValidHostLabel((String) target.eval(ev), allowDots);
+            String value = (String) target.eval(ev);
+            // The region is usually the same string instance from one resolution to the next, so each
+            // evaluator remembers the last value that passed and skips rechecking it.
+            if (allowDots) {
+                if (value != null && value == ev.validDottedLabel) {
+                    return true;
+                } else if (EndpointUtils.isValidHostLabel(value, true)) {
+                    ev.validDottedLabel = value;
+                    return true;
+                }
+            } else if (value != null && value == ev.validLabel) {
+                return true;
+            } else if (EndpointUtils.isValidHostLabel(value, false)) {
+                ev.validLabel = value;
+                return true;
+            }
+            return false;
         }
     }
 
@@ -980,8 +1023,10 @@ abstract sealed class CompiledNode {
 
         @Override
         Object eval(RulesEvaluator ev) {
-            var h = (String) host.eval(ev);
-            var p = (String) path.eval(ev);
+            return buildUri(ev, scheme, (String) host.eval(ev), (String) path.eval(ev));
+        }
+
+        private static SmithyUri buildUri(RulesEvaluator ev, String scheme, String h, String p) {
             if (h != null && p != null && h.equals(ev.cachedUriHost) && p.equals(ev.cachedUriPath)) {
                 return ev.cachedUri;
             }
@@ -1023,8 +1068,48 @@ abstract sealed class CompiledNode {
             }
 
             ev.stackPosition = base;
+            return expand(ev, this, template, base, values.length);
+        }
 
-            boolean sameNode = ev.templateUriNode == this;
+        /**
+         * The evaluation once the values are staged on the evaluator's stack at {@code base}.
+         * {@code key} identifies the call site for the hot slot.
+         */
+        // Host values are almost always labels and DNS suffixes. Checking those a word at a time lets the
+        // template skip checking them character by character; anything else gets the template's own checks
+        // and error messages.
+        //
+        // The region and DNS suffix are usually the same string instances from one resolution to the next, so
+        // each evaluator remembers the last value that passed at each position and skips rechecking it.
+        private static boolean hostValuesChecked(RulesEvaluator ev, Object[] stack, int base, int hostCount) {
+            Object[] checked = ev.checkedHostValues;
+            for (int i = 0; i < hostCount; i++) {
+                Object value = stack[base + i];
+                if (i < checked.length && checked[i] == value && value != null) {
+                    continue;
+                }
+                if (!(value instanceof String s) || !AsciiBytes.isLowerHostText(s)) {
+                    return false;
+                }
+                if (i < checked.length) {
+                    checked[i] = value;
+                }
+            }
+            return true;
+        }
+
+        private static boolean pathValuesUnreserved(Object[] stack, int from, int pathCount) {
+            for (int i = 0; i < pathCount; i++) {
+                if (!(stack[from + i] instanceof String s) || !AsciiBytes.isUnreservedText(s)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static SmithyUri expand(RulesEvaluator ev, Object key, SmithyUriTemplate template, int base, int count) {
+            Object[] stack = ev.stack;
+            boolean sameNode = ev.templateUriNode == key;
             if (sameNode
                     && ev.templateUriCacheSkip == 0
                     && sameValues(stack, base, ev.templateUriValues)) {
@@ -1032,7 +1117,15 @@ abstract sealed class CompiledNode {
                 return ev.templateUri;
             }
 
-            SmithyUri uri = template.expandInternal(stack, base, ev.templateUriBufferProvider);
+            int hostCount = template.hostPlaceholderCount();
+            SmithyUri uri;
+            if (!hostValuesChecked(ev, stack, base, hostCount)) {
+                uri = template.expandInternal(stack, base, ev.templateUriBufferProvider);
+            } else if (template.isJoinable() && pathValuesUnreserved(stack, base + hostCount, count - hostCount)) {
+                uri = template.expandInternalChecked(stack, base);
+            } else {
+                uri = template.expandInternalWithCheckedHost(stack, base, ev.templateUriBufferProvider);
+            }
             if (sameNode && ev.templateUriCacheSkip > 0) {
                 ev.templateUriCacheSkip--;
                 return uri;
@@ -1048,15 +1141,15 @@ abstract sealed class CompiledNode {
                 ev.templateUriCacheSkip = 0;
             }
 
-            if (ev.templateUriValues == null || ev.templateUriValues.length != values.length) {
-                ev.templateUriValues = new String[values.length];
+            if (ev.templateUriValues == null || ev.templateUriValues.length != count) {
+                ev.templateUriValues = new String[count];
             }
 
-            for (int i = 0; i < values.length; i++) {
+            for (int i = 0; i < count; i++) {
                 ev.templateUriValues[i] = (String) stack[base + i];
             }
 
-            ev.templateUriNode = this;
+            ev.templateUriNode = key;
             ev.templateUri = uri;
             return uri;
         }

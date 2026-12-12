@@ -157,8 +157,8 @@ public final class Bytecode extends RulesProgram {
     static final byte CONST_MAP = 5;
 
     // Conditions at most this long are decoded up front, so the evaluator can test the trivial ones inline.
-    // The longest trivial condition, STRING_EQUALS_REG_CONST then RETURN_VALUE, is 5 bytes.
-    private static final int SMALL_CONDITION_BYTES = 8;
+    // The longest trivial condition, a negated substring test (SUBSTRING_EQ, NOT, RETURN_VALUE), is 9 bytes.
+    private static final int SMALL_CONDITION_BYTES = 12;
 
     private final short version;
     private final byte[] bytecode;

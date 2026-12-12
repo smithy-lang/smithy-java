@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.io.uri.URLEncoding;
 import software.amazon.smithy.model.node.ArrayNode;
 import software.amazon.smithy.model.node.BooleanNode;
 import software.amazon.smithy.model.node.Node;
@@ -153,9 +154,18 @@ public final class EndpointUtils {
             actualStart = startIndex;
             actualEnd = stopIndex;
         }
-        for (int i = actualStart; i < actualEnd; i++) {
-            if (value.charAt(i) > 127) {
-                return null;
+        byte[] bytes = AsciiBytes.latin1(value);
+        if (bytes != null) {
+            for (int i = actualStart; i < actualEnd; i++) {
+                if (bytes[i] < 0) {
+                    return null;
+                }
+            }
+        } else {
+            for (int i = actualStart; i < actualEnd; i++) {
+                if (value.charAt(i) > 127) {
+                    return null;
+                }
             }
         }
         return value.substring(actualStart, actualEnd);
@@ -189,8 +199,21 @@ public final class EndpointUtils {
         if (!allowDots) {
             return isValidLabel(value, 0, len);
         }
-        // A trailing dot yields a final zero-length label, which isValidLabel rejects, matching the
-        // library's behavior of running its segment loop through i == len.
+        byte[] bytes = AsciiBytes.latin1(value);
+        if (bytes != null) {
+            // A trailing dot yields a final zero-length label, which isValidLabel rejects, matching the
+            // library's behavior of running its segment loop through i == len.
+            int start = 0;
+            for (int i = 0; i < len; i++) {
+                if (bytes[i] == '.') {
+                    if (!isValidLabel(bytes, start, i)) {
+                        return false;
+                    }
+                    start = i + 1;
+                }
+            }
+            return isValidLabel(bytes, start, len);
+        }
         int start = 0;
         for (int i = 0; i <= len; i++) {
             if (i == len || value.charAt(i) == '.') {
@@ -213,6 +236,14 @@ public final class EndpointUtils {
             // Not Latin1 coded, so it holds a character no label may contain — but fall back rather
             // than assume, since a UTF16-coded string can still be all ASCII under -XX:-CompactStrings.
             return isValidLabelChars(value, start, end);
+        }
+        return isValidLabel(bytes, start, end);
+    }
+
+    private static boolean isValidLabel(byte[] bytes, int start, int end) {
+        int len = end - start;
+        if (len < 1 || len > 63) {
+            return false;
         }
         // The first character may not be a hyphen; the rest may.
         return AsciiBytes.isAlnum(bytes[start] & 0xFF)
@@ -264,12 +295,37 @@ public final class EndpointUtils {
         }
         int actualStart = reverse ? length - end : start;
         int actualEnd = reverse ? length - start : end;
+        byte[] bytes = AsciiBytes.latin1(value);
+        if (bytes != null) {
+            for (int i = actualStart; i < actualEnd; i++) {
+                if (bytes[i] < 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
         for (int i = actualStart; i < actualEnd; i++) {
             if (value.charAt(i) > 127) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * {@code uriEncode}: percent-encodes everything but RFC 3986 unreserved characters, returning the
+     * value itself when it has nothing to encode, as bucket names and other labels almost never do.
+     *
+     * @param value the value to encode.
+     * @return the encoded value.
+     */
+    static String uriEncode(String value) {
+        for (int i = 0, n = value.length(); i < n; i++) {
+            if (!URLEncoding.isUnreserved(value.charAt(i))) {
+                return URLEncoding.encodeUnreserved(value, false);
+            }
+        }
+        return value;
     }
 
     // Split and get element at index without allocating array

@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.IntFunction;
+import software.amazon.smithy.java.codecs.commons.CompactStringAccess;
 import software.amazon.smithy.rulesengine.logic.bdd.Bdd;
 import software.amazon.smithy.rulesengine.logic.bdd.BddNodeConsumer;
 
@@ -36,6 +37,8 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
     static final int TEST_IS_FALSE = 3; // operand: register
     static final int TEST_NOT_SET = 4; // operand: register
     static final int TEST_STRING_EQ = 5; // operand: condition index into stringTestRegisters/stringTestValues
+    static final int TEST_SUBSTRING = 6; // operand: condition index into the substringTest tables
+    static final int TEST_NOT_SUBSTRING = 7; // operand: as TEST_SUBSTRING, negated
     static final int TEST_BITS = 3;
     static final int TEST_MASK = (1 << TEST_BITS) - 1;
 
@@ -51,6 +54,10 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
     final int[] evalNodes;
     final int[] stringTestRegisters;
     final String[] stringTestValues;
+
+    // An inline substring test: substringIsEmpty when the expected value is empty, else substringEquals.
+    // Only literals that can match (ASCII, exactly the range's length) are tested inline.
+    final SubstringTest[] substringTests;
 
     final Object[] registerTemplate;
     final int[] builtinIndices;
@@ -107,6 +114,7 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         int[] tests = new int[conditionCount];
         this.stringTestRegisters = new int[conditionCount];
         this.stringTestValues = new String[conditionCount];
+        this.substringTests = new SubstringTest[conditionCount];
         for (int i = 0; i < conditionCount; i++) {
             tests[i] = packTest(i, smallConditions.apply(i));
         }
@@ -132,8 +140,21 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
                 stringTestValues[conditionIndex] = s.expected();
                 yield pack(TEST_STRING_EQ, conditionIndex);
             }
+            case Expr.SubstringEquals s when packSubstring(conditionIndex, s) -> pack(TEST_SUBSTRING, conditionIndex);
+            case Expr.Not(Expr.SubstringEquals s) when packSubstring(conditionIndex, s) ->
+                pack(TEST_NOT_SUBSTRING, conditionIndex);
             case null, default -> pack(TEST_CONDITION, conditionIndex);
         };
+    }
+
+    private boolean packSubstring(int conditionIndex, Expr.SubstringEquals s) {
+        String expected = s.expected();
+        if (!expected.isEmpty()
+                && (expected.length() != s.end() - s.start() || !CompactStringAccess.isAscii(expected))) {
+            return false;
+        }
+        substringTests[conditionIndex] = new SubstringTest(s.register(), s.start(), s.end(), s.reverse(), expected);
+        return true;
     }
 
     private static int pack(int test, int operand) {
