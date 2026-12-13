@@ -135,7 +135,21 @@ abstract class RegisterFiller {
         NameIndex inputRegisterMap = program.inputRegisterMap;
         Object[] registerTemplate = program.registerTemplate;
 
-        if (registerDefinitions.length < 64) {
+        if (registerDefinitions.length < 64
+                && program instanceof GeneratedProgram generated
+                && generated.builtinProviders == builtinProviders) {
+            return new GeneratedRegisterFiller(generated,
+                    new FastRegisterFiller(registerDefinitions,
+                            builtinIndices,
+                            hardRequiredIndices,
+                            inputRegisterMap,
+                            builtinProviders,
+                            registerTemplate),
+                    builtinIndices,
+                    inputRegisterMap,
+                    builtinProviders,
+                    registerTemplate);
+        } else if (registerDefinitions.length < 64) {
             return new FastRegisterFiller(registerDefinitions,
                     builtinIndices,
                     hardRequiredIndices,
@@ -149,6 +163,69 @@ abstract class RegisterFiller {
                     inputRegisterMap,
                     builtinProviders,
                     registerTemplate);
+        }
+    }
+
+    /**
+     * Prototype: the filler generated for a {@link GeneratedProgram}, as straight-line code, once it is
+     * generated; until then, the runtime filler.
+     */
+    private static final class GeneratedRegisterFiller extends RegisterFiller {
+        private final GeneratedProgram program;
+        private final RegisterFiller fallback;
+        private final long defaultMask;
+
+        GeneratedRegisterFiller(
+                GeneratedProgram program,
+                RegisterFiller fallback,
+                int[] builtinIndices,
+                NameIndex inputRegisterMap,
+                Map<String, Function<Context, Object>> builtinProviders,
+                Object[] registerTemplate
+        ) {
+            super(program.getRegisterDefinitions(),
+                    inputRegisterMap,
+                    builtinProviders,
+                    builtinIndices,
+                    registerTemplate);
+            this.program = program;
+            this.fallback = fallback;
+            long mask = 0L;
+            for (int i = 0; i < registerTemplate.length; i++) {
+                if (registerTemplate[i] != null) {
+                    mask |= 1L << i;
+                }
+            }
+            this.defaultMask = mask;
+        }
+
+        @Override
+        void fillRegisters(Object[] sink, Context context, Map<String, Object> parameters) {
+            GeneratedRules rules = program.rules;
+            if (rules == null) {
+                fallback.fillRegisters(sink, context, parameters);
+                return;
+            }
+            System.arraycopy(registerTemplate, 0, sink, 0, registerTemplate.length);
+            long filled = defaultMask;
+            for (var e : parameters.entrySet()) {
+                int i = inputRegisterMap.get(e.getKey());
+                if (i >= 0) {
+                    sink[i] = e.getValue();
+                    filled |= 1L << i;
+                }
+            }
+            rules.fill(sink, context, filled);
+        }
+
+        @Override
+        void fillRegisters(Object[] sink, Context context, long prefilled) {
+            GeneratedRules rules = program.rules;
+            if (rules == null) {
+                fallback.fillRegisters(sink, context, prefilled);
+                return;
+            }
+            rules.fill(sink, context, defaultMask | prefilled);
         }
     }
 

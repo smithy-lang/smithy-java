@@ -118,6 +118,18 @@ final class RulesEvaluator implements ConditionEvaluator {
      */
     Endpoint evaluateBdd() {
         RulesProgram program = this.program;
+        if (program instanceof GeneratedProgram generated) {
+            GeneratedRules rules = generated.rules;
+            if (rules != null) {
+                stackPosition = 0;
+                try {
+                    return rules.evaluate(this);
+                } catch (ArrayIndexOutOfBoundsException | ClassCastException | NullPointerException e) {
+                    throw new RulesEvaluationError("Rules evaluation error: " + e.getMessage(), -1);
+                }
+            }
+            generated.resolvedOnTree();
+        }
         BddLink link = program.rootLink();
         Object[] regs = this.registers;
         int packed;

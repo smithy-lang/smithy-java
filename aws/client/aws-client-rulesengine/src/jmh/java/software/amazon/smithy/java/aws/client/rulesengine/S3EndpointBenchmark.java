@@ -155,6 +155,10 @@ public class S3EndpointBenchmark {
                 } else if ("bytecode-load".equals(engine)) {
                     prepareBytecode(treeMode, engine);
                     return new BytecodeEndpointResolver(ENGINE.load(BYTES.get(treeMode)), EXTENSIONS, BUILTINS);
+                } else if ("codegen".equals(engine)) {
+                    return ENGINE.createGeneratedResolver(trait);
+                } else if ("codegen-bg".equals(engine)) {
+                    return ENGINE.createGeneratedResolver(trait, false);
                 }
                 var bytecode = ENGINE.compile(trait);
                 System.out.println("[bytecode] " + treeMode
@@ -243,8 +247,10 @@ public class S3EndpointBenchmark {
          * <p>{@code -p engine=bytecode-load} loads precompiled bytecode instead, as generated clients do. Run
          * it with {@code -jvmArgsAppend -Dbench.cold=true} so setup creates no resolver, and
          * {@code createResolverAndResolve} in a fresh JVM measures a generated client's first resolution.
+         * {@code -p engine=codegen-bg} generates the bytecode in the background once the program is hot,
+         * instead of on the calling thread like {@code codegen}.
          */
-        @Param({"bytecode", "trait"})
+        @Param({"bytecode", "trait", "codegen"})
         private String engine;
 
         EndpointResolver resolver;
@@ -713,7 +719,11 @@ public class S3EndpointBenchmark {
 
     private static EndpointResolver newResolver(ParamState params) {
         var trait = SharedResolver.TRAITS.get(params.treeMode);
-        if ("trait".equals(params.engine)) {
+        if ("codegen".equals(params.engine)) {
+            return SharedResolver.ENGINE.createGeneratedResolver(trait);
+        } else if ("codegen-bg".equals(params.engine)) {
+            return SharedResolver.ENGINE.createGeneratedResolver(trait, false);
+        } else if ("trait".equals(params.engine)) {
             return SharedResolver.ENGINE.createResolver(trait);
         } else if ("bytecode-load".equals(params.engine)) {
             return new BytecodeEndpointResolver(

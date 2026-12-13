@@ -119,6 +119,8 @@ class EndpointRulesetConformanceTest {
                 builder.getBuiltinProviders());
         // The same rules evaluated straight from the trait, with no bytecode in between.
         var traitResolver = builder.createResolver(trait);
+        // Prototype: the same rules compiled to Java source.
+        var generatedResolver = builder.createGeneratedResolver(trait);
 
         int checked = 0;
         for (EndpointTestCase testCase : testCases) {
@@ -135,6 +137,9 @@ class EndpointRulesetConformanceTest {
             assertEquals(fromBytecode,
                     fromTrait,
                     "trait evaluation diverged from bytecode for " + service.getId().getName() + " " + params);
+            assertEquals(fromTrait,
+                    describe(generatedResolver, params),
+                    "generated code diverged from trees for " + service.getId().getName() + " " + params);
 
             String resolved = fromBytecode.uri;
             checked++;

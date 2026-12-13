@@ -27,7 +27,7 @@ import software.amazon.smithy.rulesengine.logic.bdd.BddNodeConsumer;
  * declared here are part of its API. Keeping the base internal leaves room to add program types, such as
  * generated code, without committing to a public shape for them.
  */
-abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
+abstract sealed class RulesProgram permits Bytecode, BddTraitProgram, GeneratedProgram {
 
     // Packed condition tests. Low 3 bits of conditionTests[i] pick the test, the rest is its operand.
     static final int TEST_CONDITION = 0; // operand: condition index; evaluate its compiled node
@@ -259,6 +259,11 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         return node != null ? node : (compiledResults[resultIndex] = compileResult(resultIndex));
     }
 
+    /** The endpoint node whose property and header plans build a result's endpoint. */
+    CompiledNode endpointNode(int resultIndex) {
+        return resultNode(resultIndex);
+    }
+
     /**
      * Counts the conditions and results compiled to evaluation trees <em>so far</em>; this grows as
      * resolutions exercise the program.
@@ -418,7 +423,7 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         return index;
     }
 
-    private static Object[] createRegisterTemplate(RegisterDefinition[] definitions) {
+    static Object[] createRegisterTemplate(RegisterDefinition[] definitions) {
         Object[] template = new Object[definitions.length];
         for (int i = 0; i < definitions.length; i++) {
             // Only pre-fill defaults if there's no builtin; if there's a builtin, it's handled as a fallback
@@ -429,7 +434,7 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         return template;
     }
 
-    private static int[] findBuiltinIndices(RegisterDefinition[] definitions) {
+    static int[] findBuiltinIndices(RegisterDefinition[] definitions) {
         // Track all registers with builtins, regardless of defaults.
         int[] indices = new int[definitions.length];
         int count = 0;
@@ -441,7 +446,7 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         return Arrays.copyOf(indices, count);
     }
 
-    private static int[] findRequiredIndicesWithoutDefaultsOrBuiltins(RegisterDefinition[] definitions) {
+    static int[] findRequiredIndicesWithoutDefaultsOrBuiltins(RegisterDefinition[] definitions) {
         // Only track if truly required (no default, no builtin, not temp).
         int[] indices = new int[definitions.length];
         int count = 0;

@@ -982,7 +982,8 @@ abstract sealed class CompiledNode {
             return buildUri(ev, scheme, (String) host.eval(ev), (String) path.eval(ev));
         }
 
-        private static SmithyUri buildUri(RulesEvaluator ev, String scheme, String h, String p) {
+        /** The evaluation, shared with generated code. */
+        static SmithyUri buildUri(RulesEvaluator ev, String scheme, String h, String p) {
             if (h != null && p != null && h.equals(ev.cachedUriHost) && p.equals(ev.cachedUriPath)) {
                 return ev.cachedUri;
             }
@@ -1027,9 +1028,17 @@ abstract sealed class CompiledNode {
             return expand(ev, this, template, base, values.length);
         }
 
+        SmithyUriTemplate template() {
+            return template;
+        }
+
+        int valueCount() {
+            return values.length;
+        }
+
         /**
-         * The evaluation once the values are staged on the evaluator's stack at {@code base}.
-         * {@code key} identifies the call site for the hot slot.
+         * The evaluation once the values are staged on the evaluator's stack at {@code base}, shared with
+         * generated code. {@code key} identifies the call site for the hot slot.
          */
         // Host values are almost always labels and DNS suffixes. Checking those a word at a time lets the
         // template skip checking them character by character; anything else gets the template's own checks

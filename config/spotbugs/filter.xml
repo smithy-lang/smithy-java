@@ -208,4 +208,12 @@
         <Bug pattern="EQ_COMPARETO_USE_OBJECT_EQUALS"/>
     </Match>
 
+    <!-- Generated rules code tests canonical Booleans by identity, as the tree evaluator does. -->
+    <Match>
+        <Bug pattern="RC_REF_COMPARISON_BAD_PRACTICE_BOOLEAN"/>
+        <Or>
+            <Class name="software.amazon.smithy.java.rulesengine.ClassEmitter"/>
+            <Class name="software.amazon.smithy.java.rulesengine.GeneratedSupport"/>
+        </Or>
+    </Match>
 </FindBugsFilter>

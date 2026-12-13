@@ -61,7 +61,7 @@ final class EndpointFactory {
             return plan;
         }
 
-        CompiledNode node = program.resultNode(resultIndex);
+        CompiledNode node = program.endpointNode(resultIndex);
         if (!(node instanceof CompiledNode.ReturnEndpoint endpoint)) {
             throw new IllegalStateException("Result " + resultIndex + " does not return an endpoint");
         }
