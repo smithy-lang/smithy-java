@@ -26,8 +26,8 @@ import software.amazon.smithy.rulesengine.traits.EndpointBddTrait;
 import software.amazon.smithy.utils.IoUtils;
 
 /**
- * A substring that is only tested for presence or compared with literals is never materialized; the
- * tests read the source register directly.
+ * A substring variable is never stored: presence tests and comparisons with literals read the source
+ * register directly, and any other read extracts the substring from the source where it is read.
  */
 class LazySubstringTest {
 
@@ -44,8 +44,8 @@ class LazySubstringTest {
                 substringAssignments++;
             }
         }
-        // Only "label", which is read as a value by the URL template, is materialized.
-        assertEquals(1, substringAssignments);
+        // None is stored. "label", which the URL template reads as a value, is extracted there instead.
+        assertEquals(0, substringAssignments);
     }
 
     @ParameterizedTest

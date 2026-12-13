@@ -31,14 +31,14 @@ abstract class RegisterFiller {
     protected final Function<Context, Object>[] providerBuiltins; // Parallel array of providers
     protected final Object[] providerDefaults; // Parallel array of defaults
 
-    protected final Map<String, Integer> inputRegisterMap;
+    protected final NameIndex inputRegisterMap;
     protected final RegisterDefinition[] registerDefinitions;
     protected final Object[] registerTemplate;
 
     @SuppressWarnings("unchecked")
     protected RegisterFiller(
             RegisterDefinition[] registerDefinitions,
-            Map<String, Integer> inputRegisterMap,
+            NameIndex inputRegisterMap,
             Map<String, Function<Context, Object>> builtinProviders,
             int[] builtinIndices,
             Object[] registerTemplate
@@ -132,7 +132,7 @@ abstract class RegisterFiller {
         RegisterDefinition[] registerDefinitions = program.getRegisterDefinitions();
         int[] builtinIndices = program.builtinIndices;
         int[] hardRequiredIndices = program.hardRequiredIndices;
-        Map<String, Integer> inputRegisterMap = program.inputRegisterMap;
+        NameIndex inputRegisterMap = program.inputRegisterMap;
         Object[] registerTemplate = program.registerTemplate;
 
         if (registerDefinitions.length < 64) {
@@ -161,7 +161,7 @@ abstract class RegisterFiller {
                 RegisterDefinition[] registerDefinitions,
                 int[] builtinIndices,
                 int[] hardRequiredIndices,
-                Map<String, Integer> inputRegisterMap,
+                NameIndex inputRegisterMap,
                 Map<String, Function<Context, Object>> builtinProviders,
                 Object[] registerTemplate
         ) {
@@ -193,8 +193,8 @@ abstract class RegisterFiller {
             System.arraycopy(registerTemplate, 0, sink, 0, registerTemplate.length);
             long filled = defaultMask;
             for (var e : parameters.entrySet()) {
-                Integer i = inputRegisterMap.get(e.getKey());
-                if (i != null) {
+                int i = inputRegisterMap.get(e.getKey());
+                if (i >= 0) {
                     sink[i] = e.getValue();
                     filled |= 1L << i;
                 }
@@ -256,7 +256,7 @@ abstract class RegisterFiller {
                 RegisterDefinition[] registerDefinitions,
                 int[] builtinIndices,
                 int[] hardRequiredIndices,
-                Map<String, Integer> inputRegisterMap,
+                NameIndex inputRegisterMap,
                 Map<String, Function<Context, Object>> builtinProviders,
                 Object[] registerTemplate
         ) {
@@ -280,8 +280,8 @@ abstract class RegisterFiller {
 
             // Apply parameters (overrides defaults and will override builtins)
             for (var e : parameters.entrySet()) {
-                Integer i = inputRegisterMap.get(e.getKey());
-                if (i != null) {
+                int i = inputRegisterMap.get(e.getKey());
+                if (i >= 0) {
                     sink[i] = e.getValue();
                     filled[i] = true;
                 }

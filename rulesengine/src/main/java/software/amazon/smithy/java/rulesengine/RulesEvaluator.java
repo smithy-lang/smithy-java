@@ -113,7 +113,7 @@ final class RulesEvaluator implements ConditionEvaluator {
     /**
      * Walks the BDD from the root to a result by following {@link BddLink}s, which the program creates the
      * first time each edge is taken. Trivial conditions are tested straight from the packed node test (see
-     * {@link RulesProgram#evalNodes}); the rest run the compiled condition the link holds.
+     * {@link RulesProgram#conditionTests}); the rest run the compiled condition the link holds.
      */
     Endpoint evaluateBdd() {
         RulesProgram program = this.program;
@@ -144,8 +144,8 @@ final class RulesEvaluator implements ConditionEvaluator {
             case RulesProgram.TEST_NOT_SET -> regs[operand] == null;
             case RulesProgram.TEST_STRING_EQ ->
                 program.stringTestValues[operand].equals(regs[program.stringTestRegisters[operand]]);
-            case RulesProgram.TEST_SUBSTRING -> program.substringTests[operand].test(regs);
-            case RulesProgram.TEST_NOT_SUBSTRING -> !program.substringTests[operand].test(regs);
+            case RulesProgram.TEST_SUBSTRING -> link.substring.test(regs);
+            case RulesProgram.TEST_NOT_SUBSTRING -> !link.substring.test(regs);
             default -> testCondition(link.condition);
         };
     }
@@ -173,15 +173,16 @@ final class RulesEvaluator implements ConditionEvaluator {
         }
 
         int ref = program.getBddRootRef();
-        int[] nodes = program.evalNodes;
-        int[] conditions = program.getBddNodes();
+        int[] nodes = program.getBddNodes();
+        int[] tests = program.conditionTests;
         Object[] regs = this.registers;
 
         while (isNodeReference(ref)) {
             int base = (ref > 0 ? ref - 1 : -ref - 1) * 3;
-            boolean result = test(nodes[base], regs);
+            int condition = nodes[base];
+            boolean result = test(tests[condition], regs);
             boolean branch = result ^ (ref < 0);
-            trace.node(ref, conditions[base], result, branch);
+            trace.node(ref, condition, result, branch);
             ref = branch ? nodes[base + 1] : nodes[base + 2];
         }
 
@@ -211,8 +212,7 @@ final class RulesEvaluator implements ConditionEvaluator {
             case RulesProgram.TEST_NOT_SET -> regs[operand] == null;
             case RulesProgram.TEST_STRING_EQ ->
                 program.stringTestValues[operand].equals(regs[program.stringTestRegisters[operand]]);
-            case RulesProgram.TEST_SUBSTRING -> program.substringTests[operand].test(regs);
-            case RulesProgram.TEST_NOT_SUBSTRING -> !program.substringTests[operand].test(regs);
+            // Substring tests run their compiled condition here, which is the same test.
             default -> test(operand);
         };
     }

@@ -63,6 +63,11 @@ final class BddTraitProgram extends RulesProgram {
     }
 
     @Override
+    Expr substringCondition(int conditionIndex) {
+        return compiler.condition(conditionIndex);
+    }
+
+    @Override
     CompiledNode compileResult(int resultIndex) {
         try {
             return ExprLowering.lower(compiler.result(resultIndex), propertyPlanInterner);

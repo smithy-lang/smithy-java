@@ -230,6 +230,11 @@ public final class Bytecode extends RulesProgram {
     }
 
     @Override
+    Expr substringCondition(int conditionIndex) {
+        return decodeSmallCondition(bytecode, conditionOffsets, conditionIndex, constantPool, functions);
+    }
+
+    @Override
     CompiledNode compileResult(int resultIndex) {
         return compile(resultOffsets[resultIndex]);
     }

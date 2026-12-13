@@ -69,12 +69,17 @@ class BddTraitProgramTest {
         assertArrayEquals(bytecode.getRegisterDefinitions(), program.getRegisterDefinitions(), "register layout");
         assertArrayEquals(bytecode.getBddNodes(), program.getBddNodes(), "BDD nodes");
         assertEquals(bytecode.getBddRootRef(), program.getBddRootRef(), "BDD root");
-        assertArrayEquals(bytecode.evalNodes, program.evalNodes, "inline condition tests");
+        assertArrayEquals(bytecode.conditionTests, program.conditionTests, "inline condition tests");
         assertArrayEquals(bytecode.stringTestRegisters, program.stringTestRegisters, "string test registers");
         assertArrayEquals(bytecode.stringTestValues, program.stringTestValues, "string test values");
 
         assertEquals(0, program.getCompiledNodeCount(), "creating a program must not compile any expression");
         for (int i = 0; i < bytecode.getConditionCount(); i++) {
+            int kind = program.conditionTests[i] & RulesProgram.TEST_MASK;
+            if (kind == RulesProgram.TEST_SUBSTRING || kind == RulesProgram.TEST_NOT_SUBSTRING) {
+                // Built on first use, so check both programs build the same inline test.
+                assertEquals(bytecode.substringCondition(i), program.substringCondition(i), "substring " + i);
+            }
             assertSameTree("condition " + i, bytecode.conditionNode(i), program.conditionNode(i));
         }
         for (int i = 0; i < bytecode.getResultCount(); i++) {
