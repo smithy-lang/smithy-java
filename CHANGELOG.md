@@ -35,6 +35,11 @@
   BDD walk, check host labels and unreserved path values a word at a time,
   and join a URL template's checked parts directly. Results are unchanged.
   ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
+* Changed the rules engine to walk the BDD through linked node objects,
+  created the first time each edge is followed, instead of indexing into
+  the node table. Resolution is about 5% faster for `endpointBdd` traits
+  and for bytecode; results are unchanged.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,

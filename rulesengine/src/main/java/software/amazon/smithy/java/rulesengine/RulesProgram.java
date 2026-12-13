@@ -190,6 +190,59 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         return node != null ? node : (compiledConditions[conditionIndex] = compileCondition(conditionIndex));
     }
 
+    // The BDD as linked objects for the walk, created as edges are first followed: two links per node (plain
+    // and complemented) and one per result, plus one for no match. Written without locking: a racing thread
+    // may create a duplicate link, which is equal to the one it replaces, and links publish safely through
+    // their final fields.
+    private BddLink[] nodeLinks;
+    private BddLink[] resultLinks;
+    private BddLink rootLink;
+
+    final BddLink rootLink() {
+        BddLink root = rootLink;
+        return root != null ? root : (rootLink = link(bddRootRef));
+    }
+
+    /** Creates the link an edge of {@code from} leads to and remembers it on {@code from}. */
+    final BddLink follow(BddLink from, boolean high) {
+        if (high) {
+            return from.high = link(from.highRef);
+        }
+        return from.low = link(from.lowRef);
+    }
+
+    private BddLink link(int ref) {
+        if (Bdd.isNodeReference(ref)) {
+            BddLink[] links = nodeLinks;
+            if (links == null) {
+                links = nodeLinks = new BddLink[bddNodes.length / 3 * 2];
+            }
+            int node = ref > 0 ? ref - 1 : -ref - 1;
+            int slot = node * 2 + (ref < 0 ? 1 : 0);
+            BddLink link = links[slot];
+            if (link == null) {
+                int base = node * 3;
+                int packed = evalNodes[base];
+                CompiledNode condition = (packed & TEST_MASK) == TEST_CONDITION
+                        ? conditionNode(packed >>> TEST_BITS)
+                        : null;
+                int high = evalNodes[base + 1];
+                int low = evalNodes[base + 2];
+                link = links[slot] = ref < 0
+                        ? BddLink.node(packed, condition, low, high)
+                        : BddLink.node(packed, condition, high, low);
+            }
+            return link;
+        }
+        int result = Bdd.isTerminal(ref) ? -1 : ref - Bdd.RESULT_OFFSET;
+        BddLink[] links = resultLinks;
+        if (links == null) {
+            links = resultLinks = new BddLink[compiledResults.length + 1];
+        }
+        BddLink link = links[result + 1];
+        return link != null ? link : (links[result + 1] = BddLink.terminal(result));
+    }
+
     /**
      * Gets the evaluation tree for a result, compiling it on first use.
      *
