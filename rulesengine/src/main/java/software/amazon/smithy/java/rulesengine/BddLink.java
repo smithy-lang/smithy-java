@@ -16,6 +16,7 @@ final class BddLink {
 
     final int packed;
     final CompiledNode condition;
+    final SubstringTest substring;
     final int highRef;
     final int lowRef;
     final int result;
@@ -24,19 +25,27 @@ final class BddLink {
     BddLink high;
     BddLink low;
 
-    private BddLink(int packed, CompiledNode condition, int highRef, int lowRef, int result) {
+    private BddLink(
+            int packed,
+            CompiledNode condition,
+            SubstringTest substring,
+            int highRef,
+            int lowRef,
+            int result
+    ) {
         this.packed = packed;
         this.condition = condition;
+        this.substring = substring;
         this.highRef = highRef;
         this.lowRef = lowRef;
         this.result = result;
     }
 
-    static BddLink node(int packed, CompiledNode condition, int highRef, int lowRef) {
-        return new BddLink(packed, condition, highRef, lowRef, 0);
+    static BddLink node(int packed, CompiledNode condition, SubstringTest substring, int highRef, int lowRef) {
+        return new BddLink(packed, condition, substring, highRef, lowRef, 0);
     }
 
     static BddLink terminal(int result) {
-        return new BddLink(TERMINAL, null, 0, 0, result);
+        return new BddLink(TERMINAL, null, null, 0, 0, result);
     }
 }

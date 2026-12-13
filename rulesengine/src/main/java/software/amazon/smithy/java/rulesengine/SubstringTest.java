@@ -5,13 +5,14 @@
 
 package software.amazon.smithy.java.rulesengine;
 
+import software.amazon.smithy.java.codecs.commons.CompactStringAccess;
+
 /**
  * A substring condition tested straight from the BDD loop: does the substring of a register equal an ASCII
  * literal exactly as long as the range, or is it empty.
  *
- * <p>One object per condition keeps the operands together, so a test reads one array slot rather than one in
- * each of five parallel tables. Gives the same answers as {@link EndpointUtils#substringEquals} and
- * {@link EndpointUtils#substringIsEmpty}.
+ * <p>Built when the BDD walk first reaches the condition, and held by its {@link BddLink}. Gives the same
+ * answers as {@link EndpointUtils#substringEquals} and {@link EndpointUtils#substringIsEmpty}.
  */
 final class SubstringTest {
 
@@ -21,6 +22,18 @@ final class SubstringTest {
     private final boolean reverse;
     private final String expected;
     private final boolean empty;
+
+    /**
+     * Whether a {@code substringEquals} can be tested inline: the expected value is empty (a presence test),
+     * or ASCII and exactly as long as the range, the only literals that can match.
+     */
+    static boolean inlinable(Expr.SubstringEquals s) {
+        return inlinable(s.expected(), s.start(), s.end());
+    }
+
+    static boolean inlinable(String expected, int start, int end) {
+        return expected.isEmpty() || (expected.length() == end - start && CompactStringAccess.isAscii(expected));
+    }
 
     SubstringTest(int register, int start, int end, boolean reverse, String expected) {
         this.register = register;
