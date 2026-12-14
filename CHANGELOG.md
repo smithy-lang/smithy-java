@@ -40,6 +40,14 @@
   the node table. Resolution is about 5% faster for `endpointBdd` traits
   and for bytecode; results are unchanged.
   ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
+* Changed the rules engine to avoid lambdas, and to lower expressions with
+  an enum switch instead of a type-pattern switch, on the path of a
+  program's first resolution: each lambda and type-pattern switch
+  generates a class the first time it runs. The first resolution in a
+  fresh JVM is about
+  12% faster from precompiled bytecode and 10% faster from an
+  `endpointBdd` trait.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,

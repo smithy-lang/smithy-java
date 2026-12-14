@@ -48,7 +48,8 @@ final class RulesEvaluator implements ConditionEvaluator {
     Object templateUriNode;
     String[] templateUriValues;
     SmithyUri templateUri;
-    final IntFunction<char[]> templateUriBufferProvider = this::getCharBuffer;
+    final IntFunction<char[]> templateUriBufferProvider = new CharBufferProvider(this);
+
     int templateUriCacheMisses;
     int templateUriCacheSkip;
     // The last value at each host placeholder position that passed CompiledNode.BuildUriTemplate's check.
@@ -236,6 +237,20 @@ final class RulesEvaluator implements ConditionEvaluator {
         }
         charBuffer = new char[Math.max(requiredSize, charBuffer.length * 2)];
         return charBuffer;
+    }
+
+    /** A named class rather than a method reference, which would bootstrap a lambda on first resolution. */
+    private static final class CharBufferProvider implements IntFunction<char[]> {
+        private final RulesEvaluator evaluator;
+
+        CharBufferProvider(RulesEvaluator evaluator) {
+            this.evaluator = evaluator;
+        }
+
+        @Override
+        public char[] apply(int requiredSize) {
+            return evaluator.getCharBuffer(requiredSize);
+        }
     }
 
     /**

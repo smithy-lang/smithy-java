@@ -5,6 +5,8 @@
 
 package software.amazon.smithy.java.aws.client.rulesengine;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -67,6 +69,8 @@ public class S3EndpointBenchmark {
         private static final Path CACHE_DIR = Path.of(System.getProperty("java.io.tmpdir"));
 
         static final Map<String, EndpointResolver> RESOLVERS = new ConcurrentHashMap<>();
+        static final Map<String, byte[]> BYTES = new ConcurrentHashMap<>();
+
         static final DynamicClient CLIENT;
         static final ApiOperation<?, ?> GET_OBJECT;
         private static ServiceShape SERVICE;
@@ -119,12 +123,38 @@ public class S3EndpointBenchmark {
             GET_OBJECT = CLIENT.getOperation("GetObject");
         }
 
+        /**
+         * Loads the S3 rules as precompiled bytecode, the way generated clients do. The bytecode is compiled
+         * once and cached in a temp file, so a fresh JVM only times loading it.
+         */
+        static void prepareBytecode(String treeMode, String engine) {
+            if (!"bytecode-load".equals(engine)) {
+                return;
+            }
+            var trait = TRAITS.computeIfAbsent(treeMode,
+                    mode -> buildTrait(SERVICE, mode, TRANSFORM_COMBOS.get(mode)));
+            BYTES.computeIfAbsent(treeMode, m -> {
+                var file = CACHE_DIR.resolve("s3-precompiled-" + m + ".rbc");
+                try {
+                    if (!Files.exists(file)) {
+                        Files.write(file, ENGINE.compile(trait).getBytecode());
+                    }
+                    return Files.readAllBytes(file);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        }
+
         static EndpointResolver getResolver(String treeMode, String engine) {
             return RESOLVERS.computeIfAbsent(treeMode + "/" + engine, key -> {
                 var trait = TRAITS.computeIfAbsent(treeMode,
                         mode -> buildTrait(SERVICE, mode, TRANSFORM_COMBOS.get(mode)));
                 if ("trait".equals(engine)) {
                     return ENGINE.createResolver(trait);
+                } else if ("bytecode-load".equals(engine)) {
+                    prepareBytecode(treeMode, engine);
+                    return new BytecodeEndpointResolver(ENGINE.load(BYTES.get(treeMode)), EXTENSIONS, BUILTINS);
                 }
                 var bytecode = ENGINE.compile(trait);
                 System.out.println("[bytecode] " + treeMode
@@ -209,6 +239,10 @@ public class S3EndpointBenchmark {
         /**
          * Where the program comes from: {@code bytecode} compiles the BDD trait to bytecode first, and
          * {@code trait} builds node trees straight from the trait. Both run the same evaluator.
+         *
+         * <p>{@code -p engine=bytecode-load} loads precompiled bytecode instead, as generated clients do. Run
+         * it with {@code -jvmArgsAppend -Dbench.cold=true} so setup creates no resolver, and
+         * {@code createResolverAndResolve} in a fresh JVM measures a generated client's first resolution.
          */
         @Param({"bytecode", "trait"})
         private String engine;
@@ -226,7 +260,8 @@ public class S3EndpointBenchmark {
 
         @Setup
         public void setup() {
-            resolver = SharedResolver.getResolver(treeMode, engine);
+            SharedResolver.prepareBytecode(treeMode, engine);
+            resolver = Boolean.getBoolean("bench.cold") ? null : SharedResolver.getResolver(treeMode, engine);
             var client = SharedResolver.CLIENT;
             var getObject = SharedResolver.GET_OBJECT;
 
@@ -680,6 +715,11 @@ public class S3EndpointBenchmark {
         var trait = SharedResolver.TRAITS.get(params.treeMode);
         if ("trait".equals(params.engine)) {
             return SharedResolver.ENGINE.createResolver(trait);
+        } else if ("bytecode-load".equals(params.engine)) {
+            return new BytecodeEndpointResolver(
+                    SharedResolver.ENGINE.load(SharedResolver.BYTES.get(params.treeMode)),
+                    SharedResolver.EXTENSIONS,
+                    SharedResolver.BUILTINS);
         }
         return new BytecodeEndpointResolver(SharedResolver.ENGINE.compile(trait),
                 SharedResolver.EXTENSIONS,
