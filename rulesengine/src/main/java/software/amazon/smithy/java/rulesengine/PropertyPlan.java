@@ -323,6 +323,9 @@ abstract sealed class PropertyPlan {
     /**
      * Per-bytecode shape and constant interner. Compilation is lazy and can race, so factories are
      * synchronized; none of this synchronization is on the resolution path.
+     *
+     * <p>Lookups use {@code get} and {@code put} rather than {@code computeIfAbsent} with a lambda: they run
+     * on a program's first resolution, where bootstrapping each lambda costs more than the lookup.
      */
     static final class Interner {
         private final IdentityHashMap<Object, Constant> literalConstants = new IdentityHashMap<>();
@@ -334,11 +337,21 @@ abstract sealed class PropertyPlan {
             if (value == null) {
                 return nullConstant;
             }
-            return literalConstants.computeIfAbsent(value, Constant::new);
+            Constant constant = literalConstants.get(value);
+            if (constant == null) {
+                constant = new Constant(value);
+                literalConstants.put(value, constant);
+            }
+            return constant;
         }
 
         synchronized Constant folded(Object value) {
-            return foldedConstants.computeIfAbsent(value, Constant::new);
+            Constant constant = foldedConstants.get(value);
+            if (constant == null) {
+                constant = new Constant(value);
+                foldedConstants.put(value, constant);
+            }
+            return constant;
         }
 
         DynamicSlot slot(int slot) {
@@ -347,17 +360,32 @@ abstract sealed class PropertyPlan {
 
         synchronized MapShape map(String[] keys, PropertyPlan[] values) {
             var key = new ShapeKey(1, keys, values);
-            return (MapShape) shapes.computeIfAbsent(key, ignored -> new MapShape(keys, values));
+            var shape = (MapShape) shapes.get(key);
+            if (shape == null) {
+                shape = new MapShape(keys, values);
+                shapes.put(key, shape);
+            }
+            return shape;
         }
 
         synchronized ListShape list(PropertyPlan[] elements) {
             var key = new ShapeKey(2, null, elements);
-            return (ListShape) shapes.computeIfAbsent(key, ignored -> new ListShape(elements));
+            var shape = (ListShape) shapes.get(key);
+            if (shape == null) {
+                shape = new ListShape(elements);
+                shapes.put(key, shape);
+            }
+            return shape;
         }
 
         synchronized StructShape struct(String[] keys, PropertyPlan[] values) {
             var key = new ShapeKey(3, keys, values);
-            return (StructShape) shapes.computeIfAbsent(key, ignored -> new StructShape(keys, values));
+            var shape = (StructShape) shapes.get(key);
+            if (shape == null) {
+                shape = new StructShape(keys, values);
+                shapes.put(key, shape);
+            }
+            return shape;
         }
     }
 

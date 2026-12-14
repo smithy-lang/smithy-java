@@ -31,60 +31,167 @@ final class ExprLowering {
      * @return the compiled node.
      */
     static CompiledNode lower(Expr expr, PropertyPlan.Interner propertyPlans) {
-        return switch (expr) {
-            case Expr.Const c -> new CompiledNode.Const(c.value() instanceof String s ? s.intern() : c.value());
-            case Expr.Reg r -> new CompiledNode.Reg(r.register());
-            case Expr.SetReg s -> new CompiledNode.SetReg(s.register(), lower(s.value(), propertyPlans));
-            case Expr.Not n -> new CompiledNode.Not(lower(n.value(), propertyPlans));
-            case Expr.IsSet i -> new CompiledNode.IsSet(lower(i.value(), propertyPlans));
-            case Expr.IsTrue i -> new CompiledNode.IsTrue(lower(i.value(), propertyPlans));
-            case Expr.RegIsSet r -> new CompiledNode.RegIsSet(r.register());
-            case Expr.RegNotSet r -> new CompiledNode.RegNotSet(r.register());
-            case Expr.RegIsTrue r -> new CompiledNode.RegIsTrue(r.register());
-            case Expr.RegIsFalse r -> new CompiledNode.RegIsFalse(r.register());
-            case Expr.ListOf l -> list(lowerAll(l.elements(), propertyPlans));
-            case Expr.MapOf m -> map(intern(m.keys()), lowerAll(m.values(), propertyPlans));
-            case Expr.StructOf s -> new CompiledNode.StructNode(intern(s.keys()), lowerAll(s.values(), propertyPlans));
-            case Expr.Template t -> CompiledNode.template(lowerAll(t.parts(), propertyPlans));
-            case Expr.Call c -> call(c.function(), lowerAll(c.arguments(), propertyPlans));
-            case Expr.GetProperty p -> CompiledNode.property(lower(p.target(), propertyPlans), p.name().intern());
-            case Expr.GetPropertyReg p -> new CompiledNode.PropReg(p.register(), p.name().intern());
-            case Expr.GetIndex i -> index(lower(i.target(), propertyPlans), i.index());
-            case Expr.GetIndexReg i -> index(new CompiledNode.Reg(i.register()), i.index());
-            case Expr.Equals e -> new CompiledNode.EqualsNode(lower(e.left(), propertyPlans),
-                    lower(e.right(), propertyPlans));
-            case Expr.BooleanEquals e -> new CompiledNode.BooleanEq(lower(e.left(), propertyPlans),
-                    lower(e.right(), propertyPlans));
-            case Expr.StringEquals e -> CompiledNode.stringEquals(lower(e.left(), propertyPlans),
-                    lower(e.right(), propertyPlans));
-            case Expr.StringEqualsRegConst s -> new CompiledNode.StringEqRegConst(s.register(), s.expected());
-            case Expr.Substring s -> new CompiledNode.Substring(lower(s.value(), propertyPlans),
-                    s.start(),
-                    s.end(),
-                    s.reverse());
-            case Expr.SubstringEquals s ->
-                CompiledNode.substringEqualsReg(s.register(), s.start(), s.end(), s.reverse(), s.expected());
-            case Expr.IsValidHostLabel h -> CompiledNode.isValidHostLabel(lower(h.value(), propertyPlans),
-                    lower(h.allowDots(), propertyPlans));
-            case Expr.ParseUrl p -> new CompiledNode.ParseUrlNode(lower(p.value(), propertyPlans));
-            case Expr.UriEncode u -> new CompiledNode.UriEncode(lower(u.value(), propertyPlans));
-            case Expr.Split s -> new CompiledNode.SplitNode(lower(s.value(), propertyPlans),
-                    lower(s.delimiter(), propertyPlans),
-                    lower(s.limit(), propertyPlans));
-            case Expr.SplitGet s -> new CompiledNode.SplitGetReg(s.register(), s.delimiter(), s.index());
-            case Expr.SelectBoolReg s -> new CompiledNode.SelectBoolReg(s.register(), s.whenTrue(), s.whenFalse());
-            case Expr.Coalesce c -> coalesce(c.options(), 0, propertyPlans);
-            case Expr.Ite i -> new CompiledNode.Ite(lower(i.condition(), propertyPlans),
-                    lower(i.whenTrue(), propertyPlans),
-                    lower(i.whenFalse(), propertyPlans));
-            case Expr.BuildUri b -> CompiledNode.buildUri(b.scheme(),
-                    lower(b.host(), propertyPlans),
-                    lower(b.path(), propertyPlans));
-            case Expr.ReturnEndpoint r -> CompiledNode.returnEndpoint(lower(r.url(), propertyPlans),
-                    r.properties() == null ? null : lower(r.properties(), propertyPlans),
-                    r.headers() == null ? null : lower(r.headers(), propertyPlans),
-                    propertyPlans);
-            case Expr.ReturnError r -> new CompiledNode.ReturnError(lower(r.message(), propertyPlans), r.position());
+        return switch (expr.kind()) {
+            case CONST -> {
+                Expr.Const c = (Expr.Const) expr;
+                yield new CompiledNode.Const(c.value() instanceof String s ? s.intern() : c.value());
+            }
+            case REG -> {
+                Expr.Reg r = (Expr.Reg) expr;
+                yield new CompiledNode.Reg(r.register());
+            }
+            case SET_REG -> {
+                Expr.SetReg s = (Expr.SetReg) expr;
+                yield new CompiledNode.SetReg(s.register(), lower(s.value(), propertyPlans));
+            }
+            case NOT -> {
+                Expr.Not n = (Expr.Not) expr;
+                yield new CompiledNode.Not(lower(n.value(), propertyPlans));
+            }
+            case IS_SET -> {
+                Expr.IsSet i = (Expr.IsSet) expr;
+                yield new CompiledNode.IsSet(lower(i.value(), propertyPlans));
+            }
+            case IS_TRUE -> {
+                Expr.IsTrue i = (Expr.IsTrue) expr;
+                yield new CompiledNode.IsTrue(lower(i.value(), propertyPlans));
+            }
+            case REG_IS_SET -> {
+                Expr.RegIsSet r = (Expr.RegIsSet) expr;
+                yield new CompiledNode.RegIsSet(r.register());
+            }
+            case REG_NOT_SET -> {
+                Expr.RegNotSet r = (Expr.RegNotSet) expr;
+                yield new CompiledNode.RegNotSet(r.register());
+            }
+            case REG_IS_TRUE -> {
+                Expr.RegIsTrue r = (Expr.RegIsTrue) expr;
+                yield new CompiledNode.RegIsTrue(r.register());
+            }
+            case REG_IS_FALSE -> {
+                Expr.RegIsFalse r = (Expr.RegIsFalse) expr;
+                yield new CompiledNode.RegIsFalse(r.register());
+            }
+            case LIST_OF -> {
+                Expr.ListOf l = (Expr.ListOf) expr;
+                yield list(lowerAll(l.elements(), propertyPlans));
+            }
+            case MAP_OF -> {
+                Expr.MapOf m = (Expr.MapOf) expr;
+                yield map(intern(m.keys()), lowerAll(m.values(), propertyPlans));
+            }
+            case STRUCT_OF -> {
+                Expr.StructOf s = (Expr.StructOf) expr;
+                yield new CompiledNode.StructNode(intern(s.keys()), lowerAll(s.values(), propertyPlans));
+            }
+            case TEMPLATE -> {
+                Expr.Template t = (Expr.Template) expr;
+                yield CompiledNode.template(lowerAll(t.parts(), propertyPlans));
+            }
+            case CALL -> {
+                Expr.Call c = (Expr.Call) expr;
+                yield call(c.function(), lowerAll(c.arguments(), propertyPlans));
+            }
+            case GET_PROPERTY -> {
+                Expr.GetProperty p = (Expr.GetProperty) expr;
+                yield CompiledNode.property(lower(p.target(), propertyPlans), p.name().intern());
+            }
+            case GET_PROPERTY_REG -> {
+                Expr.GetPropertyReg p = (Expr.GetPropertyReg) expr;
+                yield new CompiledNode.PropReg(p.register(), p.name().intern());
+            }
+            case GET_INDEX -> {
+                Expr.GetIndex i = (Expr.GetIndex) expr;
+                yield index(lower(i.target(), propertyPlans), i.index());
+            }
+            case GET_INDEX_REG -> {
+                Expr.GetIndexReg i = (Expr.GetIndexReg) expr;
+                yield index(new CompiledNode.Reg(i.register()), i.index());
+            }
+            case EQUALS -> {
+                Expr.Equals e = (Expr.Equals) expr;
+                yield new CompiledNode.EqualsNode(lower(e.left(), propertyPlans),
+                        lower(e.right(), propertyPlans));
+            }
+            case BOOLEAN_EQUALS -> {
+                Expr.BooleanEquals e = (Expr.BooleanEquals) expr;
+                yield new CompiledNode.BooleanEq(lower(e.left(), propertyPlans),
+                        lower(e.right(), propertyPlans));
+            }
+            case STRING_EQUALS -> {
+                Expr.StringEquals e = (Expr.StringEquals) expr;
+                yield CompiledNode.stringEquals(lower(e.left(), propertyPlans),
+                        lower(e.right(), propertyPlans));
+            }
+            case STRING_EQUALS_REG_CONST -> {
+                Expr.StringEqualsRegConst s = (Expr.StringEqualsRegConst) expr;
+                yield new CompiledNode.StringEqRegConst(s.register(), s.expected());
+            }
+            case SUBSTRING -> {
+                Expr.Substring s = (Expr.Substring) expr;
+                yield new CompiledNode.Substring(lower(s.value(), propertyPlans),
+                        s.start(),
+                        s.end(),
+                        s.reverse());
+            }
+            case SUBSTRING_EQUALS -> {
+                Expr.SubstringEquals s = (Expr.SubstringEquals) expr;
+                yield CompiledNode.substringEqualsReg(s.register(), s.start(), s.end(), s.reverse(), s.expected());
+            }
+            case IS_VALID_HOST_LABEL -> {
+                Expr.IsValidHostLabel h = (Expr.IsValidHostLabel) expr;
+                yield CompiledNode.isValidHostLabel(lower(h.value(), propertyPlans),
+                        lower(h.allowDots(), propertyPlans));
+            }
+            case PARSE_URL -> {
+                Expr.ParseUrl p = (Expr.ParseUrl) expr;
+                yield new CompiledNode.ParseUrlNode(lower(p.value(), propertyPlans));
+            }
+            case URI_ENCODE -> {
+                Expr.UriEncode u = (Expr.UriEncode) expr;
+                yield new CompiledNode.UriEncode(lower(u.value(), propertyPlans));
+            }
+            case SPLIT -> {
+                Expr.Split s = (Expr.Split) expr;
+                yield new CompiledNode.SplitNode(lower(s.value(), propertyPlans),
+                        lower(s.delimiter(), propertyPlans),
+                        lower(s.limit(), propertyPlans));
+            }
+            case SPLIT_GET -> {
+                Expr.SplitGet s = (Expr.SplitGet) expr;
+                yield new CompiledNode.SplitGetReg(s.register(), s.delimiter(), s.index());
+            }
+            case SELECT_BOOL_REG -> {
+                Expr.SelectBoolReg s = (Expr.SelectBoolReg) expr;
+                yield new CompiledNode.SelectBoolReg(s.register(), s.whenTrue(), s.whenFalse());
+            }
+            case COALESCE -> {
+                Expr.Coalesce c = (Expr.Coalesce) expr;
+                yield coalesce(c.options(), 0, propertyPlans);
+            }
+            case ITE -> {
+                Expr.Ite i = (Expr.Ite) expr;
+                yield new CompiledNode.Ite(lower(i.condition(), propertyPlans),
+                        lower(i.whenTrue(), propertyPlans),
+                        lower(i.whenFalse(), propertyPlans));
+            }
+            case BUILD_URI -> {
+                Expr.BuildUri b = (Expr.BuildUri) expr;
+                yield CompiledNode.buildUri(b.scheme(),
+                        lower(b.host(), propertyPlans),
+                        lower(b.path(), propertyPlans));
+            }
+            case RETURN_ENDPOINT -> {
+                Expr.ReturnEndpoint r = (Expr.ReturnEndpoint) expr;
+                yield CompiledNode.returnEndpoint(lower(r.url(), propertyPlans),
+                        r.properties() == null ? null : lower(r.properties(), propertyPlans),
+                        r.headers() == null ? null : lower(r.headers(), propertyPlans),
+                        propertyPlans);
+            }
+            case RETURN_ERROR -> {
+                Expr.ReturnError r = (Expr.ReturnError) expr;
+                yield new CompiledNode.ReturnError(lower(r.message(), propertyPlans), r.position());
+            }
         };
     }
 
