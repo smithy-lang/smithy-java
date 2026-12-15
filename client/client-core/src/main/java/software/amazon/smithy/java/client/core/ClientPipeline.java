@@ -109,31 +109,46 @@ final class ClientPipeline<RequestT, ResponseT> {
         // Set up a new feature IDs list.
         call.context.put(CallContext.FEATURE_IDS, new HashSet<>());
 
-        // 2. Interceptors: Invoke ReadBeforeExecution.
-        var inputHook = new InputHook<>(call.operation, call.context, input);
-        call.interceptor.readBeforeExecution(inputHook);
-
-        // 3. Interceptors: Invoke ModifyBeforeSerialization.
-        input = call.interceptor.modifyBeforeSerialization(inputHook);
-        inputHook = inputHook.withInput(input);
-
-        // 4. Interceptors: Invoke ReadBeforeSerialization.
-        call.interceptor.readBeforeSerialization(inputHook);
-
-        // 5. Serialize the input message into a protocol request message.
-        //    Use the UNRESOLVED URI of "/" for now, and resolve the actual endpoint later.
-        RequestT request = protocol.createRequest(call.operation, input, call.context, UNRESOLVED);
+        RequestT request = null;
         // Interceptors can replace the request body. Keep the original lease until all attempts complete.
         // Keep the lease local because concurrent calls can share a context.
-        PooledDataStream pooledBody = protocol.pooledRequestBody(request);
+        PooledDataStream pooledBody = null;
         try {
-            var requestHook = new RequestHook<>(call.operation, call.context, input, request);
+            RequestHook<I, O, RequestT> requestHook;
+            try {
+                // 2. Interceptors: Invoke ReadBeforeExecution.
+                var inputHook = new InputHook<>(call.operation, call.context, input);
+                call.interceptor.readBeforeExecution(inputHook);
 
-            // 6. Interceptors: Invoke ReadAfterSerialization.
-            call.interceptor.readAfterSerialization(requestHook);
+                // 3. Interceptors: Invoke ModifyBeforeSerialization.
+                input = call.interceptor.modifyBeforeSerialization(inputHook);
+                inputHook = inputHook.withInput(input);
 
-            // 7. Interceptors: Invoke ModifyBeforeRetryLoop.
-            requestHook = requestHook.withRequest(call.interceptor.modifyBeforeRetryLoop(requestHook));
+                // 4. Interceptors: Invoke ReadBeforeSerialization.
+                call.interceptor.readBeforeSerialization(inputHook);
+
+                // 5. Serialize the input message into a protocol request message.
+                //    Use the UNRESOLVED URI of "/" for now, and resolve the actual endpoint later.
+                request = protocol.createRequest(call.operation, input, call.context, UNRESOLVED);
+                pooledBody = protocol.pooledRequestBody(request);
+                requestHook = new RequestHook<>(call.operation, call.context, input, request);
+
+                // 6. Interceptors: Invoke ReadAfterSerialization.
+                call.interceptor.readAfterSerialization(requestHook);
+
+                // 7. Interceptors: Invoke ModifyBeforeRetryLoop.
+                requestHook = requestHook.withRequest(call.interceptor.modifyBeforeRetryLoop(requestHook));
+            } catch (RuntimeException e) {
+                // An error in steps 2-7 skips the retry loop and jumps to ModifyBeforeCompletion.
+                var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                        call.operation,
+                        call.context,
+                        input,
+                        request,
+                        null,
+                        null);
+                return completeExecution(outputHook, e, call.interceptor);
+            }
 
             return acquireRetryToken(call, requestHook);
         } finally {
@@ -174,19 +189,43 @@ final class ClientPipeline<RequestT, ResponseT> {
         var request = requestHook.request();
         call.context.put(CallContext.RESPONSE_ERROR_CODE, null);
 
-        // 8.a. Interceptors: Invoke ReadBeforeAttempt.
-        call.interceptor.readBeforeAttempt(requestHook);
+        RequestHook<I, O, RequestT> finalHook;
+        ResolvedScheme<?, RequestT> resolvedAuthScheme;
+        try {
+            // 8.a. Interceptors: Invoke ReadBeforeAttempt.
+            call.interceptor.readBeforeAttempt(requestHook);
 
-        // 8.b. Resolve auth scheme, sign, etc.
-        request = call.interceptor.modifyBeforeSigning(requestHook);
-        var finalHook = requestHook.withRequest(request);
+            // 8.b. Resolve auth scheme, sign, etc.
+            request = call.interceptor.modifyBeforeSigning(requestHook);
+            finalHook = requestHook.withRequest(request);
 
-        // 8.h. Interceptors: Invoke ReadBeforeSigning.
-        call.interceptor.readBeforeSigning(finalHook);
+            // 8.h. Interceptors: Invoke ReadBeforeSigning.
+            call.interceptor.readBeforeSigning(finalHook);
 
-        var resolvedAuthScheme = resolveAuthScheme(call, request);
-        var identityResult = resolvedAuthScheme.identity();
-        return afterIdentity(call, finalHook, identityResult, resolvedAuthScheme);
+            resolvedAuthScheme = resolveAuthScheme(call, request);
+        } catch (RuntimeException e) {
+            return failAttempt(call, requestHook.request(), e);
+        }
+        return afterIdentity(call, finalHook, resolvedAuthScheme.identity(), resolvedAuthScheme);
+    }
+
+    /**
+     * Completes an attempt that failed before a response was received. The retry strategy decides whether the
+     * error is retryable.
+     */
+    private <I extends SerializableStruct, O extends SerializableStruct> O failAttempt(
+            ClientCall<I, O> call,
+            RequestT request,
+            RuntimeException error
+    ) {
+        var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                call.operation,
+                call.context,
+                call.input,
+                request,
+                null,
+                null);
+        return completeAttempt(call, request, outputHook, error, call.interceptor);
     }
 
     private <I extends SerializableStruct, O extends SerializableStruct> O afterIdentity(
@@ -195,39 +234,44 @@ final class ClientPipeline<RequestT, ResponseT> {
             IdentityResult<?> identityResult,
             ResolvedScheme<?, RequestT> resolvedAuthScheme
     ) {
-        // This throws if no identity was found.
-        var identity = identityResult.unwrap();
-        call.context.put(CallContext.IDENTITY, identity);
-        call.context.put(CallContext.IDENTITY_RESOLVER, resolvedAuthScheme.identityResolver());
+        RequestT req;
+        try {
+            // This throws if no identity was found.
+            var identity = identityResult.unwrap();
+            call.context.put(CallContext.IDENTITY, identity);
+            call.context.put(CallContext.IDENTITY_RESOLVER, resolvedAuthScheme.identityResolver());
 
-        Endpoint endpoint = resolveEndpoint(call);
-        call.context.put(CallContext.ENDPOINT, endpoint);
+            Endpoint endpoint = resolveEndpoint(call);
+            call.context.put(CallContext.ENDPOINT, endpoint);
 
-        // Augment or swap the resolved auth scheme based on the endpoint's authSchemes property.
-        resolvedAuthScheme = applyEndpointAuthSchemeOverrides(
-                call,
-                endpoint,
-                requestHook.request(),
-                resolvedAuthScheme);
-        call.context.put(CallContext.IDENTITY, resolvedAuthScheme.identity().unwrap());
-        call.context.put(CallContext.IDENTITY_RESOLVER, resolvedAuthScheme.identityResolver());
+            // Augment or swap the resolved auth scheme based on the endpoint's authSchemes property.
+            resolvedAuthScheme = applyEndpointAuthSchemeOverrides(
+                    call,
+                    endpoint,
+                    requestHook.request(),
+                    resolvedAuthScheme);
+            call.context.put(CallContext.IDENTITY, resolvedAuthScheme.identity().unwrap());
+            call.context.put(CallContext.IDENTITY_RESOLVER, resolvedAuthScheme.identityResolver());
 
-        RequestT req = protocol.setServiceEndpoint(requestHook.request(), endpoint);
-        var signResult = resolvedAuthScheme.sign(req);
-        req = signResult.signedRequest();
-        if (call.eventStreamWriter != null) {
-            var eventSigner = resolvedAuthScheme.eventSigner(signResult);
-            call.eventStreamWriter.addFrameProcessor(eventSigner);
-            call.eventStreamWriter.activate();
+            req = protocol.setServiceEndpoint(requestHook.request(), endpoint);
+            var signResult = resolvedAuthScheme.sign(req);
+            req = signResult.signedRequest();
+            if (call.eventStreamWriter != null) {
+                var eventSigner = resolvedAuthScheme.eventSigner(signResult);
+                call.eventStreamWriter.addFrameProcessor(eventSigner);
+                call.eventStreamWriter.activate();
+            }
+
+            var updatedHook = requestHook.withRequest(req);
+            call.interceptor.readAfterSigning(updatedHook);
+            req = call.interceptor.modifyBeforeTransmit(updatedHook);
+
+            // Track the used idempotency token, if any.
+            setIdemTokenValue(call.operation, call.context, call.input);
+            call.interceptor.readBeforeTransmit(updatedHook.withRequest(req));
+        } catch (RuntimeException e) {
+            return failAttempt(call, requestHook.request(), e);
         }
-
-        var updatedHook = requestHook.withRequest(req);
-        call.interceptor.readAfterSigning(updatedHook);
-        req = call.interceptor.modifyBeforeTransmit(updatedHook);
-
-        // Track the used idempotency token, if any.
-        setIdemTokenValue(call.operation, call.context, call.input);
-        call.interceptor.readBeforeTransmit(updatedHook.withRequest(req));
 
         ResponseT response;
         try {
@@ -236,22 +280,10 @@ final class ClientPipeline<RequestT, ResponseT> {
             // A transport failure has no response to deserialize, but the attempt still completes: attempt and
             // execution completion hooks run, and the retry strategy decides whether to retry.
             // In case the transport doesn't do the remapping, do that here now.
-            var error = ClientTransport.remapExceptions(e);
-            var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
-                    call.operation,
-                    call.context,
-                    call.input,
-                    req,
-                    null,
-                    null);
-            return completeAttempt(call, req, outputHook, error, call.interceptor);
+            return failAttempt(call, req, ClientTransport.remapExceptions(e));
         }
 
-        try {
-            return deserialize(call, req, response, call.interceptor);
-        } catch (Exception e) {
-            throw ClientTransport.remapExceptions(e);
-        }
+        return deserialize(call, req, response, call.interceptor);
     }
 
     private static void setIdemTokenValue(ApiOperation<?, ?> operation, Context context, SerializableStruct input) {
@@ -458,12 +490,24 @@ final class ClientPipeline<RequestT, ResponseT> {
         Context context = call.context;
         var responseHook = new ResponseHook<>(call.operation, context, input, request, response);
 
-        interceptor.readAfterTransmit(responseHook);
+        ResponseT modifiedResponse;
+        try {
+            interceptor.readAfterTransmit(responseHook);
 
-        ResponseT modifiedResponse = interceptor.modifyBeforeDeserialization(responseHook);
-        responseHook = responseHook.withResponse(modifiedResponse);
+            modifiedResponse = interceptor.modifyBeforeDeserialization(responseHook);
+            responseHook = responseHook.withResponse(modifiedResponse);
 
-        interceptor.readBeforeDeserialization(responseHook);
+            interceptor.readBeforeDeserialization(responseHook);
+        } catch (RuntimeException e) {
+            var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                    call.operation,
+                    context,
+                    input,
+                    request,
+                    response,
+                    null);
+            return completeAttempt(call, request, outputHook, e, interceptor);
+        }
 
         O shape = null;
         RuntimeException error = null;
@@ -543,6 +587,18 @@ final class ClientPipeline<RequestT, ResponseT> {
             }
         }
 
+        return completeExecution(outputHook, error, interceptor);
+    }
+
+    /**
+     * Runs the execution completion hooks, then returns the output or throws the error.
+     */
+    private <I extends SerializableStruct, O extends SerializableStruct> O completeExecution(
+            OutputHook<I, O, RequestT, ResponseT> outputHook,
+            RuntimeException error,
+            ClientInterceptor interceptor
+    ) {
+        O shape;
         // 10. Interceptors: Invoke ModifyBeforeCompletion. (End of retry loop).
         try {
             shape = interceptor.modifyBeforeCompletion(outputHook, error);

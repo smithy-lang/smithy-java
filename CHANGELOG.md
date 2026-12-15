@@ -52,6 +52,14 @@
   Query or EC2 Query protocol from the model. Protocol detection now
   passes the service shape's `version`, like generated clients do.
   ([#1514](https://github.com/smithy-lang/smithy-java/pull/1514))
+* Fixed client interceptor error handling to follow the SRA. An error
+  from a hook, identity resolution, endpoint resolution or signing in an
+  attempt now runs `modifyBeforeAttemptCompletion` and `readAfterAttempt`,
+  lets the retry strategy decide whether to retry, and then runs
+  `modifyBeforeCompletion` and `readAfterExecution`. An error before the
+  retry loop now runs `modifyBeforeCompletion` and `readAfterExecution`.
+  Hook errors after a response is received are no longer wrapped in
+  `TransportException`.
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
