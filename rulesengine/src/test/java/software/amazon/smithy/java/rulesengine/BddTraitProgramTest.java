@@ -59,7 +59,10 @@ class BddTraitProgramTest {
 
     @ParameterizedTest
     @ValueSource(
-            strings = {"example-complex-ruleset.json", "minimal-ruleset.json", "substring.json", "lazy-substring.json"})
+            strings = {"example-complex-ruleset.json",
+                    "minimal-ruleset.json",
+                    "substring.json",
+                    "substring-variables.json"})
     void buildsTheSameProgramAsBytecode(String resource) {
         var trait = trait(resource);
         var builder = new RulesEngineBuilder();
@@ -89,7 +92,10 @@ class BddTraitProgramTest {
 
     @ParameterizedTest
     @ValueSource(
-            strings = {"example-complex-ruleset.json", "minimal-ruleset.json", "substring.json", "lazy-substring.json"})
+            strings = {"example-complex-ruleset.json",
+                    "minimal-ruleset.json",
+                    "substring.json",
+                    "substring-variables.json"})
     void bytecodeRoundTripsEveryExpression(String resource) {
         var trait = trait(resource);
         var functions = Map.<String, RulesFunction>of();

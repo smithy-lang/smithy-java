@@ -6,14 +6,9 @@
 package software.amazon.smithy.java.rulesengine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
-import java.lang.reflect.RecordComponent;
-import java.util.Collection;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -31,27 +26,13 @@ import software.amazon.smithy.rulesengine.traits.EndpointBddTrait;
 import software.amazon.smithy.utils.IoUtils;
 
 /**
- * A substring variable is never stored: presence tests and comparisons with literals read the source
- * register directly, and any other read extracts the substring from the source where it is read.
+ * Rules that assign, test and compare substring variables resolve like the reference evaluator.
  */
-class LazySubstringTest {
+class SubstringVariableTest {
 
     private static final EndpointRuleSet RULESET = EndpointRuleSet.fromNode(Node.parse(
-            IoUtils.readUtf8Resource(LazySubstringTest.class, "lazy-substring.json")));
+            IoUtils.readUtf8Resource(SubstringVariableTest.class, "substring-variables.json")));
     private static final EndpointBddTrait TRAIT = EndpointBddTrait.from(Cfg.from(RULESET));
-
-    @Test
-    void lazyAssignmentsDoNotSetRegisters() {
-        var compiler = new ExprCompiler(TRAIT, Map.of(), Map.of());
-        int substringAssignments = 0;
-        for (int i = 0; i < compiler.conditionCount(); i++) {
-            if (compiler.condition(i) instanceof Expr.SetReg set && set.value() instanceof Expr.Substring) {
-                substringAssignments++;
-            }
-        }
-        // None is stored. "label", which the URL template reads as a value, is extracted there instead.
-        assertEquals(0, substringAssignments);
-    }
 
     @ParameterizedTest
     @ValueSource(strings = {
@@ -77,66 +58,12 @@ class LazySubstringTest {
     }
 
     private static final EndpointBddTrait NESTED = EndpointBddTrait.from(Cfg.from(EndpointRuleSet.fromNode(
-            Node.parse(IoUtils.readUtf8Resource(LazySubstringTest.class, "lazy-substring-nested.json")))));
+            Node.parse(IoUtils.readUtf8Resource(SubstringVariableTest.class, "substring-variables-nested.json")))));
 
     @ParameterizedTest
     @ValueSource(strings = {"ab", "abc", "abd", "a", "", "xbc", "äb"})
     void substringsOfSubstringVariablesResolveLikeTheReferenceEvaluator(String input) {
-        // A substring of a lazy variable reads the variable, not a register it never wrote.
         assertResolvesLikeReference(NESTED, input);
-    }
-
-    @Test
-    void noCompiledExpressionReadsALazyVariablesRegister() {
-        for (EndpointBddTrait bdd : new EndpointBddTrait[] {TRAIT, NESTED}) {
-            var compiler = new ExprCompiler(bdd, Map.of(), Map.of());
-            var definitions = compiler.registerDefinitions();
-            Set<Integer> lazy = new HashSet<>();
-            for (int i = 0; i < definitions.length; i++) {
-                if (compiler.isLazySubstring(definitions[i].name())) {
-                    lazy.add(i);
-                }
-            }
-            assertFalse(lazy.isEmpty());
-            for (int i = 0; i < compiler.conditionCount(); i++) {
-                Set<Integer> read = new HashSet<>();
-                registers(compiler.condition(i), read);
-                read.retainAll(lazy);
-                assertEquals(Set.of(), read, "condition " + i + ": " + bdd.getConditions().get(i));
-            }
-            for (int i = 0; i < compiler.resultCount(); i++) {
-                Set<Integer> read = new HashSet<>();
-                registers(compiler.result(i), read);
-                read.retainAll(lazy);
-                assertEquals(Set.of(), read, "result " + i);
-            }
-        }
-    }
-
-    /** Collects every register an expression reads or writes, from each record's {@code register}. */
-    private static void registers(Object value, Set<Integer> out) {
-        if (value instanceof Record record) {
-            for (RecordComponent component : record.getClass().getRecordComponents()) {
-                try {
-                    Object field = component.getAccessor().invoke(record);
-                    if (component.getName().equals("register") && field instanceof Integer register) {
-                        out.add(register);
-                    } else {
-                        registers(field, out);
-                    }
-                } catch (ReflectiveOperationException e) {
-                    throw new AssertionError(e);
-                }
-            }
-        } else if (value instanceof Collection<?> collection) {
-            collection.forEach(v -> registers(v, out));
-        } else if (value instanceof Map<?, ?> map) {
-            map.values().forEach(v -> registers(v, out));
-        } else if (value instanceof Object[] array) {
-            for (Object v : array) {
-                registers(v, out);
-            }
-        }
     }
 
     private static void assertResolvesLikeReference(EndpointBddTrait bdd, String input) {
