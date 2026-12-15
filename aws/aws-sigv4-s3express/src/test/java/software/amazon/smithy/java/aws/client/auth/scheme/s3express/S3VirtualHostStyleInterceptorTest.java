@@ -59,6 +59,17 @@ class S3VirtualHostStyleInterceptorTest {
     }
 
     @Test
+    void leavesAModifiableRequestUnchanged() {
+        // A retry runs the interceptor again on the request the attempt started with.
+        var request = request("/bucket/bucket/key").toModifiable();
+        intercept(request, "bucket");
+        var result = intercept(request, "bucket");
+
+        assertThat(request.uri().getPath(), equalTo("/bucket/bucket/key"));
+        assertThat(result.uri().getPath(), equalTo("/bucket/key"));
+    }
+
+    @Test
     void doesNotStripEmptyPath() {
         var request = request("");
         var result = intercept(request, "bucket");
