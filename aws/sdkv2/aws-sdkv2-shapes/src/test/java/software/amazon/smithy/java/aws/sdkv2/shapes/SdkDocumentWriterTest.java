@@ -13,6 +13,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -27,6 +28,7 @@ import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.dynamicclient.DynamicClient;
 import software.amazon.smithy.java.endpoints.EndpointResolver;
 import software.amazon.smithy.java.io.ByteBufferUtils;
+import software.amazon.smithy.java.json.JsonCodec;
 import software.amazon.smithy.model.Model;
 import software.amazon.smithy.model.shapes.ShapeId;
 
@@ -186,5 +188,21 @@ public class SdkDocumentWriterTest {
         var converter = DocumentConverter.getConverter(RestJson1Trait.ID);
 
         assertThat(converter, instanceOf(AwsJsonProtocols.RestJson1DocumentConverter.class));
+    }
+
+    @Test
+    public void convertsUntypedCodecDocumentMaps() {
+        Document document;
+        try (var codec = JsonCodec.builder().build()) {
+            document = codec.createDeserializer("{\"a\":1,\"b\":null}".getBytes(StandardCharsets.UTF_8))
+                    .readDocument();
+        }
+
+        var expected = new LinkedHashMap<String, software.amazon.awssdk.core.document.Document>();
+        expected.put("a", software.amazon.awssdk.core.document.Document.fromNumber(1));
+        expected.put("b", software.amazon.awssdk.core.document.Document.fromNull());
+
+        assertThat(AwsJsonProtocols.REST_JSON_1.smithyToSdk(document),
+                equalTo(software.amazon.awssdk.core.document.Document.fromMap(expected)));
     }
 }

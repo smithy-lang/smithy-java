@@ -136,12 +136,13 @@ public class DocumentDeserializer implements ShapeDeserializer {
     @Override
     public <T> void readStruct(Schema schema, T state, StructMemberConsumer<T> structMemberConsumer) {
         for (var member : value.getMemberNames()) {
+            var memberValue = value.getMember(member);
+            if (memberValue == null) {
+                continue;
+            }
             var memberSchema = schema.member(member);
             if (memberSchema != null) {
-                var memberValue = value.getMember(member);
-                if (memberValue != null) {
-                    structMemberConsumer.accept(state, memberSchema, deserializer(memberValue));
-                }
+                structMemberConsumer.accept(state, memberSchema, deserializer(memberValue));
             } else {
                 structMemberConsumer.unknownMember(state, member);
             }
@@ -157,7 +158,7 @@ public class DocumentDeserializer implements ShapeDeserializer {
 
     @Override
     public int containerSize() {
-        return value.size();
+        return value == null ? -1 : value.size();
     }
 
     @Override

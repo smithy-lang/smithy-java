@@ -77,7 +77,8 @@ final class SchemaGuidedDocumentBuilder implements ShapeBuilder<StructDocument> 
             case Document d -> StructDocument.convertDocument(member, d, service);
             case DataStream ds -> Document.of(member, ds);
             case EventStream<?> es -> Document.of(member, es);
-            case null, default -> StructDocument.convertDocument(member, Document.ofObject(value), service);
+            case null -> null;
+            default -> StructDocument.convertDocument(member, Document.ofObject(value), service);
         };
 
         values[member.memberIndex()] = convertedValue;

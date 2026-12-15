@@ -26,6 +26,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import software.amazon.smithy.java.cbor.Rpcv2CborCodec;
 import software.amazon.smithy.java.core.schema.PreludeSchemas;
 import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SchemaIndex;
@@ -413,5 +414,23 @@ class SmithyDocumentAdapterTest {
         assertEquals("2023-11-14T22:13:20Z", adapter.fromSmithy(parse("1700000000"), schema).asString());
         assertEquals(Instant.parse("2023-11-14T22:13:20Z"),
                 adapter.toSmithy(parse("1700000000"), schema).asTimestamp());
+    }
+
+    @Test
+    void keepsNullInsideDocumentMemberReadFromCbor() {
+        var holder = Schema.structureBuilder(ShapeId.from("test#SearchOutput"))
+                .putMember("response", PreludeSchemas.DOCUMENT)
+                .putMember("when", PreludeSchemas.TIMESTAMP)
+                .build();
+        var json = "{\"hits\":{\"max_score\":null,\"hits\":[null,{\"_score\":null}]}}";
+        Document response;
+        try (var cbor = Rpcv2CborCodec.builder().build()) {
+            response = cbor.createDeserializer(cbor.serialize(parse(json))).readDocument();
+        }
+        var output = Document.of(struct(holder, s -> s.writeDocument(holder.member("response"), response)));
+
+        var result = adapter.fromSmithy(output, holder);
+
+        assertEquals("{\"response\":" + json + "}", McpJson.CODEC.serializeToString(result));
     }
 }

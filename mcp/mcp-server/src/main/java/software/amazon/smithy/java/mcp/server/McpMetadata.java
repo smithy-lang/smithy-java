@@ -5,7 +5,9 @@
 
 package software.amazon.smithy.java.mcp.server;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.utils.SmithyUnstableApi;
@@ -22,7 +24,7 @@ public record McpMetadata(
     public static final McpMetadata EMPTY = new McpMetadata(null, null, null, Map.of());
 
     public McpMetadata {
-        extensions = extensions == null ? Map.of() : Map.copyOf(extensions);
+        extensions = extensions == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(extensions));
     }
 
     static McpMetadata forProtocol(McpProtocol protocol) {

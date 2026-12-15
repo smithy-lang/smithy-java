@@ -699,4 +699,20 @@ public class SchemaGuidedDocumentBuilderTest {
         var result = builder.build();
         assertThat(result.getMember("body").asDataStream(), equalTo(ds));
     }
+
+    @Test
+    public void settingNullMemberValueLeavesTheMemberUnset() {
+        var converter = new SchemaConverter(model);
+        var schema = converter.getSchema(model.expectShape(ShapeId.from("smithy.example#SimpleStruct")));
+        var builder = SchemaConverter.createDocumentBuilder(schema, ShapeId.from("smithy.example#Foo"));
+
+        builder.setMemberValue(schema.member("foo"), "bar1");
+        builder.setMemberValue(schema.member("baz"), null);
+
+        var result = builder.build();
+
+        assertThat(result.getMember("baz"), equalTo(null));
+        assertThat(result.asObject(), equalTo(Map.of("foo", "bar1")));
+        assertThat(Document.of(result).asObject(), equalTo(Map.of("foo", "bar1")));
+    }
 }

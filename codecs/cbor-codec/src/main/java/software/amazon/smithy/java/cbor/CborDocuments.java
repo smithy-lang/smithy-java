@@ -21,12 +21,15 @@ import software.amazon.smithy.utils.SmithyInternalApi;
 public final class CborDocuments {
 
     private static final Schema STRING_MAP_KEY;
+    private static final Schema STRING_MAP_VALUE;
 
     static {
         var tempSchema = Schema.structureBuilder(PreludeSchemas.DOCUMENT.id())
                 .putMember("key", PreludeSchemas.STRING)
+                .putMember("value", PreludeSchemas.DOCUMENT)
                 .build();
         STRING_MAP_KEY = tempSchema.mapKeyMember();
+        STRING_MAP_VALUE = tempSchema.mapValueMember();
     }
 
     private CborDocuments() {}
@@ -90,7 +93,7 @@ public final class CborDocuments {
                 for (var e : stringMap.entrySet()) {
                     mapSerializer.writeEntry(STRING_MAP_KEY, e.getKey(), e.getValue(), (document, ser) -> {
                         if (document == null) {
-                            ser.writeNull(PreludeSchemas.DOCUMENT);
+                            ser.writeNull(STRING_MAP_VALUE);
                         } else {
                             document.serializeContents(ser);
                         }
