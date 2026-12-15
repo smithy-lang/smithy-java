@@ -89,9 +89,9 @@ public class ProtocolTestDocumentTest {
         // This is basically recreating the same document with the same captured schema.
         assertThat(result, equalTo(Document.of(result)));
 
-        // Not equal because the left member has a schema with the same value, but the right has no schema.
-        assertThat(result.getMember("a"), not(equalTo(Document.of("1"))));
-        assertThat(result.getMember("b"), not(equalTo(Document.of("2"))));
+        // Equal because equality ignores schemas: the members have the same type and value.
+        assertThat(result.getMember("a"), equalTo(Document.of("1")));
+        assertThat(result.getMember("b"), equalTo(Document.of("2")));
 
         // Converts to a string map.
         var copy1 = result.asStringMap();

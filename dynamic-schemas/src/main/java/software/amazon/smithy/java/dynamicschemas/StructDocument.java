@@ -296,6 +296,16 @@ public final class StructDocument implements Document, SerializableStruct {
     }
 
     @Override
+    public boolean equals(Object o) {
+        return Document.equals(this, o);
+    }
+
+    @Override
+    public int hashCode() {
+        return Document.hashCode(this);
+    }
+
+    @Override
     public ShapeType type() {
         return schema.type();
     }

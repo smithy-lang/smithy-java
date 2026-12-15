@@ -452,4 +452,90 @@ public class CborDocumentTest {
     public void failsToParseRelativeDiscriminatorWithNoDefaultNamespace() {
         toCbor("{\"__type\":\"Foo\"}").readDocument();
     }
+
+    private static Document jsonDocument(String json) {
+        try (var codec = JsonCodec.builder().build()) {
+            return codec.createDeserializer(json.getBytes(StandardCharsets.UTF_8)).readDocument();
+        }
+    }
+
+    private static void assertSymmetricEquality(Document a, Document b, boolean expected) {
+        assertThat(a.equals(b), is(expected));
+        assertThat(b.equals(a), is(expected));
+        assertThat(Document.equals(a, b), is(expected));
+        assertThat(Document.equals(b, a), is(expected));
+        if (expected) {
+            assertThat(a.hashCode(), is(b.hashCode()));
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("equalitySource")
+    public void codecDocumentsEqualTheirCoreForm(String json) {
+        for (var document : List.of(jsonDocument(json), toCbor(json).readDocument())) {
+            // Serializing a codec document into a document parser gives the core form of the same value.
+            var core = Document.of(document::serializeContents);
+
+            assertSymmetricEquality(document, core, true);
+        }
+    }
+
+    public static List<Arguments> equalitySource() {
+        return List.of(
+                Arguments.of("true"),
+                Arguments.of("1"),
+                Arguments.of("-1"),
+                Arguments.of("9223372036854775807"),
+                Arguments.of("1.5"),
+                Arguments.of("\"hello\""),
+                Arguments.of("[]"),
+                Arguments.of("{}"),
+                Arguments.of("[1,\"a\",true,null,1.5]"),
+                Arguments.of("{\"a\":1,\"b\":[1,true,-20,\"hello\"]}"),
+                Arguments.of("{\"a\":{\"b\":{\"c\":[{\"d\":\"e\"}]}}}"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("crossCodecEqualitySource")
+    public void jsonAndCborDocumentsAreEqual(String json) {
+        assertSymmetricEquality(jsonDocument(json), toCbor(json).readDocument(), true);
+    }
+
+    // JSON and CBOR read integers as different number types, so only values without them are equal across codecs.
+    public static List<Arguments> crossCodecEqualitySource() {
+        return List.of(
+                Arguments.of("true"),
+                Arguments.of("\"hello\""),
+                Arguments.of("[]"),
+                Arguments.of("{}"),
+                Arguments.of("[\"a\",true,null]"),
+                Arguments.of("{\"a\":\"b\",\"c\":[true,\"d\"]}"),
+                Arguments.of("{\"a\":{\"b\":{\"c\":[{\"d\":\"e\"}]}}}"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("inequalitySource")
+    public void codecDocumentsDifferFromOtherDocuments(String left, String right) {
+        for (var document : List.of(jsonDocument(left), toCbor(left).readDocument())) {
+            for (var other : List.of(jsonDocument(right), toCbor(right).readDocument())) {
+                assertSymmetricEquality(document, other, false);
+                assertSymmetricEquality(document, Document.of(other::serializeContents), false);
+            }
+        }
+    }
+
+    public static List<Arguments> inequalitySource() {
+        return List.of(
+                Arguments.of("true", "false"),
+                Arguments.of("1", "2"),
+                Arguments.of("1", "\"1\""),
+                Arguments.of("\"a\"", "\"b\""),
+                Arguments.of("[]", "{}"),
+                Arguments.of("[1,2]", "[2,1]"),
+                Arguments.of("[1]", "[1,1]"),
+                Arguments.of("{\"a\":1}", "{\"b\":1}"),
+                Arguments.of("{\"a\":1}", "{\"a\":2}"),
+                Arguments.of("{\"a\":1}", "{\"a\":1,\"b\":2}"),
+                Arguments.of("{\"a\":{\"b\":[1]}}", "{\"a\":{\"b\":[2]}}"));
+    }
 }

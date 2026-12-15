@@ -7,6 +7,7 @@ package software.amazon.smithy.java.core.serde.document;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.Objects;
 import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SchemaUtils;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
@@ -18,6 +19,68 @@ import software.amazon.smithy.utils.SmithyInternalApi;
 public final class DocumentUtils {
 
     private DocumentUtils() {}
+
+    static boolean isStream(Document document) {
+        return document instanceof DataStreamDocument || document instanceof EventStreamDocument;
+    }
+
+    // Stream documents can't be compared by content without consuming the stream, so compare the streams by identity.
+    static boolean streamEquals(Document left, Document right) {
+        if (left instanceof DataStreamDocument l && right instanceof DataStreamDocument r) {
+            return l.dataStream() == r.dataStream();
+        } else if (left instanceof EventStreamDocument l && right instanceof EventStreamDocument r) {
+            return l.eventStream() == r.eventStream();
+        }
+        return false;
+    }
+
+    static int hashCode(Document document) {
+        if (document == null) {
+            return 0;
+        } else if (document instanceof DataStreamDocument d) {
+            return System.identityHashCode(d.dataStream());
+        } else if (document instanceof EventStreamDocument d) {
+            return System.identityHashCode(d.eventStream());
+        }
+        return switch (document.type()) {
+            case BLOB -> document.asBlob().hashCode();
+            case BOOLEAN -> Boolean.hashCode(document.asBoolean());
+            case STRING, ENUM -> document.asString().hashCode();
+            case TIMESTAMP -> document.asTimestamp().hashCode();
+            case BYTE -> document.asByte();
+            case SHORT -> document.asShort();
+            case INTEGER, INT_ENUM -> document.asInteger();
+            case LONG -> Long.hashCode(document.asLong());
+            case FLOAT -> {
+                // 0.0f and -0.0f are equal, so they need the same hash code.
+                float value = document.asFloat();
+                yield value == 0 ? 0 : Float.hashCode(value);
+            }
+            case DOUBLE -> {
+                double value = document.asDouble();
+                yield value == 0 ? 0 : Double.hashCode(value);
+            }
+            case BIG_INTEGER -> document.asBigInteger().hashCode();
+            case BIG_DECIMAL -> document.asBigDecimal().stripTrailingZeros().hashCode();
+            case LIST, SET -> {
+                int result = 1;
+                for (var element : document.asList()) {
+                    result = 31 * result + hashCode(element);
+                }
+                yield result;
+            }
+            case MAP, STRUCTURE, UNION -> {
+                // Member order doesn't affect equality, so it can't affect the hash code.
+                int result = 0;
+                for (var entry : document.asStringMap().entrySet()) {
+                    result += entry.getKey().hashCode() ^ hashCode(entry.getValue());
+                }
+                yield result;
+            }
+            case DOCUMENT -> Objects.hashCode(document.asObject());
+            default -> System.identityHashCode(document);
+        };
+    }
 
     public static void serializeNumber(ShapeSerializer serializer, Schema schema, Number value) {
         switch (schema.type()) {
