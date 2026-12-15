@@ -22,11 +22,8 @@
   the faster `SUBSTRING_EQ` and `STRING_EQUALS_REG_CONST` instructions. The
   bytecode for such rules changes, but resolution results do not.
   ([#1496](https://github.com/smithy-lang/smithy-java/pull/1496))
-* Changed the rules engine to stop extracting a substring that a ruleset
-  only tests for presence or compares with string literals; those tests now
-  read the original string directly. `uriEncode` now returns its input
-  unchanged when nothing needs encoding. The bytecode for such rules
-  changes, but resolution results do not.
+* Changed `uriEncode` in the rules engine to return its input unchanged
+  when nothing needs encoding.
   ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 * Changed `aws.parseArn` to cut each ARN field out once instead of
   splitting the resource twice. Results are unchanged.
