@@ -38,6 +38,14 @@
   credentials, including `credential_source = Ec2InstanceMetadata`, must
   now depend on `aws-credentials-imds` directly.
   ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+* Fixed client interceptor error handling to follow the SRA. An error
+  from a hook, identity resolution, endpoint resolution or signing in an
+  attempt now runs `modifyBeforeAttemptCompletion` and `readAfterAttempt`,
+  lets the retry strategy decide whether to retry, and then runs
+  `modifyBeforeCompletion` and `readAfterExecution`. An error before the
+  retry loop now runs `modifyBeforeCompletion` and `readAfterExecution`.
+  Hook errors after a response is received are no longer wrapped in
+  `TransportException`.
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
