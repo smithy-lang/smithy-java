@@ -51,8 +51,10 @@ import software.amazon.smithy.java.core.error.CallException;
 import software.amazon.smithy.java.core.schema.ApiOperation;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.Codec;
+import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.core.serde.document.Document;
+import software.amazon.smithy.java.core.serde.event.EventStream;
 import software.amazon.smithy.java.dynamicclient.DynamicClient;
 import software.amazon.smithy.java.endpoints.Endpoint;
 import software.amazon.smithy.java.endpoints.EndpointAuthScheme;
@@ -1012,6 +1014,196 @@ public class ClientPipelineTest {
         assertThat(steps.get(steps.size() - 1), equalTo("readAfterExecution:null"));
     }
 
+    @Test
+    public void malformedResponsePayloadSurfacesSerializationException() {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var hooks = new ArrayList<String>();
+        var mockQueue = new MockQueue()
+                .enqueue(HttpResponse.create()
+                        .setStatusCode(200)
+                        .setBody(DataStream.ofString("{\"id\":"))
+                        .toUnmodifiable());
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .addPlugin(MockPlugin.builder().addQueue(mockQueue).build())
+                .addInterceptor(recordingInterceptor(hooks))
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(retryingStrategy(1))
+                .build();
+
+        var e = Assertions.assertThrows(RuntimeException.class,
+                () -> client.call("GetSprocket", Document.ofObject(Map.of("id", "1"))));
+
+        // The decode failure isn't wrapped, so callers can tell it from a transport failure.
+        assertThat(e, instanceOf(SerializationException.class));
+        assertThat(hooks,
+                contains(
+                        "readAfterTransmit",
+                        "modifyBeforeAttemptCompletion:SerializationException",
+                        "readAfterAttempt:SerializationException",
+                        "modifyBeforeCompletion:SerializationException",
+                        "readAfterExecution:SerializationException"));
+    }
+
+    @Test
+    public void initialRetryTokenFailureRunsExecutionCompletionHooksOnce() {
+        var steps = new ArrayList<String>();
+        var error = new StepFailure("acquireInitialToken");
+        var mockQueue = okResponses(1);
+        var client = stepClient(MODEL,
+                ShapeId.from("smithy.example#Sprockets"),
+                mockQueue,
+                steps,
+                "none",
+                () -> null,
+                new DelegatingRetryStrategy(retryingStrategy(3)) {
+                    @Override
+                    public AcquireInitialTokenResponse acquireInitialToken(AcquireInitialTokenRequest request) {
+                        throw error;
+                    }
+                });
+
+        var thrown = Assertions.assertThrows(StepFailure.class,
+                () -> client.call("GetSprocket", Document.ofObject(Map.of("id", "1"))));
+
+        Assertions.assertSame(error, thrown);
+        var expected = new ArrayList<>(BEFORE_RETRY_LOOP);
+        expected.add("modifyBeforeCompletion:acquireInitialToken");
+        expected.add("readAfterExecution:acquireInitialToken");
+        assertThat(steps, equalTo(expected));
+        assertThat(mockQueue.remaining(), is(1));
+    }
+
+    private static final Model EVENT_MODEL = Model.assembler()
+            .addUnparsedModel("events.smithy", """
+                    $version: "2"
+                    namespace smithy.example
+
+                    @aws.protocols#restJson1
+                    service EventSprockets {
+                        operations: [PutSprockets]
+                    }
+
+                    @http(method: "POST", uri: "/e")
+                    operation PutSprockets {
+                        input := {
+                            @httpPayload
+                            stream: SprocketEvents
+                        }
+                        output := {
+                            id: String
+                        }
+                    }
+
+                    @streaming
+                    union SprocketEvents {
+                        sprocket: Sprocket
+                    }
+
+                    structure Sprocket {
+                        id: String
+                    }
+                    """)
+            .discoverModels()
+            .assemble()
+            .unwrap();
+
+    private static DynamicClient eventStepClient(
+            MockQueue mockQueue,
+            List<String> steps,
+            String failingStep,
+            Supplier<RuntimeException> failure,
+            RetryStrategy retryStrategy
+    ) {
+        return stepClient(EVENT_MODEL,
+                ShapeId.from("smithy.example#EventSprockets"),
+                mockQueue,
+                steps,
+                failingStep,
+                failure,
+                retryStrategy);
+    }
+
+    private static Document eventStreamInput(DynamicClient client) {
+        var member = client.getOperation("PutSprockets").inputSchema().member("stream");
+        return Document.of(Map.of("stream", Document.of(member, EventStream.newWriter())));
+    }
+
+    @Test
+    public void eventStreamAttemptErrorsAreNotRetriedOnceTheWriterIsActivated() {
+        var steps = new ArrayList<String>();
+        var refreshErrors = new ArrayList<Throwable>();
+        var error = new RetrySafeStepFailure("readAfterSigning");
+        var mockQueue = okResponses(1);
+        var client = eventStepClient(mockQueue,
+                steps,
+                "readAfterSigning",
+                () -> error,
+                recordingRefreshes(retryingStrategy(3), refreshErrors));
+
+        var thrown = Assertions.assertThrows(RetrySafeStepFailure.class,
+                () -> client.call("PutSprockets", eventStreamInput(client)));
+
+        Assertions.assertSame(error, thrown);
+        assertThat(refreshErrors, Matchers.empty());
+        assertThat(Collections.frequency(steps, "readBeforeAttempt"), is(1));
+        assertThat(mockQueue.remaining(), is(1));
+        assertThat(steps.subList(steps.size() - 4, steps.size()),
+                contains(
+                        "modifyBeforeAttemptCompletion:readAfterSigning",
+                        "readAfterAttempt:readAfterSigning",
+                        "modifyBeforeCompletion:readAfterSigning",
+                        "readAfterExecution:readAfterSigning"));
+    }
+
+    @Test
+    public void eventStreamTransportFailuresAreNotRetriedOnceTheWriterIsActivated() {
+        var steps = new ArrayList<String>();
+        var refreshErrors = new ArrayList<Throwable>();
+        var mockQueue = new MockQueue()
+                .enqueueError(new ConnectException("connection refused"))
+                .enqueue(HttpResponse.create()
+                        .setStatusCode(200)
+                        .setBody(DataStream.ofString("{\"id\":\"1\"}"))
+                        .toUnmodifiable());
+        var client = eventStepClient(mockQueue,
+                steps,
+                "none",
+                () -> null,
+                recordingRefreshes(retryingStrategy(3), refreshErrors));
+
+        var thrown = Assertions.assertThrows(ConnectTimeoutException.class,
+                () -> client.call("PutSprockets", eventStreamInput(client)));
+
+        assertThat(thrown.getCause(), instanceOf(ConnectException.class));
+        assertThat(refreshErrors, Matchers.empty());
+        assertThat(Collections.frequency(steps, "readBeforeAttempt"), is(1));
+        assertThat(mockQueue.remaining(), is(1));
+    }
+
+    @Test
+    public void eventStreamErrorsBeforeTheWriterIsActivatedAreRetried() {
+        var steps = new ArrayList<String>();
+        var refreshErrors = new ArrayList<Throwable>();
+        var failures = new ArrayList<RuntimeException>(List.of(new RetrySafeStepFailure("sign")));
+        var client = eventStepClient(okResponses(1),
+                steps,
+                "sign",
+                () -> failures.isEmpty() ? null : failures.remove(0),
+                recordingRefreshes(retryingStrategy(3), refreshErrors));
+
+        var response = client.call("PutSprockets", eventStreamInput(client));
+
+        assertThat(response.getMember("id").asString(), equalTo("1"));
+        assertThat(refreshErrors, Matchers.hasSize(1));
+        assertThat(refreshErrors.get(0), instanceOf(RetrySafeStepFailure.class));
+        assertThat(Collections.frequency(steps, "readBeforeAttempt"), is(2));
+        assertThat(steps.get(steps.size() - 1), equalTo("readAfterExecution:null"));
+    }
+
     private static RetryStrategy standardRetryStrategy() {
         return StandardRetryStrategy.builder()
                 .backoffBaseDelay(Duration.ZERO)
@@ -1039,6 +1231,35 @@ public class ClientPipelineTest {
             Supplier<RuntimeException> failure,
             RetryStrategy retryStrategy
     ) {
+        return stepClient(MODEL,
+                ShapeId.from("smithy.example#Sprockets"),
+                okResponses(2),
+                steps,
+                failingStep,
+                failure,
+                retryStrategy);
+    }
+
+    private static MockQueue okResponses(int count) {
+        var mockQueue = new MockQueue();
+        for (var i = 0; i < count; i++) {
+            mockQueue.enqueue(HttpResponse.create()
+                    .setStatusCode(200)
+                    .setBody(DataStream.ofString("{\"id\":\"1\"}"))
+                    .toUnmodifiable());
+        }
+        return mockQueue;
+    }
+
+    private static DynamicClient stepClient(
+            Model model,
+            ShapeId service,
+            MockQueue mockQueue,
+            List<String> steps,
+            String failingStep,
+            Supplier<RuntimeException> failure,
+            RetryStrategy retryStrategy
+    ) {
         Consumer<String> step = name -> {
             steps.add(name);
             if (name.equals(failingStep)) {
@@ -1048,22 +1269,12 @@ public class ClientPipelineTest {
                 }
             }
         };
-        var service = ShapeId.from("smithy.example#Sprockets");
         var schemeId = ShapeId.from("smithy.test#stepAuth");
-        var mockQueue = new MockQueue()
-                .enqueue(HttpResponse.create()
-                        .setStatusCode(200)
-                        .setBody(DataStream.ofString("{\"id\":\"1\"}"))
-                        .toUnmodifiable())
-                .enqueue(HttpResponse.create()
-                        .setStatusCode(200)
-                        .setBody(DataStream.ofString("{\"id\":\"1\"}"))
-                        .toUnmodifiable());
         var staticEndpoint = EndpointResolver.staticEndpoint("https://localhost:8081");
 
         return DynamicClient.builder()
                 .serviceId(service)
-                .model(MODEL)
+                .model(model)
                 .addPlugin(MockPlugin.builder().addQueue(mockQueue).build())
                 .addInterceptor(stepInterceptor(step))
                 .endpointResolver(params -> {

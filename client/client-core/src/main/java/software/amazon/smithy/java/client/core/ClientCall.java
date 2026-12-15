@@ -47,6 +47,8 @@ final class ClientCall<I extends SerializableStruct, O extends SerializableStruc
     final ClientPipeline<?, ?> pipeline;
     RetryToken retryToken;
     int attemptCount = 1;
+    // Set once the input event stream writer starts activation. The writer can't be set up again for a retry.
+    boolean eventStreamActivated;
 
     ClientCall(
             I input,
@@ -121,11 +123,15 @@ final class ClientCall<I extends SerializableStruct, O extends SerializableStruc
     /**
      * Check if a retry is disallowed for this call.
      *
-     * <p>Currently only looks at whether a non-replayable stream is used in the input.
+     * <p>Retries are disallowed when the input uses a non-replayable stream, or once activation of the input event
+     * stream writer has begun. Activation can't be repeated, and the writer may already have queued signed events.
      *
      * @return true if retries are disallowed.
      */
     boolean isRetryDisallowed() {
+        if (eventStreamActivated) {
+            return true;
+        }
         var inputStream = operation.inputStreamMember();
         if (inputStream != null && inputStream.type() != ShapeType.UNION) {
             // Only tell the call that retries are disallowed if the stream is not replayable.
