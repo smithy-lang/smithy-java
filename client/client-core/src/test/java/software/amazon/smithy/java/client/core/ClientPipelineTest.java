@@ -15,12 +15,17 @@ import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.FieldSource;
 import software.amazon.smithy.java.auth.api.SignResult;
 import software.amazon.smithy.java.auth.api.Signer;
 import software.amazon.smithy.java.auth.api.identity.Identity;
@@ -34,6 +39,7 @@ import software.amazon.smithy.java.client.core.auth.scheme.AuthSchemeResolver;
 import software.amazon.smithy.java.client.core.error.ConnectTimeoutException;
 import software.amazon.smithy.java.client.core.error.TransportSocketTimeout;
 import software.amazon.smithy.java.client.core.interceptors.ClientInterceptor;
+import software.amazon.smithy.java.client.core.interceptors.InputHook;
 import software.amazon.smithy.java.client.core.interceptors.OutputHook;
 import software.amazon.smithy.java.client.core.interceptors.RequestHook;
 import software.amazon.smithy.java.client.core.interceptors.ResponseHook;
@@ -63,6 +69,8 @@ import software.amazon.smithy.java.retries.api.RecordSuccessRequest;
 import software.amazon.smithy.java.retries.api.RecordSuccessResponse;
 import software.amazon.smithy.java.retries.api.RefreshRetryTokenRequest;
 import software.amazon.smithy.java.retries.api.RefreshRetryTokenResponse;
+import software.amazon.smithy.java.retries.api.RetryInfo;
+import software.amazon.smithy.java.retries.api.RetrySafety;
 import software.amazon.smithy.java.retries.api.RetryStrategy;
 import software.amazon.smithy.java.retries.api.RetryToken;
 import software.amazon.smithy.java.retries.api.TokenAcquisitionFailedException;
@@ -879,6 +887,339 @@ public class ClientPipelineTest {
 
         assertThat(response.getMember("id").asString(), equalTo("1"));
         assertThat(mockQueue.remaining(), is(0));
+    }
+
+    // Steps before the retry loop, in the order they run.
+    private static final List<String> BEFORE_RETRY_LOOP = List.of(
+            "readBeforeExecution",
+            "modifyBeforeSerialization",
+            "readBeforeSerialization",
+            "readAfterSerialization",
+            "modifyBeforeRetryLoop");
+
+    // Steps in an attempt before deserialization, in the order they run.
+    private static final List<String> ATTEMPT = List.of(
+            "readBeforeAttempt",
+            "modifyBeforeSigning",
+            "readBeforeSigning",
+            "resolveIdentity",
+            "resolveEndpoint",
+            "sign",
+            "readAfterSigning",
+            "modifyBeforeTransmit",
+            "readBeforeTransmit",
+            "readAfterTransmit",
+            "modifyBeforeDeserialization",
+            "readBeforeDeserialization");
+
+    private static final class StepFailure extends RuntimeException {
+        StepFailure(String step) {
+            super(step);
+        }
+    }
+
+    private static final class RetrySafeStepFailure extends RuntimeException implements RetryInfo {
+        RetrySafeStepFailure(String step) {
+            super(step);
+        }
+
+        @Override
+        public RetrySafety isRetrySafe() {
+            return RetrySafety.YES;
+        }
+
+        @Override
+        public boolean isThrottle() {
+            return false;
+        }
+
+        @Override
+        public Duration retryAfter() {
+            return null;
+        }
+    }
+
+    @ParameterizedTest
+    @FieldSource("BEFORE_RETRY_LOOP")
+    public void errorsBeforeTheRetryLoopRunExecutionCompletionHooks(String failingStep) {
+        var steps = new ArrayList<String>();
+        var error = new StepFailure(failingStep);
+        var client = stepClient(steps, failingStep, () -> error, retryingStrategy(3));
+
+        var thrown = Assertions.assertThrows(StepFailure.class,
+                () -> client.call("GetSprocket", Document.ofObject(Map.of("id", "1"))));
+
+        Assertions.assertSame(error, thrown);
+        var expected = new ArrayList<>(BEFORE_RETRY_LOOP.subList(0, BEFORE_RETRY_LOOP.indexOf(failingStep) + 1));
+        expected.add("modifyBeforeCompletion:" + failingStep);
+        expected.add("readAfterExecution:" + failingStep);
+        assertThat(steps, equalTo(expected));
+    }
+
+    @ParameterizedTest
+    @FieldSource("ATTEMPT")
+    public void errorsInAnAttemptRunAttemptAndExecutionCompletionHooks(String failingStep) {
+        var steps = new ArrayList<String>();
+        var error = new StepFailure(failingStep);
+        var client = stepClient(steps, failingStep, () -> error, retryingStrategy(1));
+
+        var thrown = Assertions.assertThrows(StepFailure.class,
+                () -> client.call("GetSprocket", Document.ofObject(Map.of("id", "1"))));
+
+        Assertions.assertSame(error, thrown);
+        var expected = new ArrayList<>(BEFORE_RETRY_LOOP);
+        expected.addAll(ATTEMPT.subList(0, ATTEMPT.indexOf(failingStep) + 1));
+        expected.add("modifyBeforeAttemptCompletion:" + failingStep);
+        expected.add("readAfterAttempt:" + failingStep);
+        expected.add("modifyBeforeCompletion:" + failingStep);
+        expected.add("readAfterExecution:" + failingStep);
+        assertThat(steps, equalTo(expected));
+    }
+
+    @Test
+    public void attemptErrorsAreNotRetriedWhenTheStrategySaysTheyAreNotRetrySafe() {
+        var steps = new ArrayList<String>();
+        var refreshErrors = new ArrayList<Throwable>();
+        var client = stepClient(steps,
+                "readBeforeTransmit",
+                () -> new StepFailure("readBeforeTransmit"),
+                recordingRefreshes(standardRetryStrategy(), refreshErrors));
+
+        Assertions.assertThrows(StepFailure.class,
+                () -> client.call("GetSprocket", Document.ofObject(Map.of("id", "1"))));
+
+        assertThat(refreshErrors, Matchers.hasSize(1));
+        assertThat(refreshErrors.get(0), instanceOf(StepFailure.class));
+        assertThat(Collections.frequency(steps, "readBeforeAttempt"), is(1));
+    }
+
+    @Test
+    public void attemptErrorsAreRetriedWhenTheStrategySaysTheyAreRetrySafe() {
+        var steps = new ArrayList<String>();
+        var refreshErrors = new ArrayList<Throwable>();
+        var failures = new ArrayList<RuntimeException>(List.of(new RetrySafeStepFailure("readBeforeTransmit")));
+        var client = stepClient(steps,
+                "readBeforeTransmit",
+                () -> failures.isEmpty() ? null : failures.remove(0),
+                recordingRefreshes(standardRetryStrategy(), refreshErrors));
+
+        var response = client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        assertThat(response.getMember("id").asString(), equalTo("1"));
+        assertThat(refreshErrors, Matchers.hasSize(1));
+        assertThat(refreshErrors.get(0), instanceOf(RetrySafeStepFailure.class));
+        assertThat(Collections.frequency(steps, "readBeforeAttempt"), is(2));
+        assertThat(steps.get(steps.size() - 1), equalTo("readAfterExecution:null"));
+    }
+
+    private static RetryStrategy standardRetryStrategy() {
+        return StandardRetryStrategy.builder()
+                .backoffBaseDelay(Duration.ZERO)
+                .backoffMaxBackoff(Duration.ZERO)
+                .build();
+    }
+
+    private static RetryStrategy recordingRefreshes(RetryStrategy delegate, List<Throwable> refreshErrors) {
+        return new DelegatingRetryStrategy(delegate) {
+            @Override
+            public RefreshRetryTokenResponse refreshRetryToken(RefreshRetryTokenRequest request) {
+                refreshErrors.add(request.failure());
+                return super.refreshRetryToken(request);
+            }
+        };
+    }
+
+    /**
+     * Creates a client that records each step it runs in {@code steps}. When {@code failingStep} runs, it throws
+     * the error from {@code failure}, if any.
+     */
+    private static DynamicClient stepClient(
+            List<String> steps,
+            String failingStep,
+            Supplier<RuntimeException> failure,
+            RetryStrategy retryStrategy
+    ) {
+        Consumer<String> step = name -> {
+            steps.add(name);
+            if (name.equals(failingStep)) {
+                var error = failure.get();
+                if (error != null) {
+                    throw error;
+                }
+            }
+        };
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var schemeId = ShapeId.from("smithy.test#stepAuth");
+        var mockQueue = new MockQueue()
+                .enqueue(HttpResponse.create()
+                        .setStatusCode(200)
+                        .setBody(DataStream.ofString("{\"id\":\"1\"}"))
+                        .toUnmodifiable())
+                .enqueue(HttpResponse.create()
+                        .setStatusCode(200)
+                        .setBody(DataStream.ofString("{\"id\":\"1\"}"))
+                        .toUnmodifiable());
+        var staticEndpoint = EndpointResolver.staticEndpoint("https://localhost:8081");
+
+        return DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .addPlugin(MockPlugin.builder().addQueue(mockQueue).build())
+                .addInterceptor(stepInterceptor(step))
+                .endpointResolver(params -> {
+                    step.accept("resolveEndpoint");
+                    return staticEndpoint.resolveEndpoint(params);
+                })
+                .authSchemeResolver(params -> List.of(new AuthSchemeOption(schemeId)))
+                .putSupportedAuthSchemes(new AuthScheme<HttpRequest, Identity>() {
+                    @Override
+                    public ShapeId schemeId() {
+                        return schemeId;
+                    }
+
+                    @Override
+                    public Class<HttpRequest> requestClass() {
+                        return HttpRequest.class;
+                    }
+
+                    @Override
+                    public Class<Identity> identityClass() {
+                        return Identity.class;
+                    }
+
+                    @Override
+                    public Signer<HttpRequest, Identity> signer() {
+                        return (request, identity, properties) -> {
+                            step.accept("sign");
+                            return new SignResult<>(request);
+                        };
+                    }
+                })
+                .addIdentityResolver(new IdentityResolver<>() {
+                    @Override
+                    public IdentityResult<Identity> resolveIdentity(Context requestProperties) {
+                        step.accept("resolveIdentity");
+                        return IdentityResult.of(new Identity() {});
+                    }
+
+                    @Override
+                    public Class<Identity> identityType() {
+                        return Identity.class;
+                    }
+                })
+                .retryStrategy(retryStrategy)
+                .build();
+    }
+
+    private static ClientInterceptor stepInterceptor(Consumer<String> step) {
+        return new ClientInterceptor() {
+            private static String name(RuntimeException e) {
+                return e == null ? "null" : e.getMessage();
+            }
+
+            @Override
+            public void readBeforeExecution(InputHook<?, ?> hook) {
+                step.accept("readBeforeExecution");
+            }
+
+            @Override
+            public <I extends SerializableStruct> I modifyBeforeSerialization(InputHook<I, ?> hook) {
+                step.accept("modifyBeforeSerialization");
+                return hook.input();
+            }
+
+            @Override
+            public void readBeforeSerialization(InputHook<?, ?> hook) {
+                step.accept("readBeforeSerialization");
+            }
+
+            @Override
+            public void readAfterSerialization(RequestHook<?, ?, ?> hook) {
+                step.accept("readAfterSerialization");
+            }
+
+            @Override
+            public <RequestT> RequestT modifyBeforeRetryLoop(RequestHook<?, ?, RequestT> hook) {
+                step.accept("modifyBeforeRetryLoop");
+                return hook.request();
+            }
+
+            @Override
+            public void readBeforeAttempt(RequestHook<?, ?, ?> hook) {
+                step.accept("readBeforeAttempt");
+            }
+
+            @Override
+            public <RequestT> RequestT modifyBeforeSigning(RequestHook<?, ?, RequestT> hook) {
+                step.accept("modifyBeforeSigning");
+                return hook.request();
+            }
+
+            @Override
+            public void readBeforeSigning(RequestHook<?, ?, ?> hook) {
+                step.accept("readBeforeSigning");
+            }
+
+            @Override
+            public void readAfterSigning(RequestHook<?, ?, ?> hook) {
+                step.accept("readAfterSigning");
+            }
+
+            @Override
+            public <RequestT> RequestT modifyBeforeTransmit(RequestHook<?, ?, RequestT> hook) {
+                step.accept("modifyBeforeTransmit");
+                return hook.request();
+            }
+
+            @Override
+            public void readBeforeTransmit(RequestHook<?, ?, ?> hook) {
+                step.accept("readBeforeTransmit");
+            }
+
+            @Override
+            public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                step.accept("readAfterTransmit");
+            }
+
+            @Override
+            public <ResponseT> ResponseT modifyBeforeDeserialization(ResponseHook<?, ?, ?, ResponseT> hook) {
+                step.accept("modifyBeforeDeserialization");
+                return hook.response();
+            }
+
+            @Override
+            public void readBeforeDeserialization(ResponseHook<?, ?, ?, ?> hook) {
+                step.accept("readBeforeDeserialization");
+            }
+
+            @Override
+            public <O extends SerializableStruct> O modifyBeforeAttemptCompletion(
+                    OutputHook<?, O, ?, ?> hook,
+                    RuntimeException error
+            ) {
+                step.accept("modifyBeforeAttemptCompletion:" + name(error));
+                return hook.forward(error);
+            }
+
+            @Override
+            public void readAfterAttempt(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                step.accept("readAfterAttempt:" + name(error));
+            }
+
+            @Override
+            public <O extends SerializableStruct> O modifyBeforeCompletion(
+                    OutputHook<?, O, ?, ?> hook,
+                    RuntimeException error
+            ) {
+                step.accept("modifyBeforeCompletion:" + name(error));
+                return hook.forward(error);
+            }
+
+            @Override
+            public void readAfterExecution(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                step.accept("readAfterExecution:" + name(error));
+            }
+        };
     }
 
     private static ClientInterceptor recordingInterceptor(List<String> hooks) {
