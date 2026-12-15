@@ -38,6 +38,10 @@
   credentials, including `credential_source = Ec2InstanceMetadata`, must
   now depend on `aws-credentials-imds` directly.
   ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+* Fixed a `NullPointerException` when serializing a document read from
+  CBOR that has a null map value. The MCP server hit this for any tool
+  whose RpcV2 CBOR output had a null inside a document member.
+  ([#1503](https://github.com/smithy-lang/smithy-java/pull/1503))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
