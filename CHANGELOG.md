@@ -66,6 +66,7 @@
   retry loop now runs `modifyBeforeCompletion` and `readAfterExecution`.
   Hook errors after a response is received are no longer wrapped in
   `TransportException`.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
