@@ -45,12 +45,15 @@ final class RulesEvaluator implements ConditionEvaluator {
     Context context;
     // Hot slot for CompiledNode.BuildUriTemplate, keyed on the values rather than on an assembled
     // host and path, so a hit skips assembly instead of requiring it first.
-    CompiledNode templateUriNode;
+    Object templateUriNode;
     String[] templateUriValues;
     SmithyUri templateUri;
-    final IntFunction<char[]> templateUriBufferProvider = this::getCharBuffer;
+    final IntFunction<char[]> templateUriBufferProvider = new CharBufferProvider(this);
+
     int templateUriCacheMisses;
     int templateUriCacheSkip;
+    // The last value at each host placeholder position that passed CompiledNode.BuildUriTemplate's check.
+    final Object[] checkedHostValues = new Object[8];
     // Hot-slot cache for BUILD_URI
     String cachedUriHost;
     String cachedUriPath;
@@ -109,21 +112,52 @@ final class RulesEvaluator implements ConditionEvaluator {
     }
 
     /**
-     * Walks the BDD from the root to a result. Trivial conditions are tested straight from the packed node
-     * (see {@link RulesProgram#evalNodes}); the rest run their compiled node.
+     * Walks the BDD from the root to a result by following {@link BddLink}s, which the program creates the
+     * first time each edge is taken. Trivial conditions are tested straight from the packed node test (see
+     * {@link RulesProgram#conditionTests}); the rest run the compiled condition the link holds.
      */
     Endpoint evaluateBdd() {
-        int ref = program.getBddRootRef();
-        int[] nodes = program.evalNodes;
+        RulesProgram program = this.program;
+        BddLink link = program.rootLink();
         Object[] regs = this.registers;
+        int packed;
 
-        while (Bdd.isNodeReference(ref)) {
-            int base = (ref > 0 ? ref - 1 : -ref - 1) * 3;
-            // The complement bit of the reference flips the condition's result to pick high or low.
-            ref = test(nodes[base], regs) ^ (ref < 0) ? nodes[base + 1] : nodes[base + 2];
+        while ((packed = link.packed) != BddLink.TERMINAL) {
+            if (test(packed, link, regs)) {
+                BddLink next = link.high;
+                link = next != null ? next : program.follow(link, true);
+            } else {
+                BddLink next = link.low;
+                link = next != null ? next : program.follow(link, false);
+            }
         }
 
-        return Bdd.isTerminal(ref) ? null : resolveResult(ref - Bdd.RESULT_OFFSET);
+        return resolveResult(link.result);
+    }
+
+    /** Evaluates the packed test of a link, running its compiled condition when the test is not inline. */
+    private boolean test(int packed, BddLink link, Object[] regs) {
+        int operand = packed >>> RulesProgram.TEST_BITS;
+        return switch (packed & RulesProgram.TEST_MASK) {
+            case RulesProgram.TEST_IS_SET -> regs[operand] != null;
+            case RulesProgram.TEST_IS_TRUE -> regs[operand] == Boolean.TRUE;
+            case RulesProgram.TEST_IS_FALSE -> regs[operand] == Boolean.FALSE;
+            case RulesProgram.TEST_NOT_SET -> regs[operand] == null;
+            case RulesProgram.TEST_STRING_EQ ->
+                program.stringTestValues[operand].equals(regs[program.stringTestRegisters[operand]]);
+            case RulesProgram.TEST_SUBSTRING -> link.substring.test(regs);
+            case RulesProgram.TEST_NOT_SUBSTRING -> !link.substring.test(regs);
+            default -> testCondition(link.condition);
+        };
+    }
+
+    private boolean testCondition(CompiledNode condition) {
+        stackPosition = 0;
+        try {
+            return condition.test(this);
+        } catch (ArrayIndexOutOfBoundsException | ClassCastException | NullPointerException e) {
+            throw new RulesEvaluationError("Rules evaluation error: " + e.getMessage(), -1);
+        }
     }
 
     /**
@@ -140,15 +174,16 @@ final class RulesEvaluator implements ConditionEvaluator {
         }
 
         int ref = program.getBddRootRef();
-        int[] nodes = program.evalNodes;
-        int[] conditions = program.getBddNodes();
+        int[] nodes = program.getBddNodes();
+        int[] tests = program.conditionTests;
         Object[] regs = this.registers;
 
-        while (Bdd.isNodeReference(ref)) {
+        while (isNodeReference(ref)) {
             int base = (ref > 0 ? ref - 1 : -ref - 1) * 3;
-            boolean result = test(nodes[base], regs);
+            int condition = nodes[base];
+            boolean result = test(tests[condition], regs);
             boolean branch = result ^ (ref < 0);
-            trace.node(ref, conditions[base], result, branch);
+            trace.node(ref, condition, result, branch);
             ref = branch ? nodes[base + 1] : nodes[base + 2];
         }
 
@@ -163,6 +198,11 @@ final class RulesEvaluator implements ConditionEvaluator {
         return endpoint;
     }
 
+    // Bdd.isNodeReference as one unsigned compare: a node is 1 < |ref| < RESULT_OFFSET.
+    private static boolean isNodeReference(int ref) {
+        return Integer.compareUnsigned(Math.abs(ref) - 2, Bdd.RESULT_OFFSET - 2) < 0;
+    }
+
     /** Evaluates one packed node test. */
     private boolean test(int packed, Object[] regs) {
         int operand = packed >>> RulesProgram.TEST_BITS;
@@ -173,6 +213,7 @@ final class RulesEvaluator implements ConditionEvaluator {
             case RulesProgram.TEST_NOT_SET -> regs[operand] == null;
             case RulesProgram.TEST_STRING_EQ ->
                 program.stringTestValues[operand].equals(regs[program.stringTestRegisters[operand]]);
+            // Substring tests run their compiled condition here, which is the same test.
             default -> test(operand);
         };
     }
@@ -196,6 +237,20 @@ final class RulesEvaluator implements ConditionEvaluator {
         }
         charBuffer = new char[Math.max(requiredSize, charBuffer.length * 2)];
         return charBuffer;
+    }
+
+    /** A named class rather than a method reference, which would bootstrap a lambda on first resolution. */
+    private static final class CharBufferProvider implements IntFunction<char[]> {
+        private final RulesEvaluator evaluator;
+
+        CharBufferProvider(RulesEvaluator evaluator) {
+            this.evaluator = evaluator;
+        }
+
+        @Override
+        public char[] apply(int requiredSize) {
+            return evaluator.getCharBuffer(requiredSize);
+        }
     }
 
     /**

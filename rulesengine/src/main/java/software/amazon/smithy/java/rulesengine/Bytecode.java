@@ -8,6 +8,7 @@ package software.amazon.smithy.java.rulesengine;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.function.IntFunction;
 
 /**
  * Compiled bytecode representation of endpoint rules.
@@ -157,8 +158,8 @@ public final class Bytecode extends RulesProgram {
     static final byte CONST_MAP = 5;
 
     // Conditions at most this long are decoded up front, so the evaluator can test the trivial ones inline.
-    // The longest trivial condition, STRING_EQUALS_REG_CONST then RETURN_VALUE, is 5 bytes.
-    private static final int SMALL_CONDITION_BYTES = 8;
+    // The longest trivial condition, a negated substring test (SUBSTRING_EQ, NOT, RETURN_VALUE), is 9 bytes.
+    private static final int SMALL_CONDITION_BYTES = 12;
 
     private final short version;
     private final byte[] bytecode;
@@ -204,13 +205,38 @@ public final class Bytecode extends RulesProgram {
                 bddRootRef,
                 conditionOffsets.length,
                 resultOffsets.length,
-                i -> decodeSmallCondition(bytecode, conditionOffsets, i, constantPool, functions));
+                new SmallConditionDecoder(bytecode, conditionOffsets, constantPool, functions));
         this.bytecode = Objects.requireNonNull(bytecode);
         this.conditionOffsets = conditionOffsets;
         this.resultOffsets = Objects.requireNonNull(resultOffsets);
         this.constantPool = Objects.requireNonNull(constantPool);
         this.functions = functions;
         this.version = version;
+    }
+
+    /** A named class rather than a lambda, which would bootstrap on the first program load. */
+    private static final class SmallConditionDecoder implements IntFunction<Expr> {
+        private final byte[] bytecode;
+        private final int[] conditionOffsets;
+        private final Object[] constantPool;
+        private final RulesFunction[] functions;
+
+        SmallConditionDecoder(
+                byte[] bytecode,
+                int[] conditionOffsets,
+                Object[] constantPool,
+                RulesFunction[] functions
+        ) {
+            this.bytecode = bytecode;
+            this.conditionOffsets = conditionOffsets;
+            this.constantPool = constantPool;
+            this.functions = functions;
+        }
+
+        @Override
+        public Expr apply(int i) {
+            return decodeSmallCondition(bytecode, conditionOffsets, i, constantPool, functions);
+        }
     }
 
     private static Expr decodeSmallCondition(
@@ -227,6 +253,11 @@ public final class Bytecode extends RulesProgram {
     @Override
     CompiledNode compileCondition(int conditionIndex) {
         return compile(conditionOffsets[conditionIndex]);
+    }
+
+    @Override
+    Expr substringCondition(int conditionIndex) {
+        return decodeSmallCondition(bytecode, conditionOffsets, conditionIndex, constantPool, functions);
     }
 
     @Override

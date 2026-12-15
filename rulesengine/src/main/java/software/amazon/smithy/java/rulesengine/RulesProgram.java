@@ -29,13 +29,15 @@ import software.amazon.smithy.rulesengine.logic.bdd.BddNodeConsumer;
  */
 abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
 
-    // Packed BDD node tests. Low 3 bits of evalNodes[3 * n] pick the test, the rest is its operand.
+    // Packed condition tests. Low 3 bits of conditionTests[i] pick the test, the rest is its operand.
     static final int TEST_CONDITION = 0; // operand: condition index; evaluate its compiled node
     static final int TEST_IS_SET = 1; // operand: register
     static final int TEST_IS_TRUE = 2; // operand: register
     static final int TEST_IS_FALSE = 3; // operand: register
     static final int TEST_NOT_SET = 4; // operand: register
     static final int TEST_STRING_EQ = 5; // operand: condition index into stringTestRegisters/stringTestValues
+    static final int TEST_SUBSTRING = 6; // operand: condition index; the link holds its SubstringTest
+    static final int TEST_NOT_SUBSTRING = 7; // operand: as TEST_SUBSTRING, negated
     static final int TEST_BITS = 3;
     static final int TEST_MASK = (1 << TEST_BITS) - 1;
 
@@ -44,18 +46,25 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
     private final int bddRootRef;
 
     /**
-     * The BDD node table as the evaluator walks it: the same high and low references as {@link #bddNodes},
-     * but with each node's condition index replaced by a packed test, so the common trivial conditions are
-     * evaluated from the node itself with no further lookup.
+     * Stand-ins a program's {@code smallConditions} may return for a condition that is a substring test,
+     * without building it: the test itself is built from {@link #substringCondition} when the walk first
+     * reaches the condition.
      */
-    final int[] evalNodes;
+    static final Expr.SubstringEquals SUBSTRING_TEST = new Expr.SubstringEquals(-1, 0, 0, false, "");
+    static final Expr NOT_SUBSTRING_TEST = new Expr.Not(SUBSTRING_TEST);
+
+    /**
+     * Each condition's packed test, so the common trivial conditions are evaluated from the BDD link itself
+     * with no further lookup.
+     */
+    final int[] conditionTests;
     final int[] stringTestRegisters;
     final String[] stringTestValues;
 
     final Object[] registerTemplate;
     final int[] builtinIndices;
     final int[] hardRequiredIndices;
-    final Map<String, Integer> inputRegisterMap;
+    final NameIndex inputRegisterMap;
 
     final PropertyPlan.Interner propertyPlanInterner = new PropertyPlan.Interner();
 
@@ -104,19 +113,11 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         this.compiledConditions = new CompiledNode[conditionCount];
         this.compiledResults = new CompiledNode[resultCount];
 
-        int[] tests = new int[conditionCount];
+        this.conditionTests = new int[conditionCount];
         this.stringTestRegisters = new int[conditionCount];
         this.stringTestValues = new String[conditionCount];
         for (int i = 0; i < conditionCount; i++) {
-            tests[i] = packTest(i, smallConditions.apply(i));
-        }
-        this.evalNodes = bddNodes.clone();
-        for (int base = 0; base < evalNodes.length; base += 3) {
-            // The terminal node carries no condition and is never tested.
-            int condition = bddNodes[base];
-            if (condition >= 0 && condition < conditionCount) {
-                evalNodes[base] = tests[condition];
-            }
+            conditionTests[i] = packTest(i, smallConditions.apply(i));
         }
     }
 
@@ -132,8 +133,21 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
                 stringTestValues[conditionIndex] = s.expected();
                 yield pack(TEST_STRING_EQ, conditionIndex);
             }
+            case Expr.SubstringEquals s when SubstringTest.inlinable(s) -> pack(TEST_SUBSTRING, conditionIndex);
+            case Expr.Not(Expr.SubstringEquals s) when SubstringTest.inlinable(s) ->
+                pack(TEST_NOT_SUBSTRING, conditionIndex);
             case null, default -> pack(TEST_CONDITION, conditionIndex);
         };
+    }
+
+    /**
+     * Builds the inline test of a condition packed as {@link #TEST_SUBSTRING} or {@link #TEST_NOT_SUBSTRING}.
+     * The negation is in the packed test, not the result.
+     */
+    private SubstringTest substringTest(int conditionIndex) {
+        Expr condition = substringCondition(conditionIndex);
+        var test = condition instanceof Expr.Not(Expr.SubstringEquals s) ? s : (Expr.SubstringEquals) condition;
+        return new SubstringTest(test.register(), test.start(), test.end(), test.reverse(), test.expected());
     }
 
     private static int pack(int test, int operand) {
@@ -148,6 +162,15 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
      * @throws RulesEvaluationError if the condition cannot be compiled.
      */
     abstract CompiledNode compileCondition(int conditionIndex);
+
+    /**
+     * Gets the expression of a condition packed as a substring test: a {@link Expr.SubstringEquals}, or the
+     * negation of one.
+     *
+     * @param conditionIndex the condition index.
+     * @return the expression.
+     */
+    abstract Expr substringCondition(int conditionIndex);
 
     /**
      * Builds the evaluation tree for a result.
@@ -167,6 +190,62 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
     final CompiledNode conditionNode(int conditionIndex) {
         CompiledNode node = compiledConditions[conditionIndex];
         return node != null ? node : (compiledConditions[conditionIndex] = compileCondition(conditionIndex));
+    }
+
+    // The BDD as linked objects for the walk, created as edges are first followed: two links per node (plain
+    // and complemented) and one per result, plus one for no match. Written without locking: a racing thread
+    // may create a duplicate link, which is equal to the one it replaces, and links publish safely through
+    // their final fields.
+    private BddLink[] nodeLinks;
+    private BddLink[] resultLinks;
+    private BddLink rootLink;
+
+    final BddLink rootLink() {
+        BddLink root = rootLink;
+        return root != null ? root : (rootLink = link(bddRootRef));
+    }
+
+    /** Creates the link an edge of {@code from} leads to and remembers it on {@code from}. */
+    final BddLink follow(BddLink from, boolean high) {
+        if (high) {
+            return from.high = link(from.highRef);
+        }
+        return from.low = link(from.lowRef);
+    }
+
+    private BddLink link(int ref) {
+        if (Bdd.isNodeReference(ref)) {
+            BddLink[] links = nodeLinks;
+            if (links == null) {
+                links = nodeLinks = new BddLink[bddNodes.length / 3 * 2];
+            }
+            int node = ref > 0 ? ref - 1 : -ref - 1;
+            int slot = node * 2 + (ref < 0 ? 1 : 0);
+            BddLink link = links[slot];
+            if (link == null) {
+                int base = node * 3;
+                int conditionIndex = bddNodes[base];
+                int packed = conditionTests[conditionIndex];
+                int kind = packed & TEST_MASK;
+                CompiledNode condition = kind == TEST_CONDITION ? conditionNode(conditionIndex) : null;
+                SubstringTest substring = kind == TEST_SUBSTRING || kind == TEST_NOT_SUBSTRING
+                        ? substringTest(conditionIndex)
+                        : null;
+                int high = bddNodes[base + 1];
+                int low = bddNodes[base + 2];
+                link = links[slot] = ref < 0
+                        ? BddLink.node(packed, condition, substring, low, high)
+                        : BddLink.node(packed, condition, substring, high, low);
+            }
+            return link;
+        }
+        int result = Bdd.isTerminal(ref) ? -1 : ref - Bdd.RESULT_OFFSET;
+        BddLink[] links = resultLinks;
+        if (links == null) {
+            links = resultLinks = new BddLink[compiledResults.length + 1];
+        }
+        BddLink link = links[result + 1];
+        return link != null ? link : (links[result + 1] = BddLink.terminal(result));
     }
 
     /**
@@ -305,7 +384,7 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         return hardRequiredIndices;
     }
 
-    final Map<String, Integer> getInputRegisterMap() {
+    final NameIndex getInputRegisterMap() {
         return inputRegisterMap;
     }
 
@@ -323,14 +402,20 @@ abstract sealed class RulesProgram permits Bytecode, BddTraitProgram {
         return map;
     }
 
-    private static Map<String, Integer> createInputRegisterMap(RegisterDefinition[] definitions) {
-        Map<String, Integer> map = HashMap.newHashMap(definitions.length);
-        for (int i = 0; i < definitions.length; i++) {
-            if (!definitions[i].temp()) {
-                map.put(definitions[i].name(), i);
+    private static NameIndex createInputRegisterMap(RegisterDefinition[] definitions) {
+        int inputs = 0;
+        for (RegisterDefinition definition : definitions) {
+            if (!definition.temp()) {
+                inputs++;
             }
         }
-        return map;
+        NameIndex index = new NameIndex(inputs);
+        for (int i = 0; i < definitions.length; i++) {
+            if (!definitions[i].temp()) {
+                index.putIfAbsent(definitions[i].name(), i);
+            }
+        }
+        return index;
     }
 
     private static Object[] createRegisterTemplate(RegisterDefinition[] definitions) {

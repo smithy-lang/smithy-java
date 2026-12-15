@@ -22,6 +22,29 @@
   the faster `SUBSTRING_EQ` and `STRING_EQUALS_REG_CONST` instructions. The
   bytecode for such rules changes, but resolution results do not.
   ([#1496](https://github.com/smithy-lang/smithy-java/pull/1496))
+* Changed `uriEncode` in the rules engine to return its input unchanged
+  when nothing needs encoding.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
+* Changed `aws.parseArn` to cut each ARN field out once instead of
+  splitting the resource twice. Results are unchanged.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
+* Changed the rules engine to test substring conditions inline in the
+  BDD walk, check host labels and unreserved path values a word at a time,
+  and join a URL template's checked parts directly. Results are unchanged.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
+* Changed the rules engine to walk the BDD through linked node objects,
+  created the first time each edge is followed, instead of indexing into
+  the node table. Resolution is about 5% faster for `endpointBdd` traits
+  and for bytecode; results are unchanged.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
+* Changed the rules engine to avoid lambdas, and to lower expressions with
+  an enum switch instead of a type-pattern switch, on the path of a
+  program's first resolution: each lambda and type-pattern switch
+  generates a class the first time it runs. The first resolution in a
+  fresh JVM is about
+  12% faster from precompiled bytecode and 10% faster from an
+  `endpointBdd` trait.
+  ([#1499](https://github.com/smithy-lang/smithy-java/pull/1499))
 
 * Added named credential sources (`SourceIdentityProvider`),
   `IdentityChain.createForProfile` for selecting a profile explicitly,

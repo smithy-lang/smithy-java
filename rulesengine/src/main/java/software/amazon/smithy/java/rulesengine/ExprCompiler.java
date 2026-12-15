@@ -55,6 +55,9 @@ final class ExprCompiler {
     private final RegisterAllocator registers;
     private final ExpressionVisitor<Expr> visitor = new Visitor();
 
+    /** A {@code substring(source, start, end, reverse)} with literal bounds. */
+    private record SubstringRange(String source, int start, int end, boolean reverse) {}
+
     /**
      * @param bdd the trait to compile.
      * @param functions functions available to the rules, by name.
@@ -63,19 +66,43 @@ final class ExprCompiler {
     ExprCompiler(EndpointBddTrait bdd, Map<String, RulesFunction> functions, Map<String, Context.Key<?>> builtinKeys) {
         this.bdd = bdd;
         this.functions = functions;
-        this.registers = new RegisterAllocator(builtinKeys);
+        // At most one register per parameter and per assigning condition.
+        this.registers = new RegisterAllocator(builtinKeys,
+                bdd.getParameters().toList().size() + bdd.getConditions().size());
         for (var param : bdd.getParameters()) {
             var defaultValue = param.getDefault().map(Value::toObject).orElse(null);
             var builtin = param.getBuiltIn().orElse(null);
             registers.allocate(param.getName().toString(), param.isRequired(), defaultValue, builtin, false);
         }
-        var conditions = bdd.getConditions();
-        for (int i = 0; i < conditions.size(); i++) {
-            var result = conditions.get(i).getResult();
-            if (result.isPresent()) {
-                registers.getOrAllocateRegister(result.get().toString());
+        for (var condition : bdd.getConditions()) {
+            condition.getResult().ifPresent(name -> registers.getOrAllocateRegister(name.toString()));
+        }
+    }
+
+    /** {@code substring(ref, start, end, reverse)} with a non-empty range, or null for anything else. */
+    private static SubstringRange substringOf(Expression expression) {
+        if (expression instanceof Substring substring
+                && substring.getArguments().get(0) instanceof Reference source) {
+            var args = substring.getArguments();
+            int start = intArgument(args.get(1));
+            int end = intArgument(args.get(2));
+            if (start < end) {
+                return new SubstringRange(source.getName().toString(),
+                        start,
+                        end,
+                        args.get(3).toNode().expectBooleanNode().getValue());
             }
         }
+        return null;
+    }
+
+    /** Whether a substring's range can be extracted from its source. */
+    private Expr present(SubstringRange range) {
+        return new Expr.Not(new Expr.SubstringEquals(register(range.source()),
+                range.start(),
+                range.end(),
+                range.reverse(),
+                ""));
     }
 
     RegisterDefinition[] registerDefinitions() {
@@ -98,14 +125,26 @@ final class ExprCompiler {
      */
     Expr condition(int index) {
         Condition condition = bdd.getConditions().get(index);
-        Expr value = compile(condition.getFunction());
         var result = condition.getResult();
+        if (result.isEmpty()) {
+            // A substring condition whose value is discarded only asks whether the range can be extracted.
+            SubstringRange unassigned = substringOf(condition.getFunction());
+            if (unassigned != null) {
+                return present(unassigned);
+            }
+        }
+        Expr value = compile(condition.getFunction());
         return result.isPresent() ? new Expr.SetReg(register(result.get().toString()), value) : value;
     }
 
+    /** A condition shaped like a substring test that does not compile to an inline one. */
+    private static final Expr NOT_INLINE = new Expr.Const(null);
+
     /**
      * Finds the conditions that compile to a single-register test, which a program tests inline, by
-     * matching their shape; nothing is compiled.
+     * matching their shape; nothing is compiled. A substring test is reported as
+     * {@link RulesProgram#SUBSTRING_TEST} or {@link RulesProgram#NOT_SUBSTRING_TEST}, and built from
+     * {@link #condition} only when first reached.
      *
      * @return per condition, the register test it compiles to, or null if it is not one.
      */
@@ -114,11 +153,73 @@ final class ExprCompiler {
         var tests = new Expr[conditions.size()];
         for (int i = 0; i < tests.length; i++) {
             Condition condition = conditions.get(i);
-            if (condition.getResult().isEmpty()) {
-                tests[i] = registerTest(condition.getFunction());
+            Expression fn = condition.getFunction();
+            var result = condition.getResult();
+            if (result.isPresent()) {
+                // An assignment is never a register test.
+                tests[i] = null;
+            } else if (substringOf(fn) != null) {
+                tests[i] = RulesProgram.NOT_SUBSTRING_TEST;
+            } else {
+                Expr kind = substringKind(fn);
+                tests[i] = kind == null ? registerTest(fn) : kind == NOT_INLINE ? null : kind;
             }
         }
         return tests;
+    }
+
+    /**
+     * The kind of substring test a condition's function compiles to, by shape: a literal comparison of
+     * {@code coalesce(substring(ref, ...), "")}. Matches what {@link #substringEquals} builds.
+     *
+     * @return {@link RulesProgram#SUBSTRING_TEST} or {@link RulesProgram#NOT_SUBSTRING_TEST},
+     *     {@link #NOT_INLINE} for a substring comparison that cannot be tested inline, or null if the
+     *     function is not a substring test.
+     */
+    private Expr substringKind(Expression fn) {
+        if (fn instanceof StringEquals eq) {
+            Expression left = eq.getArguments().get(0);
+            Expression right = eq.getArguments().get(1);
+            String rightLiteral = literalString(right);
+            if (rightLiteral != null && left instanceof Coalesce coalesce) {
+                var args = coalesce.getArguments();
+                if (args.size() == 2
+                        && "".equals(literalString(args.get(1)))
+                        && args.get(0) instanceof Substring substring
+                        && substring.getArguments().get(0) instanceof Reference) {
+                    var substringArgs = substring.getArguments();
+                    return SubstringTest.inlinable(rightLiteral,
+                            intArgument(substringArgs.get(1)),
+                            intArgument(substringArgs.get(2)))
+                                    ? RulesProgram.SUBSTRING_TEST
+                                    : NOT_INLINE;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * {@code stringEquals} of {@code coalesce(substring(ref, start, end, reverse), "")} and a literal (a
+     * prefix or suffix test); null for anything else.
+     */
+    private Expr substringEquals(Expression left, Expression right) {
+        String rightLiteral = literalString(right);
+        if (rightLiteral != null && left instanceof Coalesce coalesce) {
+            var args = coalesce.getArguments();
+            if (args.size() == 2
+                    && "".equals(literalString(args.get(1)))
+                    && args.get(0) instanceof Substring substring
+                    && substring.getArguments().get(0) instanceof Reference ref) {
+                var substringArgs = substring.getArguments();
+                return new Expr.SubstringEquals(register(ref),
+                        intArgument(substringArgs.get(1)),
+                        intArgument(substringArgs.get(2)),
+                        substringArgs.get(3).toNode().expectBooleanNode().getValue(),
+                        rightLiteral);
+            }
+        }
+        return null;
     }
 
     /**
@@ -147,9 +248,11 @@ final class ExprCompiler {
 
     /** {@code not(isSet(ref))}. */
     private Expr notSetTest(Expression value) {
-        return value instanceof IsSet isSet && isSet.getArguments().getFirst() instanceof Reference ref
-                ? new Expr.RegNotSet(register(ref))
-                : null;
+        return value instanceof IsSet isSet
+                && isSet.getArguments().getFirst() instanceof Reference ref
+
+                        ? new Expr.RegNotSet(register(ref))
+                        : null;
     }
 
     /** {@code booleanEquals} of a reference and a literal, or {@code coalesce(ref, false) == true}. */
@@ -159,6 +262,7 @@ final class ExprCompiler {
             var args = coalesce.getArguments();
             if (args.size() == 2
                     && args.get(0) instanceof Reference ref
+
                     && args.get(1) instanceof BooleanLiteral fallback
                     && !fallback.value().getValue()) {
                 return new Expr.RegIsTrue(register(ref));
@@ -364,24 +468,10 @@ final class ExprCompiler {
 
         @Override
         public Expr visitStringEquals(Expression left, Expression right) {
-            // stringEquals(coalesce(substring(ref, start, end, reverse), ""), "literal") is a prefix or
-            // suffix test.
-            String rightLiteral = literalString(right);
-            if (rightLiteral != null && left instanceof Coalesce coalesce) {
-                var args = coalesce.getArguments();
-                if (args.size() == 2
-                        && "".equals(literalString(args.get(1)))
-                        && args.get(0) instanceof Substring substring
-                        && substring.getArguments().get(0) instanceof Reference ref) {
-                    var substringArgs = substring.getArguments();
-                    return new Expr.SubstringEquals(register(ref),
-                            intArgument(substringArgs.get(1)),
-                            intArgument(substringArgs.get(2)),
-                            substringArgs.get(3).toNode().expectBooleanNode().getValue(),
-                            rightLiteral);
-                }
+            var test = substringEquals(left, right);
+            if (test == null) {
+                test = stringTest(left, right);
             }
-            var test = stringTest(left, right);
             return test != null ? test : new Expr.StringEquals(compile(left), compile(right));
         }
 
@@ -413,6 +503,7 @@ final class ExprCompiler {
             throw new RulesEvaluationError("ite requires exactly 3 arguments, got " + args.size());
         }
         if (args.get(0) instanceof Reference ref
+
                 && args.get(1) instanceof Literal whenTrue
                 && args.get(2) instanceof Literal whenFalse) {
             return new Expr.SelectBoolReg(register(ref),
@@ -435,6 +526,7 @@ final class ExprCompiler {
                 String delimiter = splitArgs.size() == 3 ? literalString(splitArgs.get(1)) : null;
                 if (delimiter != null
                         && splitArgs.get(0) instanceof Reference ref
+
                         && splitArgs.get(2) instanceof IntegerLiteral limit
                         && intArgument(limit) == 0) {
                     return new Expr.SplitGet(register(ref), delimiter, idx.index());
