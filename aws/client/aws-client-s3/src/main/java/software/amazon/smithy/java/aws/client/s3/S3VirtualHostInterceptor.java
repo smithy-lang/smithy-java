@@ -78,7 +78,8 @@ final class S3VirtualHostInterceptor implements ClientInterceptor {
             rest = "/";
         }
 
-        var modifiable = req.toModifiable();
+        // Copy, so a retry that starts from the same request doesn't strip the bucket twice.
+        var modifiable = req.toModifiableCopy();
         modifiable.setUri(uri.withPath(rest));
         return hook.asRequestType(modifiable);
     }

@@ -78,7 +78,10 @@
   ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 * Fixed retries to start from the request the failed attempt started with.
   Before, a retry reused the request as changed by that attempt's signing
-  and `modifyBeforeTransmit`.
+  and `modifyBeforeTransmit`. `HttpClientProtocol.setServiceEndpoint` and
+  the S3 virtual-host interceptors now copy the request instead of changing
+  it in place, so a retry against an endpoint with a path no longer sends
+  the path twice.
   ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 
 ## 1.9.1 (11/18/2026)

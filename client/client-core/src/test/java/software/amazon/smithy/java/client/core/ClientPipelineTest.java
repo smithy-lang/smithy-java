@@ -10,6 +10,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.sameInstance;
 
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.FieldSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.smithy.java.auth.api.SignResult;
 import software.amazon.smithy.java.auth.api.Signer;
 import software.amazon.smithy.java.auth.api.identity.Identity;
@@ -1363,6 +1365,110 @@ public class ClientPipelineTest {
 
         assertThat(response.getMember("id").asString(), equalTo("1"));
         assertThat(headersAtAttemptStart, contains(List.of(), List.of()));
+    }
+
+    @Test
+    public void retriesSendTheSameUriWhenTheEndpointHasAPath() {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var sentPaths = new ArrayList<String>();
+        var failures = new ArrayList<RuntimeException>(List.of(new RetrySafeStepFailure("readAfterTransmit")));
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .protocol(new RestJsonClientProtocol(service))
+                .addPlugin(MockPlugin.builder().addQueue(okResponses(2)).build())
+                .addInterceptor(new ClientInterceptor() {
+                    @Override
+                    public void readBeforeTransmit(RequestHook<?, ?, ?> hook) {
+                        sentPaths.add(((HttpRequest) hook.request()).uri().getPath());
+                    }
+
+                    @Override
+                    public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                        if (!failures.isEmpty()) {
+                            throw failures.remove(0);
+                        }
+                    }
+                })
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081/prefix"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(retryingStrategy(3))
+                .build();
+
+        client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        assertThat(sentPaths, contains("/prefix/s", "/prefix/s"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"readBeforeSigning", "readAfterSigning", "readBeforeTransmit"})
+    public void attemptCompletionHooksSeeTheLatestRequest(String failingStep) {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var lastSeen = new ArrayList<Object>();
+        var completed = new ArrayList<Object>();
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .addPlugin(MockPlugin.builder().addQueue(okResponses(1)).build())
+                .addInterceptor(new ClientInterceptor() {
+                    @Override
+                    @SuppressWarnings("unchecked")
+                    public <RequestT> RequestT modifyBeforeSigning(RequestHook<?, ?, RequestT> hook) {
+                        return (RequestT) ((HttpRequest) hook.request()).toModifiableCopy()
+                                .addHeader("x-modified", "signing");
+                    }
+
+                    @Override
+                    @SuppressWarnings("unchecked")
+                    public <RequestT> RequestT modifyBeforeTransmit(RequestHook<?, ?, RequestT> hook) {
+                        return (RequestT) ((HttpRequest) hook.request()).toModifiableCopy()
+                                .addHeader("x-modified", "transmit");
+                    }
+
+                    @Override
+                    public void readBeforeSigning(RequestHook<?, ?, ?> hook) {
+                        seen("readBeforeSigning", hook.request());
+                    }
+
+                    @Override
+                    public void readAfterSigning(RequestHook<?, ?, ?> hook) {
+                        seen("readAfterSigning", hook.request());
+                    }
+
+                    @Override
+                    public void readBeforeTransmit(RequestHook<?, ?, ?> hook) {
+                        seen("readBeforeTransmit", hook.request());
+                    }
+
+                    private void seen(String step, Object request) {
+                        lastSeen.add(request);
+                        if (step.equals(failingStep)) {
+                            throw new CallException("failed in " + step);
+                        }
+                    }
+
+                    @Override
+                    public void readAfterAttempt(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                        completed.add(hook.request());
+                    }
+
+                    @Override
+                    public void readAfterExecution(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                        completed.add(hook.request());
+                    }
+                })
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081/prefix"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(retryingStrategy(1))
+                .build();
+
+        Assertions.assertThrows(CallException.class,
+                () -> client.call("GetSprocket", Document.ofObject(Map.of("id", "1"))));
+
+        var latest = lastSeen.get(lastSeen.size() - 1);
+        assertThat(completed, contains(sameInstance(latest), sameInstance(latest)));
     }
 
     private static RetryStrategy standardRetryStrategy() {

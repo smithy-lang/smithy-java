@@ -71,7 +71,8 @@ public abstract class HttpClientProtocol implements ClientProtocol<HttpRequest, 
     @Override
     public HttpRequest setServiceEndpoint(HttpRequest request, Endpoint endpoint) {
         var merged = request.uri().withEndpoint(endpoint.uri());
-        var modifiableRequest = request.toModifiable();
+        // Copy, so a retry that starts from the same request doesn't merge the endpoint twice.
+        var modifiableRequest = request.toModifiableCopy();
         modifiableRequest.setUri(merged);
 
         // Merge in any HTTP headers found on the endpoint.
