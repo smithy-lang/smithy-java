@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,6 +32,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import software.amazon.smithy.java.core.schema.PreludeSchemas;
+import software.amazon.smithy.java.core.schema.SerializableShape;
 import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.ShapeDeserializer;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
@@ -346,6 +348,150 @@ public class DocumentTest {
     @Test
     public void mapsWithTheSameNullValuedKeysAreEqual() {
         assertThat(Document.equals(mapWithNullValue("a"), mapWithNullValue("a")), is(true));
+    }
+
+    private static Person person() {
+        return Person.builder()
+                .name("Bob")
+                .age(30)
+                .birthday(Instant.EPOCH)
+                .binary(wrap("hi".getBytes(StandardCharsets.UTF_8)))
+                .queryParams(Map.of("a", List.of("b", "c")))
+                .build();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("equalDocumentsProvider")
+    public void equalDocumentsAreSymmetricWithTheSameHashCode(String name, Document a, Document b) {
+        assertThat(a.equals(b), is(true));
+        assertThat(b.equals(a), is(true));
+        assertThat(Document.equals(a, b), is(true));
+        assertThat(Document.equals(b, a), is(true));
+        assertThat(a.hashCode(), is(b.hashCode()));
+        assertThat(Document.hashCode(a), is(a.hashCode()));
+        assertThat(Document.hashCode(b), is(b.hashCode()));
+    }
+
+    static List<Arguments> equalDocumentsProvider() {
+        // Documents made from a shape carry member schemas; documents made from values carry prelude schemas.
+        var typed = Document.of(person());
+        var stream = DataStream.ofString("hello");
+        var events = EventStream.newWriter();
+        return List.of(
+                Arguments.of("string schemas", typed.getMember("name"), Document.of("Bob")),
+                Arguments.of("integer schemas", typed.getMember("age"), Document.of(30)),
+                Arguments.of("timestamp schemas", typed.getMember("birthday"), Document.of(Instant.EPOCH)),
+                Arguments.of(
+                        "blob schemas",
+                        typed.getMember("binary"),
+                        Document.of("hi".getBytes(StandardCharsets.UTF_8))),
+                Arguments.of(
+                        "map of list schemas",
+                        typed.getMember("queryParams"),
+                        Document.ofObject(Map.of("a", List.of("b", "c")))),
+                Arguments.of("lazy structures", typed, Document.of(person())),
+                Arguments.of(
+                        "lazy and parsed structure",
+                        typed,
+                        Document.of(new DocumentParserShape(person()))),
+                Arguments.of("boolean", Document.of(true), Document.of(true)),
+                Arguments.of("byte", Document.of((byte) 1), Document.of((byte) 1)),
+                Arguments.of("short", Document.of((short) 1), Document.of((short) 1)),
+                Arguments.of("long", Document.of(1L), Document.of(1L)),
+                Arguments.of("float", Document.of(1.5f), Document.of(1.5f)),
+                Arguments.of("double", Document.of(1.5), Document.of(1.5)),
+                Arguments.of("float zeros", Document.of(0.0f), Document.of(-0.0f)),
+                Arguments.of("double zeros", Document.of(0.0), Document.of(-0.0)),
+                Arguments.of("big integer", Document.of(BigInteger.TEN), Document.of(new BigInteger("10"))),
+                Arguments.of(
+                        "big decimal scale",
+                        Document.of(new BigDecimal("1.0")),
+                        Document.of(new BigDecimal("1.00"))),
+                Arguments.of(
+                        "list",
+                        Document.of(List.of(Document.of(1), Document.of("a"))),
+                        Document.ofObject(List.of(1, "a"))),
+                Arguments.of("empty list", Document.of(List.of()), Document.ofObject(List.of())),
+                Arguments.of(
+                        "map member order",
+                        Document.ofObject(orderedMap("a", 1, "b", 2)),
+                        Document.ofObject(orderedMap("b", 2, "a", 1))),
+                Arguments.of(
+                        "nested",
+                        Document.ofObject(Map.of("a", List.of(Map.of("b", 1.5, "c", true)))),
+                        Document.ofObject(Map.of("a", List.of(Map.of("b", 1.5, "c", true))))),
+                Arguments.of("data stream", Document.ofObject(stream), Document.ofObject(stream)),
+                Arguments.of("event stream", Document.ofObject(events), Document.ofObject(events)),
+                Arguments.of(
+                        "map with data stream",
+                        Document.ofObject(Map.of("body", stream)),
+                        Document.ofObject(Map.of("body", stream))));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unequalDocumentsProvider")
+    public void unequalDocumentsAreSymmetric(String name, Document a, Document b) {
+        assertThat(a.equals(b), is(false));
+        assertThat(b.equals(a), is(false));
+        assertThat(Document.equals(a, b), is(false));
+        assertThat(Document.equals(b, a), is(false));
+    }
+
+    static List<Arguments> unequalDocumentsProvider() {
+        var typed = Document.of(person());
+        return List.of(
+                Arguments.of("string values", typed.getMember("name"), Document.of("Alice")),
+                Arguments.of("integer values", typed.getMember("age"), Document.of(31)),
+                Arguments.of("integer and long", Document.of(1), Document.of(1L)),
+                Arguments.of("integer and string", Document.of(1), Document.of("1")),
+                Arguments.of("float and double", Document.of(1.5f), Document.of(1.5)),
+                Arguments.of("string and blob", Document.of("hi"), Document.of("hi".getBytes(StandardCharsets.UTF_8))),
+                Arguments.of("timestamp and long", Document.of(Instant.EPOCH), Document.of(0L)),
+                Arguments.of("boolean values", Document.of(true), Document.of(false)),
+                Arguments.of("list order", Document.ofObject(List.of(1, 2)), Document.ofObject(List.of(2, 1))),
+                Arguments.of("list size", Document.ofObject(List.of(1)), Document.ofObject(List.of(1, 1))),
+                Arguments.of("list and map", Document.ofObject(List.of()), Document.ofObject(Map.of())),
+                Arguments.of("map keys", Document.ofObject(Map.of("a", 1)), Document.ofObject(Map.of("b", 1))),
+                Arguments.of("map values", Document.ofObject(Map.of("a", 1)), Document.ofObject(Map.of("a", 2))),
+                Arguments.of(
+                        "structure and map",
+                        typed,
+                        Document.ofObject(Map.of("name", "Bob", "age", 30))),
+                Arguments.of(
+                        "structure members",
+                        typed,
+                        Document.of(Person.builder().name("Alice").age(30).build())),
+                Arguments.of(
+                        "data streams",
+                        Document.ofObject(DataStream.ofString("hello")),
+                        Document.ofObject(DataStream.ofString("hello"))),
+                Arguments.of(
+                        "data stream and blob",
+                        Document.ofObject(DataStream.ofString("hello")),
+                        Document.of("hello".getBytes(StandardCharsets.UTF_8))),
+                Arguments.of(
+                        "event streams",
+                        Document.ofObject(EventStream.newWriter()),
+                        Document.ofObject(EventStream.newWriter())),
+                Arguments.of(
+                        "maps with data streams",
+                        Document.ofObject(Map.of("body", DataStream.ofString("hello"))),
+                        Document.ofObject(Map.of("body", DataStream.ofString("hello")))));
+    }
+
+    private static Map<String, Object> orderedMap(String k1, Object v1, String k2, Object v2) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put(k1, v1);
+        result.put(k2, v2);
+        return result;
+    }
+
+    // Hides that the shape is a struct so that Document.of parses it eagerly instead of wrapping it lazily.
+    private record DocumentParserShape(Person person) implements SerializableShape {
+        @Override
+        public void serialize(ShapeSerializer encoder) {
+            person.serialize(encoder);
+        }
     }
 
     @Test

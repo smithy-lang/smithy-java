@@ -773,6 +773,9 @@ public interface Document extends SerializableShape {
             if (l == r) {
                 return true;
             }
+            if (DocumentUtils.isStream(l) || DocumentUtils.isStream(r)) {
+                return DocumentUtils.streamEquals(l, r);
+            }
             return switch (l.type()) {
                 case BLOB -> l.type() == r.type() && l.asBlob().equals(r.asBlob());
                 case BOOLEAN -> l.type() == r.type() && l.asBoolean() == r.asBoolean();
@@ -853,6 +856,21 @@ public interface Document extends SerializableShape {
             };
         }
         return false;
+    }
+
+    /**
+     * Computes a hash code for a document that is consistent with {@link #equals(Object, Object)}.
+     *
+     * <p>The hash code ignores schemas and protocol details, so documents that are equal according to
+     * {@link #equals(Object, Object)} have the same hash code. Implementations of {@link Document} that use
+     * {@link #equals(Object, Object)} for {@link Object#equals(Object)} should use this method for
+     * {@link Object#hashCode()}.
+     *
+     * @param document Document to hash.
+     * @return the hash code, or 0 if the document is null.
+     */
+    static int hashCode(Document document) {
+        return DocumentUtils.hashCode(document);
     }
 
     /**

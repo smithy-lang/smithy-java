@@ -17,6 +17,8 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -27,6 +29,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import software.amazon.smithy.java.core.schema.PreludeSchemas;
 import software.amazon.smithy.java.core.schema.Schema;
+import software.amazon.smithy.java.core.schema.SerializableShape;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.InterceptingSerializer;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
@@ -605,5 +608,119 @@ public class StructDocumentTest {
         });
 
         assertThat(captured[0], is(ds));
+    }
+
+    private static final ShapeId EQUALITY_SERVICE = ShapeId.from("smithy.example#S");
+    private static final Schema EQUALITY_SCHEMA = Schema.structureBuilder(ShapeId.from("foo#Equality"))
+            .putMember("str", PreludeSchemas.STRING)
+            .putMember("num", PreludeSchemas.INTEGER)
+            .putMember("flag", PreludeSchemas.BOOLEAN)
+            .putMember("when", PreludeSchemas.TIMESTAMP)
+            .putMember("blob", PreludeSchemas.BLOB)
+            .putMember("big", PreludeSchemas.BIG_DECIMAL)
+            .putMember(
+                    "tags",
+                    Schema.listBuilder(ShapeId.from("foo#Tags")).putMember("member", PreludeSchemas.STRING).build())
+            .putMember(
+                    "counts",
+                    Schema.mapBuilder(ShapeId.from("foo#Counts"))
+                            .putMember("key", PreludeSchemas.STRING)
+                            .putMember("value", PreludeSchemas.INTEGER)
+                            .build())
+            .putMember("doc", PreludeSchemas.DOCUMENT)
+            .build();
+
+    private static Map<String, Object> equalityValues() {
+        Map<String, Object> values = new LinkedHashMap<>();
+        values.put("str", "a");
+        values.put("num", 1);
+        values.put("flag", true);
+        values.put("when", Instant.EPOCH);
+        values.put("blob", ByteBuffer.wrap("hi".getBytes(StandardCharsets.UTF_8)));
+        values.put("big", new BigDecimal("1.50"));
+        values.put("tags", List.of("x", "y"));
+        values.put("counts", Map.of("a", 1, "b", 2));
+        values.put("doc", Map.of("k", List.of(1, "v")));
+        return values;
+    }
+
+    private static StructDocument equalityDocument(Map<String, Object> values) {
+        return StructDocument.of(EQUALITY_SCHEMA, Document.ofObject(values), EQUALITY_SERVICE);
+    }
+
+    private static StructDocument equalityDocumentWith(String member, Object value) {
+        var values = equalityValues();
+        values.put(member, value);
+        return equalityDocument(values);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("equalDocumentsProvider")
+    public void equalDocumentsAreSymmetricWithTheSameHashCode(String name, Document a, Document b) {
+        assertThat(a.equals(b), is(true));
+        assertThat(b.equals(a), is(true));
+        assertThat(Document.equals(a, b), is(true));
+        assertThat(Document.equals(b, a), is(true));
+        assertThat(a.hashCode(), is(b.hashCode()));
+    }
+
+    static List<Arguments> equalDocumentsProvider() {
+        var document = equalityDocument(equalityValues());
+        List<Arguments> result = new ArrayList<>();
+        result.add(Arguments.of("structure", document, equalityDocument(equalityValues())));
+        // Serializing the structure into a document parser gives the core form of the same structure. The core
+        // form unwraps a document member to the type of its value, so leave that member out.
+        var withoutDocument = equalityValues();
+        withoutDocument.remove("doc");
+        var typedMembersOnly = equalityDocument(withoutDocument);
+        result.add(Arguments.of(
+                "core structure",
+                typedMembersOnly,
+                Document.of((SerializableShape) typedMembersOnly::serialize)));
+        result.add(Arguments.of(
+                "big decimal scale",
+                document,
+                equalityDocumentWith("big", new BigDecimal("1.5"))));
+        // A member compares equal to an untyped core document with the same value. A document member keeps the
+        // document type, so it is covered by the structure cases only.
+        for (var entry : equalityValues().entrySet()) {
+            if (!entry.getKey().equals("doc")) {
+                result.add(Arguments.of(
+                        "member " + entry.getKey(),
+                        document.getMember(entry.getKey()),
+                        Document.ofObject(entry.getValue())));
+            }
+        }
+        result.add(Arguments.of(
+                "document member",
+                document.getMember("doc"),
+                equalityDocument(equalityValues()).getMember("doc")));
+        return result;
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unequalDocumentsProvider")
+    public void unequalDocumentsAreSymmetric(String name, Document a, Document b) {
+        assertThat(a.equals(b), is(false));
+        assertThat(b.equals(a), is(false));
+        assertThat(Document.equals(a, b), is(false));
+        assertThat(Document.equals(b, a), is(false));
+    }
+
+    static List<Arguments> unequalDocumentsProvider() {
+        var document = equalityDocument(equalityValues());
+        var missing = equalityValues();
+        missing.remove("str");
+        return List.of(
+                Arguments.of("string member", document, equalityDocumentWith("str", "b")),
+                Arguments.of("integer member", document, equalityDocumentWith("num", 2)),
+                Arguments.of("list member", document, equalityDocumentWith("tags", List.of("y", "x"))),
+                Arguments.of("map member", document, equalityDocumentWith("counts", Map.of("a", 1))),
+                Arguments.of("document member", document, equalityDocumentWith("doc", Map.of("k", 1))),
+                Arguments.of("missing member", document, equalityDocument(missing)),
+                Arguments.of("structure and map", document, Document.ofObject(equalityValues())),
+                Arguments.of("member value", document.getMember("str"), Document.of("b")),
+                Arguments.of("member type", document.getMember("num"), Document.of(1L)),
+                Arguments.of("document member and map", document.getMember("doc"), Document.ofObject(Map.of("k", 1))));
     }
 }

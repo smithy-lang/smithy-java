@@ -34,6 +34,16 @@ final class Documents {
 
     record BooleanDocument(Schema schema, boolean value) implements Document {
         @Override
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
+
+        @Override
         public ShapeType type() {
             return ShapeType.BOOLEAN;
         }
@@ -51,6 +61,16 @@ final class Documents {
 
     // NumberDocument is kept for BigInteger and BigDecimal (already objects)
     record NumberDocument(Schema schema, Number value) implements Document {
+        @Override
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
+
         @Override
         public ShapeType type() {
             return schema.type();
@@ -158,6 +178,11 @@ final class Documents {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record ShortDocument(Schema schema, short value) implements Document {
@@ -214,6 +239,11 @@ final class Documents {
         @Override
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
         }
     }
 
@@ -272,6 +302,11 @@ final class Documents {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record LongDocument(Schema schema, long value) implements Document {
@@ -328,6 +363,11 @@ final class Documents {
         @Override
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
         }
     }
 
@@ -386,6 +426,11 @@ final class Documents {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record DoubleDocument(Schema schema, double value) implements Document {
@@ -443,9 +488,24 @@ final class Documents {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record StringDocument(Schema schema, String value) implements Document {
+        @Override
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
+
         @Override
         public ShapeType type() {
             return ShapeType.STRING;
@@ -478,26 +538,28 @@ final class Documents {
             serializer.writeBlob(schema, value);
         }
 
-        // Records don't generate this same equals behavior for byte arrays, so customize it.
         @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            } else if (o == null || getClass() != o.getClass()) {
-                return false;
-            } else {
-                BlobDocument that = (BlobDocument) o;
-                return value.equals(that.value);
-            }
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
         }
 
         @Override
         public int hashCode() {
-            return value.hashCode();
+            return Document.hashCode(this);
         }
     }
 
     record TimestampDocument(Schema schema, Instant value) implements Document {
+        @Override
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
+
         @Override
         public ShapeType type() {
             return ShapeType.TIMESTAMP;
@@ -515,6 +577,16 @@ final class Documents {
     }
 
     record ListDocument(Schema schema, List<Document> values) implements Document {
+        @Override
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
+
         @Override
         public ShapeType type() {
             return ShapeType.LIST;
@@ -545,6 +617,16 @@ final class Documents {
     }
 
     record StringMapDocument(Schema schema, Map<String, Document> members) implements Document {
+        @Override
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
+
         @Override
         public ShapeType type() {
             return ShapeType.MAP;
@@ -588,6 +670,16 @@ final class Documents {
     }
 
     record StructureDocument(Schema schema, Map<String, Document> members) implements Document, SerializableStruct {
+        @Override
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
+
         @Override
         public ShapeType type() {
             return ShapeType.STRUCTURE;
@@ -690,22 +782,12 @@ final class Documents {
 
         @Override
         public boolean equals(Object obj) {
-            if (obj == this) {
-                return true;
-            } else if (obj == null) {
-                return false;
-            } else if (obj instanceof LazyStructure ls) {
-                return getDocument().equals(ls.getDocument());
-            } else if (obj instanceof Document) {
-                return getDocument().equals(obj);
-            } else {
-                return false;
-            }
+            return Document.equals(this, obj);
         }
 
         @Override
         public int hashCode() {
-            return getDocument().hashCode();
+            return Document.hashCode(this);
         }
 
         @Override
