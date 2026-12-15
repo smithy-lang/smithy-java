@@ -39,6 +39,7 @@ import software.amazon.smithy.java.retries.api.AcquireInitialTokenRequest;
 import software.amazon.smithy.java.retries.api.AcquireInitialTokenResponse;
 import software.amazon.smithy.java.retries.api.RecordSuccessRequest;
 import software.amazon.smithy.java.retries.api.RefreshRetryTokenRequest;
+import software.amazon.smithy.java.retries.api.RefreshRetryTokenResponse;
 import software.amazon.smithy.java.retries.api.RetryInfo;
 import software.amazon.smithy.java.retries.api.RetryToken;
 import software.amazon.smithy.java.retries.api.TokenAcquisitionFailedException;
@@ -200,7 +201,9 @@ final class ClientPipeline<RequestT, ResponseT> {
             ClientCall<I, O> call,
             RequestHook<I, O, RequestT> requestHook
     ) {
-        var request = requestHook.request();
+        // A retry starts again from this request, not from one that hooks or signing changed during this attempt.
+        var attemptRequest = requestHook.request();
+        var request = attemptRequest;
         call.context.put(CallContext.RESPONSE_ERROR_CODE, null);
 
         RequestHook<I, O, RequestT> finalHook;
@@ -218,17 +221,21 @@ final class ClientPipeline<RequestT, ResponseT> {
 
             resolvedAuthScheme = resolveAuthScheme(call, request);
         } catch (RuntimeException e) {
-            return failAttempt(call, requestHook.request(), e);
+            return failAttempt(call, attemptRequest, attemptRequest, e);
         }
-        return afterIdentity(call, finalHook, resolvedAuthScheme.identity(), resolvedAuthScheme);
+        return afterIdentity(call, attemptRequest, finalHook, resolvedAuthScheme.identity(), resolvedAuthScheme);
     }
 
     /**
      * Completes an attempt that failed before a response was received. The retry strategy decides whether the
      * error is retryable.
+     *
+     * @param attemptRequest Request the attempt started with, used to start a retry.
+     * @param request        Request passed to the completion hooks.
      */
     private <I extends SerializableStruct, O extends SerializableStruct> O failAttempt(
             ClientCall<I, O> call,
+            RequestT attemptRequest,
             RequestT request,
             RuntimeException error
     ) {
@@ -239,11 +246,12 @@ final class ClientPipeline<RequestT, ResponseT> {
                 request,
                 null,
                 null);
-        return completeAttempt(call, request, outputHook, error, call.interceptor);
+        return completeAttempt(call, attemptRequest, outputHook, error, call.interceptor);
     }
 
     private <I extends SerializableStruct, O extends SerializableStruct> O afterIdentity(
             ClientCall<I, O> call,
+            RequestT attemptRequest,
             RequestHook<I, O, RequestT> requestHook,
             IdentityResult<?> identityResult,
             ResolvedScheme<?, RequestT> resolvedAuthScheme
@@ -272,10 +280,10 @@ final class ClientPipeline<RequestT, ResponseT> {
             req = signResult.signedRequest();
             if (call.eventStreamWriter != null) {
                 var eventSigner = resolvedAuthScheme.eventSigner(signResult);
-                // Activation consumes the writer's encoder setup and lets events flow, so this call can no
-                // longer be retried.
-                call.eventStreamActivated = true;
                 call.eventStreamWriter.addFrameProcessor(eventSigner);
+                // Activation consumes the writer's encoder setup and lets events flow, so this call can no
+                // longer be retried once it begins.
+                call.eventStreamActivated = true;
                 call.eventStreamWriter.activate();
             }
 
@@ -287,7 +295,7 @@ final class ClientPipeline<RequestT, ResponseT> {
             setIdemTokenValue(call.operation, call.context, call.input);
             call.interceptor.readBeforeTransmit(updatedHook.withRequest(req));
         } catch (RuntimeException e) {
-            return failAttempt(call, requestHook.request(), e);
+            return failAttempt(call, attemptRequest, requestHook.request(), e);
         }
 
         ResponseT response;
@@ -297,10 +305,10 @@ final class ClientPipeline<RequestT, ResponseT> {
             // A transport failure has no response to deserialize, but the attempt still completes: attempt and
             // execution completion hooks run, and the retry strategy decides whether to retry.
             // In case the transport doesn't do the remapping, do that here now.
-            return failAttempt(call, req, ClientTransport.remapExceptions(e));
+            return failAttempt(call, attemptRequest, req, ClientTransport.remapExceptions(e));
         }
 
-        return deserialize(call, req, response, call.interceptor);
+        return deserialize(call, attemptRequest, req, response, call.interceptor);
     }
 
     private static void setIdemTokenValue(ApiOperation<?, ?> operation, Context context, SerializableStruct input) {
@@ -497,6 +505,7 @@ final class ClientPipeline<RequestT, ResponseT> {
 
     private <I extends SerializableStruct, O extends SerializableStruct> O deserialize(
             ClientCall<I, O> call,
+            RequestT attemptRequest,
             RequestT request,
             ResponseT response,
             ClientInterceptor interceptor
@@ -523,7 +532,7 @@ final class ClientPipeline<RequestT, ResponseT> {
                     request,
                     response,
                     null);
-            return completeAttempt(call, request, outputHook, e, interceptor);
+            return completeAttempt(call, attemptRequest, outputHook, e, interceptor);
         }
 
         O shape = null;
@@ -543,16 +552,18 @@ final class ClientPipeline<RequestT, ResponseT> {
             error = swapError("readAfterDeserialization", error, e);
         }
 
-        return completeAttempt(call, request, outputHook, error, interceptor);
+        return completeAttempt(call, attemptRequest, outputHook, error, interceptor);
     }
 
     /**
      * Completes an attempt, whether it produced a response or failed in the transport, then either retries or
      * completes the execution.
+     *
+     * @param attemptRequest Request the attempt started with, used to start a retry.
      */
     private <I extends SerializableStruct, O extends SerializableStruct> O completeAttempt(
             ClientCall<I, O> call,
-            RequestT request,
+            RequestT attemptRequest,
             OutputHook<I, O, RequestT, ResponseT> outputHook,
             RuntimeException error,
             ClientInterceptor interceptor
@@ -575,12 +586,11 @@ final class ClientPipeline<RequestT, ResponseT> {
 
         // 9.a If error is a retryable failure:
         if (error != null && !call.isRetryDisallowed()) {
+            RefreshRetryTokenResponse acquireResult = null;
             try {
-                // If it's retryable, keep retrying and jump to step 8a.
                 var suggestedDelay = (error instanceof RetryInfo i) ? i.retryAfter() : null;
                 var acquireRequest = new RefreshRetryTokenRequest(call.retryToken, error, suggestedDelay);
-                var acquireResult = call.retryStrategy.refreshRetryToken(acquireRequest);
-                return retry(call, request, acquireResult.token(), acquireResult.delay());
+                acquireResult = call.retryStrategy.refreshRetryToken(acquireRequest);
             } catch (TokenAcquisitionFailedException tafe) {
                 // 9.b If InterceptorContext.response() is an unretryable failure, continue to step 10.
                 // For long-polling operations, backoff before returning.
@@ -588,6 +598,11 @@ final class ClientPipeline<RequestT, ResponseT> {
                     sleep(tafe.delay());
                 }
                 LOGGER.debug("Cannot acquire a retry token: {}", tafe);
+            }
+            if (acquireResult != null) {
+                // If it's retryable, keep retrying and jump to step 8a. The retry completes the execution itself,
+                // so nothing it throws is caught here.
+                return retry(call, attemptRequest, acquireResult.token(), acquireResult.delay());
             }
         }
 

@@ -82,6 +82,10 @@
   `IllegalStateException` from the writer that replaced the original error.
   Failures before activation are still retried.
   ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Fixed retries to start from the request the failed attempt started with.
+  Before, a retry reused the request as changed by that attempt's signing
+  and `modifyBeforeTransmit`.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
