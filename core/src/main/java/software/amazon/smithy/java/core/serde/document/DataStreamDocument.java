@@ -14,6 +14,15 @@ import software.amazon.smithy.model.shapes.ShapeType;
  * A document wrapper around a {@link DataStream} for streaming blob members.
  */
 record DataStreamDocument(Schema schema, DataStream dataStream) implements Document {
+    @Override
+    public boolean equals(Object obj) {
+        return Document.equals(this, obj);
+    }
+
+    @Override
+    public int hashCode() {
+        return Document.hashCode(this);
+    }
 
     @Override
     public ShapeType type() {

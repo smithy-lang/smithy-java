@@ -15,6 +15,15 @@ import software.amazon.smithy.model.shapes.ShapeType;
  * A document wrapper around an {@link EventStream} for streaming union members.
  */
 record EventStreamDocument(Schema schema, EventStream<? extends SerializableStruct> eventStream) implements Document {
+    @Override
+    public boolean equals(Object obj) {
+        return Document.equals(this, obj);
+    }
+
+    @Override
+    public int hashCode() {
+        return Document.hashCode(this);
+    }
 
     @Override
     public ShapeType type() {
