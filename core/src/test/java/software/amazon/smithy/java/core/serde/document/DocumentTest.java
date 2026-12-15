@@ -332,7 +332,20 @@ public class DocumentTest {
                         Document.of(Map.of())),
                 Arguments.of(
                         Document.of(Map.of("a", Document.of("a"))),
-                        Document.of(Map.of("a", Document.of("b")))));
+                        Document.of(Map.of("a", Document.of("b")))),
+                Arguments.of(mapWithNullValue("a"), mapWithNullValue("b")),
+                Arguments.of(mapWithNullValue("a"), Document.of(Map.of("b", Document.of(1)))));
+    }
+
+    private static Document mapWithNullValue(String key) {
+        Map<String, Document> values = new HashMap<>();
+        values.put(key, null);
+        return Document.of(values);
+    }
+
+    @Test
+    public void mapsWithTheSameNullValuedKeysAreEqual() {
+        assertThat(Document.equals(mapWithNullValue("a"), mapWithNullValue("a")), is(true));
     }
 
     @Test

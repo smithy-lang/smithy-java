@@ -830,7 +830,11 @@ public interface Document extends SerializableShape {
                         yield false;
                     }
                     for (var entry : lm.entrySet()) {
-                        if (!equals(entry.getValue(), rm.get(entry.getKey()), options)) {
+                        var rv = rm.get(entry.getKey());
+                        if (rv == null && !rm.containsKey(entry.getKey())) {
+                            yield false;
+                        }
+                        if (!equals(entry.getValue(), rv, options)) {
                             yield false;
                         }
                     }

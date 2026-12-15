@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -711,5 +712,19 @@ class McpArchitectureTest {
                     call.id(),
                     Document.of(Map.of("echo", Document.of(call.parameters().value()))));
         }
+    }
+
+    @Test
+    void metadataKeepsNullExtensionValues() {
+        var extensions = new HashMap<String, Document>();
+        extensions.put("example.com/x", null);
+
+        var metadata = new McpMetadata(null, null, null, extensions);
+
+        assertTrue(metadata.extensions().containsKey("example.com/x"));
+        assertThrows(UnsupportedOperationException.class, () -> metadata.extensions().put("y", Document.of(1)));
+        assertEquals(
+                "{\"_meta\":{\"example.com/x\":null}}",
+                McpJson.CODEC.serializeToString(metadata.applyTo(null)));
     }
 }

@@ -13,9 +13,15 @@ import static org.hamcrest.Matchers.nullValue;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import software.amazon.smithy.java.core.schema.PreludeSchemas;
+import software.amazon.smithy.java.core.schema.Schema;
+import software.amazon.smithy.java.core.serde.ShapeDeserializer;
 import software.amazon.smithy.java.core.testmodels.Person;
 import software.amazon.smithy.model.shapes.ShapeId;
 
@@ -98,5 +104,43 @@ public class DocumentDeserializerTest {
     @Test
     public void discriminatorParsesRelative() {
         assertThat(DocumentDeserializer.parseDiscriminator("Bar", "foo"), equalTo(ShapeId.from("foo#Bar")));
+    }
+
+    @Test
+    public void skipsNullMembersWhenReadingStruct() {
+        var schema = Schema.structureBuilder(ShapeId.from("smithy.example#Foo"))
+                .putMember("known", PreludeSchemas.STRING)
+                .putMember("nulled", PreludeSchemas.STRING)
+                .build();
+        Map<String, Document> values = new LinkedHashMap<>();
+        values.put("known", Document.of("a"));
+        values.put("nulled", null);
+        values.put("unknownNull", null);
+        values.put("unknown", Document.of(1));
+
+        List<String> read = new ArrayList<>();
+        List<String> unknown = new ArrayList<>();
+        new DocumentDeserializer(Document.of(values)).readStruct(
+                schema,
+                read,
+                new ShapeDeserializer.StructMemberConsumer<>() {
+                    @Override
+                    public void accept(List<String> state, Schema member, ShapeDeserializer de) {
+                        state.add(member.memberName());
+                    }
+
+                    @Override
+                    public void unknownMember(List<String> state, String memberName) {
+                        unknown.add(memberName);
+                    }
+                });
+
+        assertThat(read, equalTo(List.of("known")));
+        assertThat(unknown, equalTo(List.of("unknown")));
+    }
+
+    @Test
+    public void containerSizeOfNullIsNegativeOne() {
+        assertThat(new DocumentDeserializer(null).containerSize(), is(-1));
     }
 }

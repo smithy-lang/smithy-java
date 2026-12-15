@@ -22,6 +22,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -32,9 +33,11 @@ import software.amazon.smithy.java.core.schema.PreludeSchemas;
 import software.amazon.smithy.java.core.schema.Schema;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.schema.ShapeBuilder;
+import software.amazon.smithy.java.core.serde.MapSerializer;
 import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.ShapeDeserializer;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
+import software.amazon.smithy.java.core.serde.SpecificShapeSerializer;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.json.JsonCodec;
 import software.amazon.smithy.java.json.JsonSettings;
@@ -476,5 +479,36 @@ public class CborDocumentTest {
     @Test
     public void failsToParseRelativeDiscriminatorWithNoDefaultNamespace() {
         toCbor("{\"__type\":\"Foo\"}").readDocument();
+    }
+
+    @Test
+    public void writesNullMapValuesWithValueMemberSchema() {
+        var document = toCbor("{\"a\":null}").readDocument();
+        List<Schema> nullSchemas = new ArrayList<>();
+        document.serializeContents(new SpecificShapeSerializer() {
+            @Override
+            public <T> void writeMap(Schema schema, T state, int size, BiConsumer<T, MapSerializer> consumer) {
+                consumer.accept(state, new MapSerializer() {
+                    @Override
+                    public <U> void writeEntry(
+                            Schema keySchema,
+                            String key,
+                            U keyState,
+                            BiConsumer<U, ShapeSerializer> valueSerializer
+                    ) {
+                        valueSerializer.accept(keyState, new SpecificShapeSerializer() {
+                            @Override
+                            public void writeNull(Schema schema) {
+                                nullSchemas.add(schema);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        assertThat(nullSchemas, hasSize(1));
+        assertThat(nullSchemas.get(0).memberName(), equalTo("value"));
+        assertThat(nullSchemas.get(0).memberTarget(), equalTo(PreludeSchemas.DOCUMENT));
     }
 }

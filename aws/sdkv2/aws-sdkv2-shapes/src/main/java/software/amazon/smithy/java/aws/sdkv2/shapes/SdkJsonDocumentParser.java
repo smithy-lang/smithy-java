@@ -120,8 +120,8 @@ final class SdkJsonDocumentParser implements ShapeSerializer {
 
     @Override
     public <T> void writeMap(Schema schema, T state, int size, BiConsumer<T, MapSerializer> consumer) {
-        var keyMember = schema.mapKeyMember();
-        if (keyMember.type() == ShapeType.STRING || keyMember.type() == ShapeType.ENUM) {
+        var keyType = schema.type() == ShapeType.DOCUMENT ? ShapeType.STRING : schema.mapKeyMember().type();
+        if (keyType == ShapeType.STRING || keyType == ShapeType.ENUM) {
             var serializer = new DocumentMapSerializer(settings, size);
             consumer.accept(state, serializer);
             setResult(software.amazon.awssdk.core.document.Document.fromMap(serializer.entries));
