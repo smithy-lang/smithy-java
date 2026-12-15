@@ -6,9 +6,14 @@
 package software.amazon.smithy.java.rulesengine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import java.lang.reflect.RecordComponent;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -68,15 +73,80 @@ class LazySubstringTest {
     void resolvesLikeTheReferenceEvaluator(String input) {
         // Inputs with non-ASCII characters only inside a range: this engine checks just the range, where
         // the reference evaluator checks the whole input (see EndpointUtils.getSubstring).
-        Value expected = RuleEvaluator.evaluate(TRAIT, Map.of(Identifier.of("Input"), Value.stringValue(input)));
-        String expectedUrl = expected instanceof EndpointValue e ? e.getUrl() : null;
+        assertResolvesLikeReference(TRAIT, input);
+    }
 
+    private static final EndpointBddTrait NESTED = EndpointBddTrait.from(Cfg.from(EndpointRuleSet.fromNode(
+            Node.parse(IoUtils.readUtf8Resource(LazySubstringTest.class, "lazy-substring-nested.json")))));
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ab", "abc", "abd", "a", "", "xbc", "äb"})
+    void substringsOfSubstringVariablesResolveLikeTheReferenceEvaluator(String input) {
+        // A substring of a lazy variable reads the variable, not a register it never wrote.
+        assertResolvesLikeReference(NESTED, input);
+    }
+
+    @Test
+    void noCompiledExpressionReadsALazyVariablesRegister() {
+        for (EndpointBddTrait bdd : new EndpointBddTrait[] {TRAIT, NESTED}) {
+            var compiler = new ExprCompiler(bdd, Map.of(), Map.of());
+            var definitions = compiler.registerDefinitions();
+            Set<Integer> lazy = new HashSet<>();
+            for (int i = 0; i < definitions.length; i++) {
+                if (compiler.isLazySubstring(definitions[i].name())) {
+                    lazy.add(i);
+                }
+            }
+            assertFalse(lazy.isEmpty());
+            for (int i = 0; i < compiler.conditionCount(); i++) {
+                Set<Integer> read = new HashSet<>();
+                registers(compiler.condition(i), read);
+                read.retainAll(lazy);
+                assertEquals(Set.of(), read, "condition " + i + ": " + bdd.getConditions().get(i));
+            }
+            for (int i = 0; i < compiler.resultCount(); i++) {
+                Set<Integer> read = new HashSet<>();
+                registers(compiler.result(i), read);
+                read.retainAll(lazy);
+                assertEquals(Set.of(), read, "result " + i);
+            }
+        }
+    }
+
+    /** Collects every register an expression reads or writes, from each record's {@code register}. */
+    private static void registers(Object value, Set<Integer> out) {
+        if (value instanceof Record record) {
+            for (RecordComponent component : record.getClass().getRecordComponents()) {
+                try {
+                    Object field = component.getAccessor().invoke(record);
+                    if (component.getName().equals("register") && field instanceof Integer register) {
+                        out.add(register);
+                    } else {
+                        registers(field, out);
+                    }
+                } catch (ReflectiveOperationException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        } else if (value instanceof Collection<?> collection) {
+            collection.forEach(v -> registers(v, out));
+        } else if (value instanceof Map<?, ?> map) {
+            map.values().forEach(v -> registers(v, out));
+        } else if (value instanceof Object[] array) {
+            for (Object v : array) {
+                registers(v, out);
+            }
+        }
+    }
+
+    private static void assertResolvesLikeReference(EndpointBddTrait bdd, String input) {
+        Value expected = RuleEvaluator.evaluate(bdd, Map.of(Identifier.of("Input"), Value.stringValue(input)));
+        String expectedUrl = expected instanceof EndpointValue e ? e.getUrl() : null;
         var builder = new RulesEngineBuilder();
-        EndpointResolver trait = builder.createResolver(TRAIT);
-        EndpointResolver bytecode = new BytecodeEndpointResolver(builder.compile(TRAIT),
+        EndpointResolver trait = builder.createResolver(bdd);
+        EndpointResolver bytecode = new BytecodeEndpointResolver(builder.compile(bdd),
                 builder.getExtensions(),
                 builder.getBuiltinProviders());
-
         assertEquals(expectedUrl, resolve(trait, input), "trait");
         assertEquals(expectedUrl, resolve(bytecode, input), "bytecode");
     }

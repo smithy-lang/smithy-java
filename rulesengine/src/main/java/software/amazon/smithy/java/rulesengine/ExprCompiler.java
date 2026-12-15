@@ -127,6 +127,15 @@ final class ExprCompiler {
         return null;
     }
 
+    /**
+     * A substring whose value is discarded, tested as a presence test of its source register; null when it is
+     * not one. The source must not be lazy, as a lazy variable has no register to test.
+     */
+    private LazySubstring unassignedSubstring(Expression expression) {
+        LazySubstring substring = substringOf(expression);
+        return substring != null && !substringCandidates.containsKey(substring.source()) ? substring : null;
+    }
+
     private LazySubstring lazy(Expression expression) {
         return expression instanceof Reference ref ? substringCandidates.get(ref.getName().toString()) : null;
     }
@@ -152,6 +161,11 @@ final class ExprCompiler {
                         lazy.end(),
                         lazy.reverse(),
                         expected);
+    }
+
+    /** Whether a variable is a lazy substring, which has a register that is never written. */
+    boolean isLazySubstring(String name) {
+        return substringCandidates.containsKey(name);
     }
 
     RegisterDefinition[] registerDefinitions() {
@@ -182,7 +196,7 @@ final class ExprCompiler {
             }
         } else {
             // A substring condition whose value is discarded only asks whether the range can be extracted.
-            LazySubstring unassigned = substringOf(condition.getFunction());
+            LazySubstring unassigned = unassignedSubstring(condition.getFunction());
             if (unassigned != null) {
                 return present(unassigned);
             }
@@ -214,7 +228,7 @@ final class ExprCompiler {
                 tests[i] = substringCandidates.containsKey(result.get().toString())
                         ? RulesProgram.NOT_SUBSTRING_TEST
                         : null;
-            } else if (substringOf(fn) != null) {
+            } else if (unassignedSubstring(fn) != null) {
                 tests[i] = RulesProgram.NOT_SUBSTRING_TEST;
             } else {
                 Expr kind = substringKind(fn);
