@@ -1,0 +1,37 @@
+{
+    "version": "1.1",
+    "parameters": {
+        "Input": {
+            "type": "string",
+            "required": true,
+            "documentation": "The value to take substrings of"
+        }
+    },
+    "rules": [
+        {
+            "documentation": "A substring of a substring variable whose value is discarded",
+            "conditions": [
+                {"fn": "substring", "argv": [{"ref": "Input"}, 0, 2, false], "assign": "x"},
+                {"fn": "substring", "argv": [{"ref": "x"}, 0, 1, false]},
+                {"fn": "stringEquals", "argv": [{"ref": "x"}, "ab"]}
+            ],
+            "endpoint": {"url": "https://match.example.com"},
+            "type": "endpoint"
+        },
+        {
+            "documentation": "A substring of a substring variable, assigned",
+            "conditions": [
+                {"fn": "substring", "argv": [{"ref": "Input"}, 0, 3, false], "assign": "y"},
+                {"fn": "substring", "argv": [{"ref": "y"}, 1, 3, false], "assign": "z"},
+                {"fn": "stringEquals", "argv": [{"ref": "z"}, "bc"]}
+            ],
+            "endpoint": {"url": "https://nested.example.com"},
+            "type": "endpoint"
+        },
+        {
+            "conditions": [],
+            "endpoint": {"url": "https://nomatch.example.com"},
+            "type": "endpoint"
+        }
+    ]
+}
