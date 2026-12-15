@@ -99,8 +99,15 @@ public interface ClientProtocol<RequestT, ResponseT> {
      * @param errorRegistry TypeRegistry that can be used to create shapes.
      * @param request      Request that was sent for this response.
      * @param response     Response to deserialize.
+     * <p>Any exception thrown here is passed to the attempt and execution completion interceptor hooks, and the
+     * caller receives the exception those hooks return, without wrapping. For example, a malformed payload can
+     * surface as a {@link software.amazon.smithy.java.core.serde.SerializationException}, which lets callers tell a
+     * decoding failure apart from a transport failure.
+     *
      * @return the deserialized output shape.
      * @throws CallException if an error occurs, including deserialized modeled errors and protocol errors.
+     * @throws RuntimeException any other error, such as a
+     *     {@link software.amazon.smithy.java.core.serde.SerializationException} for a malformed payload.
      */
     <I extends SerializableStruct, O extends SerializableStruct> O deserializeResponse(
             ApiOperation<I, O> operation,
