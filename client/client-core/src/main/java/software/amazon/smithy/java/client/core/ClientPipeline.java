@@ -36,6 +36,7 @@ import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.retries.api.AcquireInitialTokenRequest;
+import software.amazon.smithy.java.retries.api.AcquireInitialTokenResponse;
 import software.amazon.smithy.java.retries.api.RecordSuccessRequest;
 import software.amazon.smithy.java.retries.api.RefreshRetryTokenRequest;
 import software.amazon.smithy.java.retries.api.RetryInfo;
@@ -173,7 +174,20 @@ final class ClientPipeline<RequestT, ResponseT> {
     ) {
         // 8. RetryStrategy: Invoke AcquireRetryToken.
         //    Can potentially short-circuit the request.
-        var result = call.retryStrategy.acquireInitialToken(new AcquireInitialTokenRequest(call.retryScope));
+        AcquireInitialTokenResponse result;
+        try {
+            result = call.retryStrategy.acquireInitialToken(new AcquireInitialTokenRequest(call.retryScope));
+        } catch (RuntimeException e) {
+            // Execution has started, so the execution completion hooks still run once. No attempt was made.
+            var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                    call.operation,
+                    call.context,
+                    requestHook.input(),
+                    requestHook.request(),
+                    null,
+                    null);
+            return completeExecution(outputHook, e, call.interceptor);
+        }
         call.setRetryToken(result.token());
         // Delay if the initial request is pre-emptively throttled.
         if (result.delay().toMillis() > 0) {
@@ -258,6 +272,9 @@ final class ClientPipeline<RequestT, ResponseT> {
             req = signResult.signedRequest();
             if (call.eventStreamWriter != null) {
                 var eventSigner = resolvedAuthScheme.eventSigner(signResult);
+                // Activation consumes the writer's encoder setup and lets events flow, so this call can no
+                // longer be retried.
+                call.eventStreamActivated = true;
                 call.eventStreamWriter.addFrameProcessor(eventSigner);
                 call.eventStreamWriter.activate();
             }

@@ -47,6 +47,21 @@
   Hook errors after a response is received are no longer wrapped in
   `TransportException`.
   ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Changed errors from `ClientProtocol.deserializeResponse` to reach the
+  caller as returned by the completion hooks, without a `TransportException`
+  wrap. A malformed response payload can now surface as a
+  `SerializationException`, so callers can tell a decoding failure from a
+  transport failure. Code that caught `TransportException` for these errors
+  must catch the new type.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Fixed a failure to acquire the initial retry token to run
+  `modifyBeforeCompletion` and `readAfterExecution` once.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Fixed calls with an input event stream to not retry once the event stream
+  writer has started activation. Before, a retry failed with an
+  `IllegalStateException` from the writer that replaced the original error.
+  Failures before activation are still retried.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
