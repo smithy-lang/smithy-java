@@ -221,7 +221,7 @@ final class ClientPipeline<RequestT, ResponseT> {
 
             resolvedAuthScheme = resolveAuthScheme(call, request);
         } catch (RuntimeException e) {
-            return failAttempt(call, attemptRequest, attemptRequest, e);
+            return failAttempt(call, attemptRequest, request, e);
         }
         return afterIdentity(call, attemptRequest, finalHook, resolvedAuthScheme.identity(), resolvedAuthScheme);
     }
@@ -256,7 +256,8 @@ final class ClientPipeline<RequestT, ResponseT> {
             IdentityResult<?> identityResult,
             ResolvedScheme<?, RequestT> resolvedAuthScheme
     ) {
-        RequestT req;
+        // The latest request, passed to the completion hooks if this attempt fails.
+        RequestT req = requestHook.request();
         try {
             // This throws if no identity was found.
             var identity = identityResult.unwrap();
@@ -295,7 +296,7 @@ final class ClientPipeline<RequestT, ResponseT> {
             setIdemTokenValue(call.operation, call.context, call.input);
             call.interceptor.readBeforeTransmit(updatedHook.withRequest(req));
         } catch (RuntimeException e) {
-            return failAttempt(call, attemptRequest, requestHook.request(), e);
+            return failAttempt(call, attemptRequest, req, e);
         }
 
         ResponseT response;
