@@ -75,6 +75,10 @@
   retry or return. An already consumed, non-replayable request body blocks a
   retry and preserves the original failure.
   ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Read interceptor hooks now invoke every registered interceptor even if one
+  throws. The last exception is propagated, and earlier exceptions are
+  suppressed or logged when suppression is disabled.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 * Fixed a `NullPointerException` when serializing a document read from
   CBOR that has a null map value. The MCP server hit this for any tool
   whose RpcV2 CBOR output had a null inside a document member.
