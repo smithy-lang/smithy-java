@@ -11,9 +11,9 @@ smithy-gradle-plugins = "1.5.0"
 assertj = "3.27.7"
 jackson = "3.3.0"
 fastdoubleparser = "2.0.1"
-netty = "4.2.21.Final"
+netty = "4.2.22.Final"
 dep-analysis = "3.21.0"
-aws-sdk = "2.60.2"
+aws-sdk = "2.61.1"
 osdetector = "1.7.3"
 accp = "2.4.1" # Amazon Corretto Crypto Provider
 jreleaser = "1.27.0"
@@ -28,7 +28,7 @@ opentelemetry = "1.68.0"
 jspecify = "1.0.1"
 commonmark = "0.33.0"
 jsoup = "1.24.1"
-aws-api-models = "1.0.367"
+aws-api-models = "1.0.371"
 
 [libraries]
 smithy-model = { module = "software.amazon.smithy:smithy-model", version.ref = "smithy" }
