@@ -9,7 +9,8 @@ import java.nio.ByteBuffer;
 
 /**
  * Utility for walking through bytecode instructions, understanding instruction boundaries
- * and operand sizes. This prevents misinterpreting operands as opcodes.
+ * and operand sizes. This prevents misinterpreting operands as opcodes. Instruction layouts come from
+ * {@link Opcodes#operandWidths}.
  */
 final class BytecodeWalker {
     private final ByteBuffer code;
@@ -80,149 +81,22 @@ final class BytecodeWalker {
         if (getInstructionLength() < 0) {
             return 0;
         }
-        byte opcode = currentOpcode();
-        return switch (opcode) {
-            case Opcodes.NOT, Opcodes.ISSET, Opcodes.LIST0, Opcodes.LIST1, Opcodes.LIST2, Opcodes.MAP0, Opcodes.MAP1,
-                    Opcodes.MAP2, Opcodes.MAP3, Opcodes.MAP4, Opcodes.IS_TRUE, Opcodes.EQUALS, Opcodes.STRING_EQUALS,
-                    Opcodes.BOOLEAN_EQUALS, Opcodes.IS_VALID_HOST_LABEL, Opcodes.PARSE_URL, Opcodes.URI_ENCODE,
-                    Opcodes.RETURN_ERROR, Opcodes.RETURN_VALUE, Opcodes.SPLIT ->
-                0;
-            case Opcodes.LOAD_CONST, Opcodes.SET_REGISTER, Opcodes.LOAD_REGISTER, Opcodes.TEST_REGISTER_ISSET,
-                    Opcodes.TEST_REGISTER_NOT_SET, Opcodes.LISTN, Opcodes.MAPN, Opcodes.STRUCTN, Opcodes.FN0,
-                    Opcodes.FN1, Opcodes.FN2, Opcodes.FN3, Opcodes.FN, Opcodes.GET_INDEX,
-                    Opcodes.TEST_REGISTER_IS_TRUE, Opcodes.TEST_REGISTER_IS_FALSE, Opcodes.RETURN_ENDPOINT,
-                    Opcodes.LOAD_CONST_W, Opcodes.GET_PROPERTY, Opcodes.JNN_OR_POP, Opcodes.GET_NEGATIVE_INDEX,
-                    Opcodes.JMP_IF_FALSE, Opcodes.JUMP, Opcodes.SET_REG_RETURN, Opcodes.BUILD_URI,
-                    Opcodes.RESOLVE_TEMPLATE ->
-                1;
-            case Opcodes.GET_PROPERTY_REG, Opcodes.GET_INDEX_REG, Opcodes.GET_NEGATIVE_INDEX_REG,
-                    Opcodes.STRING_EQUALS_REG_CONST ->
-                2;
-            case Opcodes.SUBSTRING, Opcodes.SPLIT_GET, Opcodes.SELECT_BOOL_REG -> 3;
-            case Opcodes.SUBSTRING_EQ -> 5;
-            default -> -1;
-        };
+        return Opcodes.operandWidths(currentOpcode()).length;
     }
 
     public int getOperand(int index) {
         byte opcode = currentOpcode();
-
-        switch (opcode) {
-            // Single byte operand instructions
-            case Opcodes.LOAD_CONST:
-            case Opcodes.SET_REGISTER:
-            case Opcodes.LOAD_REGISTER:
-            case Opcodes.TEST_REGISTER_ISSET:
-            case Opcodes.TEST_REGISTER_NOT_SET:
-            case Opcodes.LISTN:
-            case Opcodes.MAPN:
-            case Opcodes.STRUCTN:
-            case Opcodes.FN0:
-            case Opcodes.FN1:
-            case Opcodes.FN2:
-            case Opcodes.FN3:
-            case Opcodes.FN:
-            case Opcodes.GET_INDEX:
-            case Opcodes.TEST_REGISTER_IS_TRUE:
-            case Opcodes.TEST_REGISTER_IS_FALSE:
-            case Opcodes.RETURN_ENDPOINT:
-            case Opcodes.SET_REG_RETURN:
-                if (index == 0) {
-                    return code.get(pc + 1) & 0xFF;
-                }
-                break;
-
-            // Two byte operand instructions
-            case Opcodes.LOAD_CONST_W:
-            case Opcodes.GET_PROPERTY:
-            case Opcodes.JNN_OR_POP:
-            case Opcodes.BUILD_URI:
-                if (index == 0) {
-                    return ((code.get(pc + 1) & 0xFF) << 8) | (code.get(pc + 2) & 0xFF);
-                }
-                break;
-
-            // Mixed operand instructions
-            case Opcodes.GET_PROPERTY_REG:
-            case Opcodes.STRING_EQUALS_REG_CONST:
-                if (index == 0) {
-                    return code.get(pc + 1) & 0xFF; // register
-                } else if (index == 1) {
-                    return ((code.get(pc + 2) & 0xFF) << 8) | (code.get(pc + 3) & 0xFF); // const/property index
-                }
-                break;
-
-            case Opcodes.GET_INDEX_REG:
-                if (index == 0) {
-                    return code.get(pc + 1) & 0xFF; // register
-                } else if (index == 1) {
-                    return code.get(pc + 2) & 0xFF; // index
-                }
-                break;
-
-            case Opcodes.RESOLVE_TEMPLATE:
-                if (index == 0) {
-                    return code.get(pc + 1) & 0xFF; // arg count
-                }
-                break;
-
-            case Opcodes.SUBSTRING:
-                if (index >= 0 && index < 3) {
-                    return code.get(pc + 1 + index) & 0xFF;
-                }
-                break;
-
-            case Opcodes.GET_NEGATIVE_INDEX:
-                if (index == 0) {
-                    return code.get(pc + 1) & 0xFF;
-                }
-                break;
-
-            case Opcodes.GET_NEGATIVE_INDEX_REG:
-                if (index == 0) {
-                    return code.get(pc + 1) & 0xFF; // register
-                } else if (index == 1) {
-                    return code.get(pc + 2) & 0xFF; // index
-                }
-                break;
-
-            case Opcodes.JMP_IF_FALSE:
-            case Opcodes.JUMP:
-                if (index == 0) {
-                    return ((code.get(pc + 1) & 0xFF) << 8) | (code.get(pc + 2) & 0xFF);
-                }
-                break;
-
-            case Opcodes.SUBSTRING_EQ:
-                if (index >= 0 && index < 4) {
-                    return code.get(pc + 1 + index) & 0xFF;
-                } else if (index == 4) {
-                    return ((code.get(pc + 5) & 0xFF) << 8) | (code.get(pc + 6) & 0xFF);
-                }
-                break;
-
-            case Opcodes.SPLIT_GET:
-                if (index == 0) {
-                    return code.get(pc + 1) & 0xFF; // register
-                } else if (index == 1) {
-                    return ((code.get(pc + 2) & 0xFF) << 8) | (code.get(pc + 3) & 0xFF); // delimiter const
-                } else if (index == 2) {
-                    return code.get(pc + 4) & 0xFF; // index (will be cast to signed byte by caller)
-                }
-                break;
-
-            case Opcodes.SELECT_BOOL_REG:
-                if (index == 0) {
-                    return code.get(pc + 1) & 0xFF; // register
-                } else if (index == 1) {
-                    return ((code.get(pc + 2) & 0xFF) << 8) | (code.get(pc + 3) & 0xFF); // true const
-                } else if (index == 2) {
-                    return ((code.get(pc + 4) & 0xFF) << 8) | (code.get(pc + 5) & 0xFF); // false const
-                }
-                break;
+        byte[] widths = Opcodes.operandWidths(opcode);
+        if (widths == null || index < 0 || index >= widths.length) {
+            throw new IllegalArgumentException("Invalid operand index " + index + " for opcode " + opcode);
         }
-
-        throw new IllegalArgumentException("Invalid operand index " + index + " for opcode " + opcode);
+        int offset = pc + 1;
+        for (int i = 0; i < index; i++) {
+            offset += widths[i];
+        }
+        return widths[index] == 1
+                ? code.get(offset) & 0xFF
+                : ((code.get(offset) & 0xFF) << 8) | (code.get(offset + 1) & 0xFF);
     }
 
     public int getJumpTarget() {
@@ -242,27 +116,6 @@ final class BytecodeWalker {
     }
 
     public static int getInstructionLength(byte opcode) {
-        return switch (opcode) {
-            case Opcodes.NOT, Opcodes.ISSET, Opcodes.LIST0, Opcodes.LIST1, Opcodes.LIST2, Opcodes.MAP0, Opcodes.MAP1,
-                    Opcodes.MAP2, Opcodes.MAP3, Opcodes.MAP4, Opcodes.IS_TRUE, Opcodes.EQUALS, Opcodes.STRING_EQUALS,
-                    Opcodes.BOOLEAN_EQUALS, Opcodes.IS_VALID_HOST_LABEL, Opcodes.PARSE_URL, Opcodes.URI_ENCODE,
-                    Opcodes.RETURN_ERROR, Opcodes.RETURN_VALUE, Opcodes.SPLIT ->
-                1;
-            case Opcodes.LOAD_CONST, Opcodes.SET_REGISTER, Opcodes.LOAD_REGISTER, Opcodes.TEST_REGISTER_ISSET,
-                    Opcodes.TEST_REGISTER_NOT_SET, Opcodes.LISTN, Opcodes.MAPN, Opcodes.STRUCTN, Opcodes.FN0,
-                    Opcodes.FN1, Opcodes.FN2, Opcodes.FN3, Opcodes.FN, Opcodes.GET_INDEX,
-                    Opcodes.TEST_REGISTER_IS_TRUE, Opcodes.TEST_REGISTER_IS_FALSE, Opcodes.RETURN_ENDPOINT,
-                    Opcodes.GET_NEGATIVE_INDEX, Opcodes.SET_REG_RETURN, Opcodes.RESOLVE_TEMPLATE ->
-                2;
-            case Opcodes.LOAD_CONST_W, Opcodes.GET_PROPERTY, Opcodes.JNN_OR_POP, Opcodes.GET_INDEX_REG,
-                    Opcodes.GET_NEGATIVE_INDEX_REG, Opcodes.JMP_IF_FALSE, Opcodes.JUMP, Opcodes.BUILD_URI ->
-                3;
-            case Opcodes.GET_PROPERTY_REG, Opcodes.SUBSTRING, Opcodes.STRING_EQUALS_REG_CONST ->
-                4;
-            case Opcodes.SPLIT_GET -> 5;
-            case Opcodes.SELECT_BOOL_REG -> 6;
-            case Opcodes.SUBSTRING_EQ -> 7;
-            default -> -1;
-        };
+        return Opcodes.instructionLength(opcode);
     }
 }

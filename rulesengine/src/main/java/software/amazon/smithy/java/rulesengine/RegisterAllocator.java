@@ -22,17 +22,16 @@ final class RegisterAllocator {
 
     // Allocate an input parameter register.
     byte allocate(String name, boolean required, Object defaultValue, String builtin, boolean temp) {
-        if (registryIndex.containsKey(name)) {
-            throw new RulesEvaluationError("Duplicate variable name found in rules: " + name);
-        } else if (registry.size() >= 256) {
+        if (registry.size() >= 256) {
             throw new IllegalStateException("Too many registers: " + registry.size());
+        }
+        byte index = (byte) registry.size();
+        if (registryIndex.putIfAbsent(name, index) != null) {
+            throw new RulesEvaluationError("Duplicate variable name found in rules: " + name);
         }
         // Resolve builtin key at compile time
         Context.Key<?> builtinKey = builtin != null ? builtinKeys.get(builtin) : null;
-        var register = new RegisterDefinition(name, required, defaultValue, builtin, builtinKey, temp);
-        byte index = (byte) registry.size();
-        registryIndex.put(name, index);
-        registry.add(register);
+        registry.add(new RegisterDefinition(name, required, defaultValue, builtin, builtinKey, temp));
         return index;
     }
 
