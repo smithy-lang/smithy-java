@@ -13,13 +13,18 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.sameInstance;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -27,6 +32,7 @@ import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.FieldSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.smithy.java.auth.api.SignResult;
@@ -49,6 +55,7 @@ import software.amazon.smithy.java.client.core.interceptors.ResponseHook;
 import software.amazon.smithy.java.client.http.JavaHttpClientTransport;
 import software.amazon.smithy.java.client.http.mock.MockPlugin;
 import software.amazon.smithy.java.client.http.mock.MockQueue;
+import software.amazon.smithy.java.client.http.mock.MockedResult;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.error.CallException;
 import software.amazon.smithy.java.core.schema.ApiOperation;
@@ -120,6 +127,299 @@ public class ClientPipelineTest {
             .discoverModels()
             .assemble()
             .unwrap();
+
+    // These cases use the same expectations on the merge base and the PR head. The control cases
+    // pin existing behavior, and the failure cases pin the intended behavior on the changed paths.
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void differentialFirstAttemptPreservesHeaders(boolean removeContentType) throws IOException {
+        var trace = new ArrayList<String>();
+        var queue = new MockQueue().enqueue(differentialSuccessResponse());
+        var mock = MockPlugin.builder().addQueue(queue).build();
+        var payload = "{\"id\":\"1\"}";
+        var client = differentialClient(mock, "/")
+                .addInterceptor(new ClientInterceptor() {
+                    @Override
+                    public <RequestT> RequestT modifyBeforeRetryLoop(RequestHook<?, ?, RequestT> hook) {
+                        var request = ((HttpRequest) hook.request()).toModifiable();
+                        request.setBody(DataStream.ofString(payload, "application/json"));
+                        if (removeContentType) {
+                            request.headers().removeHeader("content-type");
+                        }
+                        return hook.asRequestType(request);
+                    }
+                })
+                .addInterceptor(recordingInterceptor(trace))
+                .retryStrategy(RetryStrategy.noRetries())
+                .build();
+
+        var output = client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        assertThat(output.getMember("id").asString(), equalTo("1"));
+        assertThat(trace, equalTo(SUCCESSFUL_COMPLETION_TRACE));
+        assertThat(mock.getRequests(), hasSize(1));
+        var request = mock.getRequests().getFirst().request();
+        assertThat(request.method(), equalTo("POST"));
+        assertThat(request.uri().getPath(), equalTo("/s"));
+        try (var body = request.body().asInputStream()) {
+            assertThat(new String(body.readAllBytes(), StandardCharsets.UTF_8), equalTo(payload));
+        }
+        Assertions.assertEquals(removeContentType ? null : "application/json", request.headers().contentType());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "/, false, /s",
+            "/prefix, false, /prefix/s",
+            "/prefix, true, /prefix/s"
+    })
+    public void differentialTransportRetryUsesOriginalPath(
+            String endpointPath,
+            boolean wrapProtocol,
+            String expectedPath
+    ) {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        ClientProtocol<HttpRequest, HttpResponse> protocol = new RestJsonClientProtocol(service);
+        if (wrapProtocol) {
+            protocol = new CapturingProtocol(protocol, new ArrayList<>(), new ArrayList<>());
+        }
+        var trace = new ArrayList<String>();
+        var queue = new MockQueue()
+                .enqueueError(new ConnectException("first send"))
+                .enqueue(differentialSuccessResponse());
+        var mock = MockPlugin.builder().addQueue(queue).build();
+        var client = differentialClient(mock, endpointPath)
+                .protocol(protocol)
+                .addInterceptor(recordingInterceptor(trace))
+                .retryStrategy(differentialRetryStrategy(trace))
+                .build();
+
+        var output = client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        assertThat(output.getMember("id").asString(), equalTo("1"));
+        var expected = new ArrayList<>(List.of(
+                "modifyBeforeAttemptCompletion:ConnectTimeoutException",
+                "readAfterAttempt:ConnectTimeoutException",
+                "refreshRetryToken:ConnectTimeoutException"));
+        expected.addAll(SUCCESSFUL_COMPLETION_TRACE);
+        assertThat(trace, equalTo(expected));
+        var paths = mock.getRequests().stream().map(request -> request.request().uri().getPath()).toList();
+        assertThat(paths, contains(expectedPath, expectedPath));
+    }
+
+    @Test
+    public void differentialPostResponseRetryReleasesFirstBody() {
+        var closed = new AtomicBoolean();
+        var closedBeforeAttempt = new ArrayList<Boolean>();
+        var closedInCompletion = new ArrayList<Boolean>();
+        var trace = new ArrayList<String>();
+        var stream = new ByteArrayInputStream(new byte[] {1}) {
+            @Override
+            public void close() {
+                closed.set(true);
+            }
+        };
+        var queue = new MockQueue()
+                .enqueue(HttpResponse.create()
+                        .setStatusCode(200)
+                        .setBody(DataStream.ofInputStream(stream))
+                        .toUnmodifiable())
+                .enqueue(differentialSuccessResponse());
+        var mock = MockPlugin.builder().addQueue(queue).build();
+        var client = differentialClient(mock, "/")
+                .addInterceptor(recordingInterceptor(trace))
+                .addInterceptor(new ClientInterceptor() {
+                    @Override
+                    public void readBeforeAttempt(RequestHook<?, ?, ?> hook) {
+                        closedBeforeAttempt.add(closed.get());
+                    }
+
+                    @Override
+                    public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                        if (closedBeforeAttempt.size() == 1) {
+                            throw new CallException("first response rejected");
+                        }
+                    }
+
+                    @Override
+                    public void readAfterAttempt(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                        if (error != null) {
+                            closedInCompletion.add(closed.get());
+                        }
+                    }
+                })
+                .retryStrategy(differentialRetryStrategy(trace))
+                .build();
+
+        var output = client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        assertThat(output.getMember("id").asString(), equalTo("1"));
+        assertThat(mock.getRequests(), hasSize(2));
+        var expected = new ArrayList<>(List.of(
+                "readAfterTransmit",
+                "modifyBeforeAttemptCompletion:CallException",
+                "readAfterAttempt:CallException",
+                "refreshRetryToken:CallException"));
+        expected.addAll(SUCCESSFUL_COMPLETION_TRACE);
+        assertThat(trace, equalTo(expected));
+        assertThat("Response body still open during failed attempt completion", closedInCompletion, contains(false));
+        assertThat("Response body closed before each attempt", closedBeforeAttempt, contains(false, true));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void differentialPostResponseRetryRespectsReplacementBodyReplayability(boolean replayable) {
+        var payload = "{\"id\":\"1\"}";
+        var bytes = payload.getBytes(StandardCharsets.UTF_8);
+        var requestBody = replayable
+                ? DataStream.ofBytes(bytes, "application/json")
+                : DataStream.ofInputStream(new ByteArrayInputStream(bytes), "application/json", bytes.length);
+        var sentBodies = new ArrayList<String>();
+        var retryTrace = new ArrayList<String>();
+        var mock = MockPlugin.builder()
+                .addMatcher(exchange -> {
+                    try (var body = exchange.request().body().asInputStream()) {
+                        sentBodies.add(new String(body.readAllBytes(), StandardCharsets.UTF_8));
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                    return new MockedResult.Response(differentialSuccessResponse());
+                })
+                .build();
+        var failure = new CallException("first response rejected");
+        var client = differentialClient(mock, "/")
+                .addInterceptor(new ClientInterceptor() {
+                    @Override
+                    public <RequestT> RequestT modifyBeforeRetryLoop(RequestHook<?, ?, RequestT> hook) {
+                        var request = ((HttpRequest) hook.request()).toModifiable();
+                        return hook.asRequestType(request.setBody(requestBody));
+                    }
+
+                    @Override
+                    public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                        if (sentBodies.size() == 1) {
+                            throw failure;
+                        }
+                    }
+                })
+                .retryStrategy(differentialRetryStrategy(retryTrace))
+                .build();
+        var input = Document.ofObject(Map.of("id", "1"));
+
+        if (replayable) {
+            var output = client.call("GetSprocket", input);
+
+            assertThat(output.getMember("id").asString(), equalTo("1"));
+            assertThat(sentBodies, contains(payload, payload));
+            assertThat(retryTrace, contains("refreshRetryToken:CallException"));
+        } else {
+            var thrown = Assertions.assertThrows(RuntimeException.class,
+                    () -> client.call("GetSprocket", input));
+
+            Assertions.assertAll(
+                    () -> Assertions.assertSame(failure, thrown),
+                    () -> assertThat(mock.getRequests(), hasSize(1)),
+                    () -> assertThat(sentBodies, contains(payload)),
+                    () -> assertThat(retryTrace, hasSize(0)));
+        }
+    }
+
+    @Test
+    public void differentialCompletionHooksSeeReplacementResponse() {
+        var transportClosed = new AtomicBoolean();
+        var replacementClosed = new AtomicBoolean();
+        var original = HttpResponse.create()
+                .setStatusCode(200)
+                .setBody(closeTrackingBody(transportClosed))
+                .toUnmodifiable();
+        var replacement = HttpResponse.create()
+                .setStatusCode(202)
+                .setBody(closeTrackingBody(replacementClosed))
+                .toUnmodifiable();
+        var statusCodes = new ArrayList<Integer>();
+        var failure = new CallException("failed before deserialization");
+        var queue = new MockQueue().enqueue(original);
+        var mock = MockPlugin.builder().addQueue(queue).build();
+        var client = differentialClient(mock, "/")
+                .addInterceptor(new ClientInterceptor() {
+                    @Override
+                    public <ResponseT> ResponseT modifyBeforeDeserialization(ResponseHook<?, ?, ?, ResponseT> hook) {
+                        return hook.asResponseType(replacement);
+                    }
+
+                    @Override
+                    public void readBeforeDeserialization(ResponseHook<?, ?, ?, ?> hook) {
+                        statusCodes.add(((HttpResponse) hook.response()).statusCode());
+                        throw failure;
+                    }
+
+                    @Override
+                    public void readAfterAttempt(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                        statusCodes.add(((HttpResponse) hook.response()).statusCode());
+                    }
+
+                    @Override
+                    public void readAfterExecution(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+                        statusCodes.add(((HttpResponse) hook.response()).statusCode());
+                        Assertions.assertFalse(transportClosed.get());
+                        Assertions.assertFalse(replacementClosed.get());
+                    }
+                })
+                .retryStrategy(RetryStrategy.noRetries())
+                .build();
+
+        var thrown = Assertions.assertThrows(CallException.class,
+                () -> client.call("GetSprocket", Document.ofObject(Map.of("id", "1"))));
+
+        Assertions.assertSame(failure, thrown);
+        assertThat(statusCodes, contains(202, 202, 202));
+        Assertions.assertTrue(transportClosed.get());
+        Assertions.assertTrue(replacementClosed.get());
+    }
+
+    private static DataStream closeTrackingBody(AtomicBoolean closed) {
+        return DataStream.ofInputStream(new ByteArrayInputStream(new byte[] {1}) {
+            @Override
+            public void close() {
+                closed.set(true);
+            }
+        });
+    }
+
+    private static final List<String> SUCCESSFUL_COMPLETION_TRACE = List.of(
+            "readAfterTransmit",
+            "modifyBeforeAttemptCompletion:null",
+            "readAfterAttempt:null",
+            "modifyBeforeCompletion:null",
+            "readAfterExecution:null");
+
+    private static DynamicClient.Builder differentialClient(MockPlugin mock, String endpointPath) {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        return DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .protocol(new RestJsonClientProtocol(service))
+                .addPlugin(mock)
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081" + endpointPath))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH);
+    }
+
+    private static HttpResponse differentialSuccessResponse() {
+        return HttpResponse.create()
+                .setStatusCode(200)
+                .setBody(DataStream.ofString("{\"id\":\"1\"}"))
+                .toUnmodifiable();
+    }
+
+    private static RetryStrategy differentialRetryStrategy(List<String> trace) {
+        return new DelegatingRetryStrategy(retryingStrategy(2)) {
+            @Override
+            public RefreshRetryTokenResponse refreshRetryToken(RefreshRetryTokenRequest request) {
+                trace.add("refreshRetryToken:" + request.failure().getClass().getSimpleName());
+                return super.refreshRetryToken(request);
+            }
+        };
+    }
 
     @Test
     public void canShortCircuitRequests() {

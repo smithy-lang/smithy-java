@@ -54,11 +54,6 @@ public abstract class HttpClientProtocol implements ClientProtocol<HttpRequest, 
         return request.body() instanceof PooledDataStream pooled ? pooled : null;
     }
 
-    @Override
-    public HttpRequest unmodifiableRequest(HttpRequest request) {
-        return request.toUnmodifiable();
-    }
-
     /**
      * Copies a pooled request body so the request remains readable after the call completes.
      *

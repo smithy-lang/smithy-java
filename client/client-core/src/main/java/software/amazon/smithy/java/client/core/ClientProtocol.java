@@ -88,21 +88,6 @@ public interface ClientProtocol<RequestT, ResponseT> {
     }
 
     /**
-     * Returns an unmodifiable version of the request, or the request itself if it is already unmodifiable.
-     *
-     * <p>The pipeline starts each attempt from this request and passes it to the attempt's interceptor hooks, signer
-     * and {@link #setServiceEndpoint}. A step that changes the request makes a modifiable copy first
-     * (copy-on-write), so a retry starts from the request the failed attempt started with. The default returns the
-     * request as is, which is only safe when the request type can't be changed.
-     *
-     * @param request request the attempt starts with
-     * @return an unmodifiable request with the same contents
-     */
-    default RequestT unmodifiableRequest(RequestT request) {
-        return request;
-    }
-
-    /**
      * Deserializes the output from the transport response or throws a modeled or unmodeled exception.
      *
      * <p>For modeled exceptions, the {@code errorRegistry} can be used to build the error. If the errorRegistry is null
