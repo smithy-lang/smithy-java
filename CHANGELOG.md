@@ -85,10 +85,15 @@
 * Fixed retries to start from the request the failed attempt started with.
   Before, a retry reused the request as changed by that attempt's signing
   and `modifyBeforeTransmit`. Each attempt now starts from an unmodifiable
-  request (copy-on-write, through the new `ClientProtocol.unmodifiableRequest`),
+  request (copy-on-write, through `MessageExchange.unmodifiableRequest`),
   so a hook, signer or protocol step that changes the request in place no
   longer changes the request the retry starts from. For example, a retry
   against an endpoint with a path no longer sends the path twice.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* A failure in an interceptor before deserialization now gives completion
+  hooks the latest response and closes any abandoned response bodies before a
+  retry or return. An already consumed, non-replayable request body blocks a
+  retry and preserves the original failure.
   ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 
 ## 1.9.1 (11/18/2026)

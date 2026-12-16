@@ -221,11 +221,6 @@ public final class MockPlugin implements ClientPlugin {
         }
 
         @Override
-        public HttpRequest unmodifiableRequest(HttpRequest request) {
-            return delegate.unmodifiableRequest(request);
-        }
-
-        @Override
         public <I extends SerializableStruct, O extends SerializableStruct> O deserializeResponse(
                 ApiOperation<I, O> operation,
                 Context context,
