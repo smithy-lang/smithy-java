@@ -77,19 +77,28 @@ public final class Prompt {
     public GetPromptResult getPromptResult(Document arguments, Document requestId) {
         return proxy == null
                 ? buildLocalPromptResult(arguments)
-                : getPromptResult(arguments, requestId, McpMetadata.EMPTY, proxy.protocol());
+                : getPromptResult(
+                        arguments,
+                        requestId,
+                        McpMetadata.EMPTY,
+                        proxy.protocol(),
+                        McpRemoteClient.ServerRequestRouting.NONE);
     }
 
     GetPromptResult getPromptResult(
             Document arguments,
             Document requestId,
             McpMetadata metadata,
-            McpProtocol protocol
+            McpProtocol protocol,
+            McpRemoteClient.ServerRequestRouting routing
     ) {
         if (proxy != null) {
-            return proxy.forwarding(
-                    protocol,
-                    () -> delegateToProxy(arguments, requestId, metadata));
+            // Scope callbacks to this outer call when the remote client is shared.
+            return proxy.withServerRequestRouting(
+                    routing,
+                    () -> proxy.forwarding(
+                            protocol,
+                            () -> delegateToProxy(arguments, requestId, metadata)));
         }
         return buildLocalPromptResult(arguments);
     }

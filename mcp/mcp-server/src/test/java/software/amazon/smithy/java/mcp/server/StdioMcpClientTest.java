@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.mcp.server;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -20,6 +21,12 @@ import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.mcp.model.JsonRpcRequest;
 
 class StdioMcpClientTest {
+
+    @Test
+    void doesNotSupportServerRequests() {
+        var client = StdioMcpClient.builder().name("subprocess").command("true").build();
+        assertFalse(client.supportsServerRequests());
+    }
 
     @Test
     void requestKeysSupportEveryValidNumericId() {
