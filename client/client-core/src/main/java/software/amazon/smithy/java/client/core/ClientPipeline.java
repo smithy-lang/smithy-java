@@ -201,9 +201,12 @@ final class ClientPipeline<RequestT, ResponseT> {
             ClientCall<I, O> call,
             RequestHook<I, O, RequestT> requestHook
     ) {
-        // A retry starts again from this request, not from one that hooks or signing changed during this attempt.
-        var attemptRequest = requestHook.request();
+        // A retry starts again from this request. It is unmodifiable, so a hook, the signer or the protocol that
+        // changes it makes a copy first, and an attempt that changes nothing copies nothing.
+        var attemptRequest = protocol.unmodifiableRequest(requestHook.request());
         var request = attemptRequest;
+        // Build the hook directly: withRequest keeps the old request when the two are equal.
+        requestHook = new RequestHook<>(call.operation, call.context, requestHook.input(), attemptRequest);
         call.context.put(CallContext.RESPONSE_ERROR_CODE, null);
 
         RequestHook<I, O, RequestT> finalHook;
