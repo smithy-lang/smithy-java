@@ -32,6 +32,7 @@ import software.amazon.smithy.java.core.serde.event.FrameProcessor;
 import software.amazon.smithy.java.endpoints.Endpoint;
 import software.amazon.smithy.java.endpoints.EndpointAuthScheme;
 import software.amazon.smithy.java.endpoints.EndpointResolverParams;
+import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.logging.InternalLogger;
@@ -60,6 +61,7 @@ final class ClientPipeline<RequestT, ResponseT> {
 
     private final ClientProtocol<RequestT, ResponseT> protocol;
     private final ClientTransport<RequestT, ResponseT> transport;
+    private final MessageExchange<RequestT, ResponseT> exchange;
 
     /**
      * @param protocol  Protocol used to serialize requests and deserialize responses.
@@ -68,6 +70,7 @@ final class ClientPipeline<RequestT, ResponseT> {
     ClientPipeline(ClientProtocol<RequestT, ResponseT> protocol, ClientTransport<RequestT, ResponseT> transport) {
         this.protocol = Objects.requireNonNull(protocol);
         this.transport = Objects.requireNonNull(transport);
+        this.exchange = protocol.messageExchange();
     }
 
     /**
@@ -203,7 +206,7 @@ final class ClientPipeline<RequestT, ResponseT> {
     ) {
         // A retry starts again from this request. It is unmodifiable, so a hook, the signer or the protocol that
         // changes it makes a copy first, and an attempt that changes nothing copies nothing.
-        var attemptRequest = protocol.unmodifiableRequest(requestHook.request());
+        var attemptRequest = exchange.unmodifiableRequest(requestHook.request());
         var request = attemptRequest;
         // Build the hook directly: withRequest keeps the old request when the two are equal.
         requestHook = new RequestHook<>(call.operation, call.context, requestHook.input(), attemptRequest);
@@ -249,7 +252,7 @@ final class ClientPipeline<RequestT, ResponseT> {
                 request,
                 null,
                 null);
-        return completeAttempt(call, attemptRequest, outputHook, error, call.interceptor);
+        return completeAttempt(call, attemptRequest, outputHook, error, call.interceptor, null, null);
     }
 
     private <I extends SerializableStruct, O extends SerializableStruct> O afterIdentity(
@@ -520,12 +523,15 @@ final class ClientPipeline<RequestT, ResponseT> {
         Context context = call.context;
         var responseHook = new ResponseHook<>(call.operation, context, input, request, response);
 
-        ResponseT modifiedResponse;
+        var transportBody = exchange.responseBody(response);
+        ResponseT modifiedResponse = response;
         try {
             interceptor.readAfterTransmit(responseHook);
 
             modifiedResponse = interceptor.modifyBeforeDeserialization(responseHook);
-            responseHook = responseHook.withResponse(modifiedResponse);
+            if (modifiedResponse != response) {
+                responseHook = new ResponseHook<>(call.operation, context, input, request, modifiedResponse);
+            }
 
             interceptor.readBeforeDeserialization(responseHook);
         } catch (RuntimeException e) {
@@ -534,9 +540,15 @@ final class ClientPipeline<RequestT, ResponseT> {
                     context,
                     input,
                     request,
-                    response,
+                    modifiedResponse,
                     null);
-            return completeAttempt(call, attemptRequest, outputHook, e, interceptor);
+            return completeAttempt(call,
+                    attemptRequest,
+                    outputHook,
+                    e,
+                    interceptor,
+                    transportBody,
+                    exchange.responseBody(modifiedResponse));
         }
 
         O shape = null;
@@ -556,7 +568,7 @@ final class ClientPipeline<RequestT, ResponseT> {
             error = swapError("readAfterDeserialization", error, e);
         }
 
-        return completeAttempt(call, attemptRequest, outputHook, error, interceptor);
+        return completeAttempt(call, attemptRequest, outputHook, error, interceptor, null, null);
     }
 
     /**
@@ -570,60 +582,86 @@ final class ClientPipeline<RequestT, ResponseT> {
             RequestT attemptRequest,
             OutputHook<I, O, RequestT, ResponseT> outputHook,
             RuntimeException error,
-            ClientInterceptor interceptor
+            ClientInterceptor interceptor,
+            DataStream abandonedBody,
+            DataStream replacementBody
     ) {
-        O shape;
         try {
-            shape = interceptor.modifyBeforeAttemptCompletion(outputHook, error);
-            outputHook = outputHook.withOutput(shape);
-            // The expectation is that errors are re-thrown by hooks, or else they are disassociated.
-            error = null;
-        } catch (RuntimeException e) {
-            error = swapError("modifyBeforeAttemptCompletion", error, e);
-        }
-
-        try {
-            interceptor.readAfterAttempt(outputHook, error);
-        } catch (RuntimeException e) {
-            error = swapError("readAfterAttempt", error, e);
-        }
-
-        // 9.a If error is a retryable failure:
-        if (error != null && !call.isRetryDisallowed()) {
-            RefreshRetryTokenResponse acquireResult = null;
+            O shape;
             try {
-                var suggestedDelay = (error instanceof RetryInfo i) ? i.retryAfter() : null;
-                var acquireRequest = new RefreshRetryTokenRequest(call.retryToken, error, suggestedDelay);
-                acquireResult = call.retryStrategy.refreshRetryToken(acquireRequest);
-            } catch (TokenAcquisitionFailedException tafe) {
-                // 9.b If InterceptorContext.response() is an unretryable failure, continue to step 10.
-                // For long-polling operations, backoff before returning.
-                if (tafe.delay() != null && !tafe.delay().isZero()) {
-                    sleep(tafe.delay());
-                }
-                LOGGER.debug("Cannot acquire a retry token: {}", tafe);
-            }
-            if (acquireResult != null) {
-                // If it's retryable, keep retrying and jump to step 8a. The retry completes the execution itself,
-                // so nothing it throws is caught here.
-                return retry(call, attemptRequest, acquireResult.token(), acquireResult.delay());
-            }
-        }
-
-        // Clear out the retry token.
-        var token = call.retryToken;
-        call.setRetryToken(null);
-
-        // 9.c.i If successful: RetryStrategy: Invoke RecordSuccess.
-        if (error == null) {
-            try {
-                call.retryStrategy.recordSuccess(new RecordSuccessRequest(token));
+                shape = interceptor.modifyBeforeAttemptCompletion(outputHook, error);
+                outputHook = outputHook.withOutput(shape);
+                // The expectation is that errors are re-thrown by hooks, or else they are disassociated.
+                error = null;
             } catch (RuntimeException e) {
-                error = e;
+                error = swapError("modifyBeforeAttemptCompletion", error, e);
+            }
+
+            try {
+                interceptor.readAfterAttempt(outputHook, error);
+            } catch (RuntimeException e) {
+                error = swapError("readAfterAttempt", error, e);
+            }
+
+            // 9.a If error is a retryable failure:
+            if (error != null && !call.isRetryDisallowed() && exchange.isRequestBodyAvailable(attemptRequest)) {
+                RefreshRetryTokenResponse acquireResult = null;
+                try {
+                    var suggestedDelay = (error instanceof RetryInfo i) ? i.retryAfter() : null;
+                    var acquireRequest = new RefreshRetryTokenRequest(call.retryToken, error, suggestedDelay);
+                    acquireResult = call.retryStrategy.refreshRetryToken(acquireRequest);
+                } catch (TokenAcquisitionFailedException tafe) {
+                    // 9.b If InterceptorContext.response() is an unretryable failure, continue to step 10.
+                    // For long-polling operations, backoff before returning.
+                    if (tafe.delay() != null && !tafe.delay().isZero()) {
+                        sleep(tafe.delay());
+                    }
+                    LOGGER.debug("Cannot acquire a retry token: {}", tafe);
+                }
+                if (acquireResult != null) {
+                    // If it's retryable, keep retrying and jump to step 8a. The retry completes the execution itself,
+                    // so nothing it throws is caught here.
+                    closeResponseBodies(abandonedBody, replacementBody);
+                    abandonedBody = null;
+                    replacementBody = null;
+                    return retry(call, attemptRequest, acquireResult.token(), acquireResult.delay());
+                }
+            }
+
+            // Clear out the retry token.
+            var token = call.retryToken;
+            call.setRetryToken(null);
+
+            // 9.c.i If successful: RetryStrategy: Invoke RecordSuccess.
+            if (error == null) {
+                try {
+                    call.retryStrategy.recordSuccess(new RecordSuccessRequest(token));
+                } catch (RuntimeException e) {
+                    error = e;
+                }
+            }
+
+            return completeExecution(outputHook, error, interceptor);
+        } finally {
+            closeResponseBodies(abandonedBody, replacementBody);
+        }
+    }
+
+    private static void closeResponseBodies(DataStream original, DataStream replacement) {
+        closeResponseBody(original);
+        if (replacement != original) {
+            closeResponseBody(replacement);
+        }
+    }
+
+    private static void closeResponseBody(DataStream body) {
+        if (body != null) {
+            try {
+                body.close();
+            } catch (RuntimeException e) {
+                LOGGER.debug("Failed to close abandoned response body", e);
             }
         }
-
-        return completeExecution(outputHook, error, interceptor);
     }
 
     /**
