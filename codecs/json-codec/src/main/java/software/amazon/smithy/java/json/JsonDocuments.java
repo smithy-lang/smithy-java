@@ -145,6 +145,11 @@ public final class JsonDocuments {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record NumberDocument(Number value, JsonSettings settings, Schema schema) implements Document {
@@ -212,6 +217,11 @@ public final class JsonDocuments {
         @Override
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
         }
     }
 
@@ -281,6 +291,11 @@ public final class JsonDocuments {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record ShortDocument(short value, JsonSettings settings) implements Document {
@@ -347,6 +362,11 @@ public final class JsonDocuments {
         @Override
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
         }
     }
 
@@ -415,6 +435,11 @@ public final class JsonDocuments {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record LongDocument(long value, JsonSettings settings) implements Document {
@@ -481,6 +506,11 @@ public final class JsonDocuments {
         @Override
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
         }
     }
 
@@ -549,6 +579,11 @@ public final class JsonDocuments {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record DoubleDocument(double value, JsonSettings settings) implements Document {
@@ -616,6 +651,11 @@ public final class JsonDocuments {
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
         }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
     }
 
     record BooleanDocument(boolean value, JsonSettings settings) implements Document {
@@ -642,6 +682,11 @@ public final class JsonDocuments {
         @Override
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
         }
     }
 
@@ -682,6 +727,11 @@ public final class JsonDocuments {
         @Override
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
         }
     }
 
@@ -744,6 +794,11 @@ public final class JsonDocuments {
         @Override
         public boolean equals(Object obj) {
             return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
         }
     }
 

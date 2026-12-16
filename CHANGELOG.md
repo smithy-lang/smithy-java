@@ -38,6 +38,11 @@
   credentials, including `credential_source = Ec2InstanceMetadata`, must
   now depend on `aws-credentials-imds` directly.
   ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+* Fixed `Document` equality to be symmetric. Core, JSON, CBOR, and dynamic
+  documents now all compare type and value and ignore schemas, and equal
+  documents have the same hash code. Core documents with different
+  schemas but the same type and value are now equal.
+  ([#1506](https://github.com/smithy-lang/smithy-java/pull/1506))
 * Fixed a `NullPointerException` when serializing a document read from
   CBOR that has a null map value. The MCP server hit this for any tool
   whose RpcV2 CBOR output had a null inside a document member.

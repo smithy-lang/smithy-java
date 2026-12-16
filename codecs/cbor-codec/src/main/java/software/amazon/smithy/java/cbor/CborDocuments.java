@@ -106,7 +106,7 @@ public final class CborDocuments {
 
         @Override
         public int hashCode() {
-            return values.hashCode();
+            return Document.hashCode(this);
         }
     }
 

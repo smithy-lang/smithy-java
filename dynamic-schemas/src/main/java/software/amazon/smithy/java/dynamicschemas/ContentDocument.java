@@ -11,7 +11,6 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.RandomAccess;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -332,18 +331,12 @@ final class ContentDocument implements Document {
 
     @Override
     public boolean equals(Object o) {
-        if (this == o) {
-            return true;
-        }
-        if (!(o instanceof ContentDocument that)) {
-            return false;
-        }
-        return schema.equals(that.schema) && Objects.equals(value, that.value);
+        return Document.equals(this, o);
     }
 
     @Override
     public int hashCode() {
-        return 31 * schema.hashCode() + Objects.hashCode(value);
+        return Document.hashCode(this);
     }
 
     /**
@@ -356,6 +349,16 @@ final class ContentDocument implements Document {
      * never on the scalar/aggregate hot path, so the extra delegation here is not performance sensitive.
      */
     record SchemaDocument(Schema schema, Document document) implements Document {
+        @Override
+        public boolean equals(Object obj) {
+            return Document.equals(this, obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return Document.hashCode(this);
+        }
+
         @Override
         public ShapeType type() {
             return schema.type();
