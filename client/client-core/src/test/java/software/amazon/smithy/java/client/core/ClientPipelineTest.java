@@ -8,6 +8,7 @@ package software.amazon.smithy.java.client.core;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.sameInstance;
@@ -1399,6 +1400,110 @@ public class ClientPipelineTest {
         client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
 
         assertThat(sentPaths, contains("/prefix/s", "/prefix/s"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"modifyBeforeSigning", "modifyBeforeTransmit"})
+    public void retriesStartFromTheRequestBeforeInPlaceChanges(String changingHook) {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var sent = new ArrayList<List<String>>();
+        var failures = new ArrayList<RuntimeException>(List.of(new RetrySafeStepFailure("readAfterTransmit")));
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .protocol(new RestJsonClientProtocol(service))
+                .addPlugin(MockPlugin.builder().addQueue(okResponses(2)).build())
+                .addInterceptor(new ClientInterceptor() {
+                    @Override
+                    public <RequestT> RequestT modifyBeforeSigning(RequestHook<?, ?, RequestT> hook) {
+                        return changeInPlace(hook, "modifyBeforeSigning");
+                    }
+
+                    @Override
+                    public <RequestT> RequestT modifyBeforeTransmit(RequestHook<?, ?, RequestT> hook) {
+                        return changeInPlace(hook, "modifyBeforeTransmit");
+                    }
+
+                    @SuppressWarnings("unchecked")
+                    private <RequestT> RequestT changeInPlace(RequestHook<?, ?, RequestT> hook, String step) {
+                        if (!step.equals(changingHook)) {
+                            return hook.request();
+                        }
+                        // Changes the request it was given instead of a copy.
+                        var request = ((HttpRequest) hook.request()).toModifiable();
+                        request.addHeader("x-changed", step);
+                        request.setUri(request.uri().withPath(request.uri().getPath() + "/x"));
+                        return (RequestT) request;
+                    }
+
+                    @Override
+                    public void readBeforeTransmit(RequestHook<?, ?, ?> hook) {
+                        var request = (HttpRequest) hook.request();
+                        var seen = new ArrayList<>(request.headers().allValues("x-changed"));
+                        seen.add(request.uri().getPath());
+                        sent.add(seen);
+                    }
+
+                    @Override
+                    public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                        if (!failures.isEmpty()) {
+                            throw failures.remove(0);
+                        }
+                    }
+                })
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081/prefix"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(retryingStrategy(3))
+                .build();
+
+        client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        var once = List.of(changingHook, "/prefix/s/x");
+        assertThat(sent, contains(once, once));
+    }
+
+    @Test
+    public void attemptsShareTheStartingRequestUntilAStepChangesIt() {
+        var service = ShapeId.from("smithy.example#Sprockets");
+        var seen = new ArrayList<Object>();
+        var failures = new ArrayList<RuntimeException>(List.of(new RetrySafeStepFailure("readAfterTransmit")));
+
+        var client = DynamicClient.builder()
+                .serviceId(service)
+                .model(MODEL)
+                .protocol(new RestJsonClientProtocol(service))
+                .addPlugin(MockPlugin.builder().addQueue(okResponses(2)).build())
+                .addInterceptor(new ClientInterceptor() {
+                    @Override
+                    public void readBeforeAttempt(RequestHook<?, ?, ?> hook) {
+                        seen.add(hook.request());
+                    }
+
+                    @Override
+                    public void readBeforeSigning(RequestHook<?, ?, ?> hook) {
+                        seen.add(hook.request());
+                    }
+
+                    @Override
+                    public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+                        if (!failures.isEmpty()) {
+                            throw failures.remove(0);
+                        }
+                    }
+                })
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost:8081/prefix"))
+                .authSchemeResolver(AuthSchemeResolver.NO_AUTH)
+                .retryStrategy(retryingStrategy(3))
+                .build();
+
+        client.call("GetSprocket", Document.ofObject(Map.of("id", "1")));
+
+        // No hook changes the request before signing, so both attempts see the same instance: nothing was copied.
+        assertThat(seen, hasSize(4));
+        for (var request : seen) {
+            assertThat(request, sameInstance(seen.get(0)));
+        }
     }
 
     @ParameterizedTest
