@@ -70,6 +70,10 @@
   longer changes the request the retry starts from. For example, a retry
   against an endpoint with a path no longer sends the path twice.
   ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Fixed a `NullPointerException` when serializing a document read from
+  CBOR that has a null map value. The MCP server hit this for any tool
+  whose RpcV2 CBOR output had a null inside a document member.
+  ([#1503](https://github.com/smithy-lang/smithy-java/pull/1503))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
