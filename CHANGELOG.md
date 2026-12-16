@@ -43,6 +43,10 @@
   documents have the same hash code. Core documents with different
   schemas but the same type and value are now equal.
   ([#1506](https://github.com/smithy-lang/smithy-java/pull/1506))
+* Fixed a `NullPointerException` when serializing a document read from
+  CBOR that has a null map value. The MCP server hit this for any tool
+  whose RpcV2 CBOR output had a null inside a document member.
+  ([#1503](https://github.com/smithy-lang/smithy-java/pull/1503))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]

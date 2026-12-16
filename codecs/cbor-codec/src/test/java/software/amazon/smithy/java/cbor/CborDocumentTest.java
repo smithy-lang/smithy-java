@@ -232,7 +232,32 @@ public class CborDocumentTest {
                 Arguments.of("1"),
                 Arguments.of("1.1"),
                 Arguments.of("[1,2,3]"),
-                Arguments.of("{\"a\":1,\"b\":[1,true,-20,\"hello\"]}"));
+                Arguments.of("{\"a\":1,\"b\":[1,true,-20,\"hello\"]}"),
+                Arguments.of("{\"a\":null}"),
+                Arguments.of("[1,null,{\"a\":null}]"),
+                Arguments.of("{\"hits\":{\"max_score\":null,\"hits\":[{\"_score\":null,\"_id\":\"1\"}]}}"));
+    }
+
+    @Test
+    public void serializesNullMapValuesAsNull() {
+        var document = toCbor("{\"hits\":{\"max_score\":null,\"hits\":[null,{\"_score\":null}]}}").readDocument();
+
+        try (var jsonCodec = JsonCodec.builder().build()) {
+            assertThat(jsonCodec.serializeToString(document),
+                    equalTo("{\"hits\":{\"max_score\":null,\"hits\":[null,{\"_score\":null}]}}"));
+        }
+    }
+
+    @Test
+    public void nullMapValuesSurviveConversionToCoreDocument() {
+        var document = toCbor("{\"hits\":{\"max_score\":null,\"total\":1}}").readDocument();
+
+        var converted = Document.of(document::serializeContents);
+
+        var hits = converted.getMember("hits");
+        assertThat(hits.asStringMap().containsKey("max_score"), is(true));
+        assertThat(hits.getMember("max_score"), nullValue());
+        assertThat(hits.getMember("total").asInteger(), is(1));
     }
 
     @Test
