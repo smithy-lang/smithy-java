@@ -54,6 +54,11 @@ public abstract class HttpClientProtocol implements ClientProtocol<HttpRequest, 
         return request.body() instanceof PooledDataStream pooled ? pooled : null;
     }
 
+    @Override
+    public HttpRequest unmodifiableRequest(HttpRequest request) {
+        return request.toUnmodifiable();
+    }
+
     /**
      * Copies a pooled request body so the request remains readable after the call completes.
      *
@@ -71,8 +76,7 @@ public abstract class HttpClientProtocol implements ClientProtocol<HttpRequest, 
     @Override
     public HttpRequest setServiceEndpoint(HttpRequest request, Endpoint endpoint) {
         var merged = request.uri().withEndpoint(endpoint.uri());
-        // Copy, so a retry that starts from the same request doesn't merge the endpoint twice.
-        var modifiableRequest = request.toModifiableCopy();
+        var modifiableRequest = request.toModifiable();
         modifiableRequest.setUri(merged);
 
         // Merge in any HTTP headers found on the endpoint.
