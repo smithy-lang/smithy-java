@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.client.core.interceptors;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import software.amazon.smithy.java.client.core.ClientConfig;
@@ -196,17 +197,15 @@ final class ClientInterceptorChain implements ClientInterceptor {
 
     @Override
     public void readBeforeExecution(InputHook<?, ?> hook) {
-        RuntimeException error = null;
+        List<RuntimeException> failures = null;
         for (var interceptor : readBeforeExecutionInterceptors) {
             try {
                 interceptor.readBeforeExecution(hook);
             } catch (RuntimeException e) {
-                error = swapError("readBeforeExecution", error, e);
+                failures = recordReadFailure(failures, e);
             }
         }
-        if (error != null) {
-            throw error;
-        }
+        throwReadFailure(failures);
     }
 
     @Override
@@ -229,16 +228,28 @@ final class ClientInterceptorChain implements ClientInterceptor {
 
     @Override
     public void readBeforeSerialization(InputHook<?, ?> hook) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readBeforeSerializationInterceptors) {
-            interceptor.readBeforeSerialization(hook);
+            try {
+                interceptor.readBeforeSerialization(hook);
+            } catch (RuntimeException e) {
+                failures = recordReadFailure(failures, e);
+            }
         }
+        throwReadFailure(failures);
     }
 
     @Override
     public void readAfterSerialization(RequestHook<?, ?, ?> hook) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readAfterSerializationInterceptors) {
-            interceptor.readAfterSerialization(hook);
+            try {
+                interceptor.readAfterSerialization(hook);
+            } catch (RuntimeException e) {
+                failures = recordReadFailure(failures, e);
+            }
         }
+        throwReadFailure(failures);
     }
 
     @Override
@@ -252,17 +263,15 @@ final class ClientInterceptorChain implements ClientInterceptor {
 
     @Override
     public void readBeforeAttempt(RequestHook<?, ?, ?> hook) {
-        RuntimeException error = null;
+        List<RuntimeException> failures = null;
         for (var interceptor : readBeforeAttemptInterceptors) {
             try {
                 interceptor.readBeforeAttempt(hook);
             } catch (RuntimeException e) {
-                error = swapError("readBeforeAttempt", error, e);
+                failures = recordReadFailure(failures, e);
             }
         }
-        if (error != null) {
-            throw error;
-        }
+        throwReadFailure(failures);
     }
 
     @Override
@@ -276,16 +285,28 @@ final class ClientInterceptorChain implements ClientInterceptor {
 
     @Override
     public void readBeforeSigning(RequestHook<?, ?, ?> hook) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readBeforeSigningInterceptors) {
-            interceptor.readBeforeSigning(hook);
+            try {
+                interceptor.readBeforeSigning(hook);
+            } catch (RuntimeException e) {
+                failures = recordReadFailure(failures, e);
+            }
         }
+        throwReadFailure(failures);
     }
 
     @Override
     public void readAfterSigning(RequestHook<?, ?, ?> hook) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readAfterSigningInterceptors) {
-            interceptor.readAfterSigning(hook);
+            try {
+                interceptor.readAfterSigning(hook);
+            } catch (RuntimeException e) {
+                failures = recordReadFailure(failures, e);
+            }
         }
+        throwReadFailure(failures);
     }
 
     @Override
@@ -299,16 +320,28 @@ final class ClientInterceptorChain implements ClientInterceptor {
 
     @Override
     public void readBeforeTransmit(RequestHook<?, ?, ?> hook) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readBeforeTransmitInterceptors) {
-            interceptor.readBeforeTransmit(hook);
+            try {
+                interceptor.readBeforeTransmit(hook);
+            } catch (RuntimeException e) {
+                failures = recordReadFailure(failures, e);
+            }
         }
+        throwReadFailure(failures);
     }
 
     @Override
     public void readAfterTransmit(ResponseHook<?, ?, ?, ?> hook) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readAfterTransmitInterceptors) {
-            interceptor.readAfterTransmit(hook);
+            try {
+                interceptor.readAfterTransmit(hook);
+            } catch (RuntimeException e) {
+                failures = recordReadFailure(failures, e);
+            }
         }
+        throwReadFailure(failures);
     }
 
     @Override
@@ -322,16 +355,28 @@ final class ClientInterceptorChain implements ClientInterceptor {
 
     @Override
     public void readBeforeDeserialization(ResponseHook<?, ?, ?, ?> hook) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readBeforeDeserializationInterceptors) {
-            interceptor.readBeforeDeserialization(hook);
+            try {
+                interceptor.readBeforeDeserialization(hook);
+            } catch (RuntimeException e) {
+                failures = recordReadFailure(failures, e);
+            }
         }
+        throwReadFailure(failures);
     }
 
     @Override
     public void readAfterDeserialization(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readAfterDeserializationInterceptors) {
-            interceptor.readAfterDeserialization(hook, error);
+            try {
+                interceptor.readAfterDeserialization(hook, error);
+            } catch (RuntimeException e) {
+                failures = recordReadFailure(failures, e);
+            }
         }
+        throwReadFailure(failures);
     }
 
     @Override
@@ -348,17 +393,18 @@ final class ClientInterceptorChain implements ClientInterceptor {
 
     @Override
     public void readAfterAttempt(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
-        var originalError = error;
+        List<RuntimeException> failures = null;
         for (var interceptor : readAfterAttemptInterceptors) {
             try {
                 interceptor.readAfterAttempt(hook, error);
             } catch (RuntimeException e) {
-                error = swapError("readAfterAttempt", error, e);
+                failures = recordReadFailure(failures, e);
             }
         }
-        // No need to rethrow the original error since it's already registered as the error.
-        if (error != null && error != originalError) {
-            throw error;
+        var failure = lastReadFailure(failures);
+        // The pipeline already holds the incoming error.
+        if (failure != null && failure != error) {
+            throw failure;
         }
     }
 
@@ -376,23 +422,61 @@ final class ClientInterceptorChain implements ClientInterceptor {
 
     @Override
     public void readAfterExecution(OutputHook<?, ?, ?, ?> hook, RuntimeException error) {
+        List<RuntimeException> failures = null;
         for (var interceptor : readAfterExecutionInterceptors) {
             try {
                 interceptor.readAfterExecution(hook, error);
             } catch (RuntimeException e) {
-                error = swapError("readAfterExecution", error, e);
+                failures = recordReadFailure(failures, e);
             }
         }
-        // Always throw the error even if it's the original error.
+        var failure = lastReadFailure(failures);
+        if (failure != null) {
+            throw failure;
+        }
         if (error != null) {
             throw error;
         }
     }
 
-    private static RuntimeException swapError(String hook, RuntimeException oldE, RuntimeException newE) {
-        if (oldE != null && oldE != newE) {
-            LOGGER.trace("Replacing error after {}: {}", hook, newE.getClass().getName(), newE.getMessage());
+    private static List<RuntimeException> recordReadFailure(
+            List<RuntimeException> failures,
+            RuntimeException error
+    ) {
+        if (failures == null) {
+            failures = new ArrayList<>();
         }
-        return newE;
+        failures.add(error);
+        return failures;
+    }
+
+    private static RuntimeException lastReadFailure(List<RuntimeException> failures) {
+        if (failures == null) {
+            return null;
+        }
+        var last = failures.getLast();
+        for (int i = 0; i < failures.size() - 1; i++) {
+            var earlier = failures.get(i);
+            if (earlier != last) {
+                last.addSuppressed(earlier);
+            }
+        }
+        if (failures.size() > 1 && last.getSuppressed().length == 0) {
+            // Some exceptions disable suppression, including CallException.
+            for (int i = 0; i < failures.size() - 1; i++) {
+                var earlier = failures.get(i);
+                if (earlier != last) {
+                    LOGGER.debug("Earlier exception in read interceptor chain", earlier);
+                }
+            }
+        }
+        return last;
+    }
+
+    private static void throwReadFailure(List<RuntimeException> failures) {
+        var failure = lastReadFailure(failures);
+        if (failure != null) {
+            throw failure;
+        }
     }
 }

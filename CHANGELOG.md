@@ -95,6 +95,10 @@
   retry or return. An already consumed, non-replayable request body blocks a
   retry and preserves the original failure.
   ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Read interceptor hooks now invoke every registered interceptor even if one
+  throws. The last exception is propagated, and earlier exceptions are
+  suppressed or logged when suppression is disabled.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
