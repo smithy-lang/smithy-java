@@ -31,6 +31,11 @@ import software.amazon.smithy.java.core.schema.SerializableStruct;
  *     response messages, or "read/write" hooks, which make it possible to modify in-flight request, response, input,
  *     output, or errors.</li>
  * </ul>
+ *
+ * <p>Interceptors in a read hook chain run in registration order with the same hook input. If a read
+ * hook throws a runtime exception, the chain invokes the remaining interceptors before propagating the
+ * last exception thrown. Earlier exceptions from the same chain are suppressed or logged if the last
+ * exception disables suppression.
  */
 public interface ClientInterceptor {
 
@@ -129,7 +134,7 @@ public interface ClientInterceptor {
      * <p>Errors raised by this hook will be stored until all interceptors have had their {@code readBeforeExecution}
      * invoked. Other hooks will then be skipped, and execution will jump to {@link #modifyBeforeCompletion}
      * with the raised error as the result value. If multiple {@code readBeforeExecution} methods raise errors,
-     * the latest will be used, and earlier errors will be logged and dropped.
+     * the latest will be used.
      *
      * @param hook Hook data.
      */
@@ -228,7 +233,7 @@ public interface ClientInterceptor {
      * <p>Error Behavior: Errors raised by this hook will be stored until all interceptors have had their
      * {@code #readBeforeAttempt} invoked. Other hooks will then be skipped, and execution will jump to
      * {@link #modifyBeforeAttemptCompletion} with the raised error as the result. If multiple {@code beforeAttempt}
-     * methods raise errors, the latest is used, and earlier errors are logged and dropped.
+     * methods raise errors, the latest is used.
      *
      * @param hook Hook data.
      */
@@ -452,7 +457,7 @@ public interface ClientInterceptor {
      *
      * <p>Error Behavior: Errors raised by or returned by this hook are stored until all interceptors have had their
      * {@code readAfterAttempt} invoked. If multiple {@code readAfterAttempt} methods raise errors, the latest
-     * is used, and earlier errors are logged and dropped. If the retry strategy determines that the response is
+     * is used. If the retry strategy determines that the response is
      * retryable, execution will then jump to {@link #readBeforeAttempt}. Otherwise, execution will jump to
      * {@link #modifyBeforeCompletion}.
      *
@@ -501,8 +506,7 @@ public interface ClientInterceptor {
      *
      * <p>Error Behavior: Errors raised by or returned by this hook will be stored until all interceptors have had
      * their {@code readAfterExecution} hook invoked. The error will then be treated as the result to the caller.
-     * If multiple {@code readAfterExecution} methods raise an error, the latest is used, and earlier errors are logged
-     * and dropped.
+     * If multiple {@code readAfterExecution} methods raise an error, the latest is used.
      *
      * @param hook Hook data.
      * @param error Error to be thrown, present.

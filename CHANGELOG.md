@@ -38,6 +38,47 @@
   credentials, including `credential_source = Ec2InstanceMetadata`, must
   now depend on `aws-credentials-imds` directly.
   ([#1490](https://github.com/smithy-lang/smithy-java/pull/1490))
+* Fixed client interceptor error handling to follow the SRA. An error
+  from a hook, identity resolution, endpoint resolution or signing in an
+  attempt now runs `modifyBeforeAttemptCompletion` and `readAfterAttempt`,
+  lets the retry strategy decide whether to retry, and then runs
+  `modifyBeforeCompletion` and `readAfterExecution`. An error before the
+  retry loop now runs `modifyBeforeCompletion` and `readAfterExecution`.
+  Hook errors after a response is received are no longer wrapped in
+  `TransportException`.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Changed errors from `ClientProtocol.deserializeResponse` to reach the
+  caller as returned by the completion hooks, without a `TransportException`
+  wrap. A malformed response payload can now surface as a
+  `SerializationException`, so callers can tell a decoding failure from a
+  transport failure. Code that caught `TransportException` for these errors
+  must catch the new type.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Fixed a failure to acquire the initial retry token to run
+  `modifyBeforeCompletion` and `readAfterExecution` once.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Fixed calls with an input event stream to not retry once the event stream
+  writer has started activation. Before, a retry failed with an
+  `IllegalStateException` from the writer that replaced the original error.
+  Failures before activation are still retried.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Fixed retries to start from the request the failed attempt started with.
+  Before, a retry reused the request as changed by that attempt's signing
+  and `modifyBeforeTransmit`. Each attempt now starts from an unmodifiable
+  request (copy-on-write, through `MessageExchange.unmodifiableRequest`),
+  so a hook, signer or protocol step that changes the request in place no
+  longer changes the request the retry starts from. For example, a retry
+  against an endpoint with a path no longer sends the path twice.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* A failure in an interceptor before deserialization now gives completion
+  hooks the latest response and closes any abandoned response bodies before a
+  retry or return. An already consumed, non-replayable request body blocks a
+  retry and preserves the original failure.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
+* Read interceptor hooks now invoke every registered interceptor even if one
+  throws. The last exception is propagated, and earlier exceptions are
+  suppressed or logged when suppression is disabled.
+  ([#1502](https://github.com/smithy-lang/smithy-java/pull/1502))
 * Fixed a `NullPointerException` when serializing a document read from
   CBOR that has a null map value. The MCP server hit this for any tool
   whose RpcV2 CBOR output had a null inside a document member.

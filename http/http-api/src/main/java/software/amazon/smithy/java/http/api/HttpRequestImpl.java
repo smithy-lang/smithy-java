@@ -31,12 +31,6 @@ record HttpRequestImpl(
 
     @Override
     public ModifiableHttpRequest toModifiableCopy() {
-        var mod = new ModifiableHttpRequestImpl();
-        mod.setHttpVersion(httpVersion);
-        mod.setMethod(method);
-        mod.setUri(uri);
-        mod.setHeaders(headers.toModifiable());
-        mod.setBody(body);
-        return mod;
+        return new ModifiableHttpRequestImpl(this, headers.toModifiable());
     }
 }

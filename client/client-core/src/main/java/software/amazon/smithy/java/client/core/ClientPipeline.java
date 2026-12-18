@@ -32,12 +32,15 @@ import software.amazon.smithy.java.core.serde.event.FrameProcessor;
 import software.amazon.smithy.java.endpoints.Endpoint;
 import software.amazon.smithy.java.endpoints.EndpointAuthScheme;
 import software.amazon.smithy.java.endpoints.EndpointResolverParams;
+import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.datastream.PooledDataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.retries.api.AcquireInitialTokenRequest;
+import software.amazon.smithy.java.retries.api.AcquireInitialTokenResponse;
 import software.amazon.smithy.java.retries.api.RecordSuccessRequest;
 import software.amazon.smithy.java.retries.api.RefreshRetryTokenRequest;
+import software.amazon.smithy.java.retries.api.RefreshRetryTokenResponse;
 import software.amazon.smithy.java.retries.api.RetryInfo;
 import software.amazon.smithy.java.retries.api.RetryToken;
 import software.amazon.smithy.java.retries.api.TokenAcquisitionFailedException;
@@ -58,6 +61,7 @@ final class ClientPipeline<RequestT, ResponseT> {
 
     private final ClientProtocol<RequestT, ResponseT> protocol;
     private final ClientTransport<RequestT, ResponseT> transport;
+    private final MessageExchange<RequestT, ResponseT> exchange;
 
     /**
      * @param protocol  Protocol used to serialize requests and deserialize responses.
@@ -66,6 +70,7 @@ final class ClientPipeline<RequestT, ResponseT> {
     ClientPipeline(ClientProtocol<RequestT, ResponseT> protocol, ClientTransport<RequestT, ResponseT> transport) {
         this.protocol = Objects.requireNonNull(protocol);
         this.transport = Objects.requireNonNull(transport);
+        this.exchange = protocol.messageExchange();
     }
 
     /**
@@ -109,31 +114,46 @@ final class ClientPipeline<RequestT, ResponseT> {
         // Set up a new feature IDs list.
         call.context.put(CallContext.FEATURE_IDS, new HashSet<>());
 
-        // 2. Interceptors: Invoke ReadBeforeExecution.
-        var inputHook = new InputHook<>(call.operation, call.context, input);
-        call.interceptor.readBeforeExecution(inputHook);
-
-        // 3. Interceptors: Invoke ModifyBeforeSerialization.
-        input = call.interceptor.modifyBeforeSerialization(inputHook);
-        inputHook = inputHook.withInput(input);
-
-        // 4. Interceptors: Invoke ReadBeforeSerialization.
-        call.interceptor.readBeforeSerialization(inputHook);
-
-        // 5. Serialize the input message into a protocol request message.
-        //    Use the UNRESOLVED URI of "/" for now, and resolve the actual endpoint later.
-        RequestT request = protocol.createRequest(call.operation, input, call.context, UNRESOLVED);
+        RequestT request = null;
         // Interceptors can replace the request body. Keep the original lease until all attempts complete.
         // Keep the lease local because concurrent calls can share a context.
-        PooledDataStream pooledBody = protocol.pooledRequestBody(request);
+        PooledDataStream pooledBody = null;
         try {
-            var requestHook = new RequestHook<>(call.operation, call.context, input, request);
+            RequestHook<I, O, RequestT> requestHook;
+            try {
+                // 2. Interceptors: Invoke ReadBeforeExecution.
+                var inputHook = new InputHook<>(call.operation, call.context, input);
+                call.interceptor.readBeforeExecution(inputHook);
 
-            // 6. Interceptors: Invoke ReadAfterSerialization.
-            call.interceptor.readAfterSerialization(requestHook);
+                // 3. Interceptors: Invoke ModifyBeforeSerialization.
+                input = call.interceptor.modifyBeforeSerialization(inputHook);
+                inputHook = inputHook.withInput(input);
 
-            // 7. Interceptors: Invoke ModifyBeforeRetryLoop.
-            requestHook = requestHook.withRequest(call.interceptor.modifyBeforeRetryLoop(requestHook));
+                // 4. Interceptors: Invoke ReadBeforeSerialization.
+                call.interceptor.readBeforeSerialization(inputHook);
+
+                // 5. Serialize the input message into a protocol request message.
+                //    Use the UNRESOLVED URI of "/" for now, and resolve the actual endpoint later.
+                request = protocol.createRequest(call.operation, input, call.context, UNRESOLVED);
+                pooledBody = protocol.pooledRequestBody(request);
+                requestHook = new RequestHook<>(call.operation, call.context, input, request);
+
+                // 6. Interceptors: Invoke ReadAfterSerialization.
+                call.interceptor.readAfterSerialization(requestHook);
+
+                // 7. Interceptors: Invoke ModifyBeforeRetryLoop.
+                requestHook = requestHook.withRequest(call.interceptor.modifyBeforeRetryLoop(requestHook));
+            } catch (RuntimeException e) {
+                // An error in steps 2-7 skips the retry loop and jumps to ModifyBeforeCompletion.
+                var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                        call.operation,
+                        call.context,
+                        input,
+                        request,
+                        null,
+                        null);
+                return completeExecution(outputHook, e, call.interceptor);
+            }
 
             return acquireRetryToken(call, requestHook);
         } finally {
@@ -158,7 +178,20 @@ final class ClientPipeline<RequestT, ResponseT> {
     ) {
         // 8. RetryStrategy: Invoke AcquireRetryToken.
         //    Can potentially short-circuit the request.
-        var result = call.retryStrategy.acquireInitialToken(new AcquireInitialTokenRequest(call.retryScope));
+        AcquireInitialTokenResponse result;
+        try {
+            result = call.retryStrategy.acquireInitialToken(new AcquireInitialTokenRequest(call.retryScope));
+        } catch (RuntimeException e) {
+            // Execution has started, so the execution completion hooks still run once. No attempt was made.
+            var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                    call.operation,
+                    call.context,
+                    requestHook.input(),
+                    requestHook.request(),
+                    null,
+                    null);
+            return completeExecution(outputHook, e, call.interceptor);
+        }
         call.setRetryToken(result.token());
         // Delay if the initial request is pre-emptively throttled.
         if (result.delay().toMillis() > 0) {
@@ -171,63 +204,106 @@ final class ClientPipeline<RequestT, ResponseT> {
             ClientCall<I, O> call,
             RequestHook<I, O, RequestT> requestHook
     ) {
-        var request = requestHook.request();
+        // A retry starts again from this request. It is unmodifiable, so a hook, the signer or the protocol that
+        // changes it makes a copy first, and an attempt that changes nothing copies nothing.
+        var attemptRequest = exchange.unmodifiableRequest(requestHook.request());
+        var request = attemptRequest;
+        // Build the hook directly: withRequest keeps the old request when the two are equal.
+        requestHook = new RequestHook<>(call.operation, call.context, requestHook.input(), attemptRequest);
         call.context.put(CallContext.RESPONSE_ERROR_CODE, null);
 
-        // 8.a. Interceptors: Invoke ReadBeforeAttempt.
-        call.interceptor.readBeforeAttempt(requestHook);
+        RequestHook<I, O, RequestT> finalHook;
+        ResolvedScheme<?, RequestT> resolvedAuthScheme;
+        try {
+            // 8.a. Interceptors: Invoke ReadBeforeAttempt.
+            call.interceptor.readBeforeAttempt(requestHook);
 
-        // 8.b. Resolve auth scheme, sign, etc.
-        request = call.interceptor.modifyBeforeSigning(requestHook);
-        var finalHook = requestHook.withRequest(request);
+            // 8.b. Resolve auth scheme, sign, etc.
+            request = call.interceptor.modifyBeforeSigning(requestHook);
+            finalHook = requestHook.withRequest(request);
 
-        // 8.h. Interceptors: Invoke ReadBeforeSigning.
-        call.interceptor.readBeforeSigning(finalHook);
+            // 8.h. Interceptors: Invoke ReadBeforeSigning.
+            call.interceptor.readBeforeSigning(finalHook);
 
-        var resolvedAuthScheme = resolveAuthScheme(call, request);
-        var identityResult = resolvedAuthScheme.identity();
-        return afterIdentity(call, finalHook, identityResult, resolvedAuthScheme);
+            resolvedAuthScheme = resolveAuthScheme(call, request);
+        } catch (RuntimeException e) {
+            return failAttempt(call, attemptRequest, request, e);
+        }
+        return afterIdentity(call, attemptRequest, finalHook, resolvedAuthScheme.identity(), resolvedAuthScheme);
+    }
+
+    /**
+     * Completes an attempt that failed before a response was received. The retry strategy decides whether the
+     * error is retryable.
+     *
+     * @param attemptRequest Request the attempt started with, used to start a retry.
+     * @param request        Request passed to the completion hooks.
+     */
+    private <I extends SerializableStruct, O extends SerializableStruct> O failAttempt(
+            ClientCall<I, O> call,
+            RequestT attemptRequest,
+            RequestT request,
+            RuntimeException error
+    ) {
+        var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                call.operation,
+                call.context,
+                call.input,
+                request,
+                null,
+                null);
+        return completeAttempt(call, attemptRequest, outputHook, error, call.interceptor, null, null);
     }
 
     private <I extends SerializableStruct, O extends SerializableStruct> O afterIdentity(
             ClientCall<I, O> call,
+            RequestT attemptRequest,
             RequestHook<I, O, RequestT> requestHook,
             IdentityResult<?> identityResult,
             ResolvedScheme<?, RequestT> resolvedAuthScheme
     ) {
-        // This throws if no identity was found.
-        var identity = identityResult.unwrap();
-        call.context.put(CallContext.IDENTITY, identity);
-        call.context.put(CallContext.IDENTITY_RESOLVER, resolvedAuthScheme.identityResolver());
+        // The latest request, passed to the completion hooks if this attempt fails.
+        RequestT req = requestHook.request();
+        try {
+            // This throws if no identity was found.
+            var identity = identityResult.unwrap();
+            call.context.put(CallContext.IDENTITY, identity);
+            call.context.put(CallContext.IDENTITY_RESOLVER, resolvedAuthScheme.identityResolver());
 
-        Endpoint endpoint = resolveEndpoint(call);
-        call.context.put(CallContext.ENDPOINT, endpoint);
+            Endpoint endpoint = resolveEndpoint(call);
+            call.context.put(CallContext.ENDPOINT, endpoint);
 
-        // Augment or swap the resolved auth scheme based on the endpoint's authSchemes property.
-        resolvedAuthScheme = applyEndpointAuthSchemeOverrides(
-                call,
-                endpoint,
-                requestHook.request(),
-                resolvedAuthScheme);
-        call.context.put(CallContext.IDENTITY, resolvedAuthScheme.identity().unwrap());
-        call.context.put(CallContext.IDENTITY_RESOLVER, resolvedAuthScheme.identityResolver());
+            // Augment or swap the resolved auth scheme based on the endpoint's authSchemes property.
+            resolvedAuthScheme = applyEndpointAuthSchemeOverrides(
+                    call,
+                    endpoint,
+                    requestHook.request(),
+                    resolvedAuthScheme);
+            call.context.put(CallContext.IDENTITY, resolvedAuthScheme.identity().unwrap());
+            call.context.put(CallContext.IDENTITY_RESOLVER, resolvedAuthScheme.identityResolver());
 
-        RequestT req = protocol.setServiceEndpoint(requestHook.request(), endpoint);
-        var signResult = resolvedAuthScheme.sign(req);
-        req = signResult.signedRequest();
-        if (call.eventStreamWriter != null) {
-            var eventSigner = resolvedAuthScheme.eventSigner(signResult);
-            call.eventStreamWriter.addFrameProcessor(eventSigner);
-            call.eventStreamWriter.activate();
+            req = protocol.setServiceEndpoint(requestHook.request(), endpoint);
+            var signResult = resolvedAuthScheme.sign(req);
+            req = signResult.signedRequest();
+            if (call.eventStreamWriter != null) {
+                var eventSigner = resolvedAuthScheme.eventSigner(signResult);
+                call.eventStreamWriter.addFrameProcessor(eventSigner);
+                // Activation consumes the writer's encoder setup and lets events flow, so this call can no
+                // longer be retried once it begins.
+                call.eventStreamActivated = true;
+                call.eventStreamWriter.activate();
+            }
+
+            var updatedHook = requestHook.withRequest(req);
+            call.interceptor.readAfterSigning(updatedHook);
+            req = call.interceptor.modifyBeforeTransmit(updatedHook);
+
+            // Track the used idempotency token, if any.
+            setIdemTokenValue(call.operation, call.context, call.input);
+            call.interceptor.readBeforeTransmit(updatedHook.withRequest(req));
+        } catch (RuntimeException e) {
+            return failAttempt(call, attemptRequest, req, e);
         }
-
-        var updatedHook = requestHook.withRequest(req);
-        call.interceptor.readAfterSigning(updatedHook);
-        req = call.interceptor.modifyBeforeTransmit(updatedHook);
-
-        // Track the used idempotency token, if any.
-        setIdemTokenValue(call.operation, call.context, call.input);
-        call.interceptor.readBeforeTransmit(updatedHook.withRequest(req));
 
         ResponseT response;
         try {
@@ -236,22 +312,10 @@ final class ClientPipeline<RequestT, ResponseT> {
             // A transport failure has no response to deserialize, but the attempt still completes: attempt and
             // execution completion hooks run, and the retry strategy decides whether to retry.
             // In case the transport doesn't do the remapping, do that here now.
-            var error = ClientTransport.remapExceptions(e);
-            var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
-                    call.operation,
-                    call.context,
-                    call.input,
-                    req,
-                    null,
-                    null);
-            return completeAttempt(call, req, outputHook, error, call.interceptor);
+            return failAttempt(call, attemptRequest, req, ClientTransport.remapExceptions(e));
         }
 
-        try {
-            return deserialize(call, req, response, call.interceptor);
-        } catch (Exception e) {
-            throw ClientTransport.remapExceptions(e);
-        }
+        return deserialize(call, attemptRequest, req, response, call.interceptor);
     }
 
     private static void setIdemTokenValue(ApiOperation<?, ?> operation, Context context, SerializableStruct input) {
@@ -448,6 +512,7 @@ final class ClientPipeline<RequestT, ResponseT> {
 
     private <I extends SerializableStruct, O extends SerializableStruct> O deserialize(
             ClientCall<I, O> call,
+            RequestT attemptRequest,
             RequestT request,
             ResponseT response,
             ClientInterceptor interceptor
@@ -458,12 +523,33 @@ final class ClientPipeline<RequestT, ResponseT> {
         Context context = call.context;
         var responseHook = new ResponseHook<>(call.operation, context, input, request, response);
 
-        interceptor.readAfterTransmit(responseHook);
+        var transportBody = exchange.responseBody(response);
+        ResponseT modifiedResponse = response;
+        try {
+            interceptor.readAfterTransmit(responseHook);
 
-        ResponseT modifiedResponse = interceptor.modifyBeforeDeserialization(responseHook);
-        responseHook = responseHook.withResponse(modifiedResponse);
+            modifiedResponse = interceptor.modifyBeforeDeserialization(responseHook);
+            if (modifiedResponse != response) {
+                responseHook = new ResponseHook<>(call.operation, context, input, request, modifiedResponse);
+            }
 
-        interceptor.readBeforeDeserialization(responseHook);
+            interceptor.readBeforeDeserialization(responseHook);
+        } catch (RuntimeException e) {
+            var outputHook = new OutputHook<I, O, RequestT, ResponseT>(
+                    call.operation,
+                    context,
+                    input,
+                    request,
+                    modifiedResponse,
+                    null);
+            return completeAttempt(call,
+                    attemptRequest,
+                    outputHook,
+                    e,
+                    interceptor,
+                    transportBody,
+                    exchange.responseBody(modifiedResponse));
+        }
 
         O shape = null;
         RuntimeException error = null;
@@ -482,67 +568,111 @@ final class ClientPipeline<RequestT, ResponseT> {
             error = swapError("readAfterDeserialization", error, e);
         }
 
-        return completeAttempt(call, request, outputHook, error, interceptor);
+        return completeAttempt(call, attemptRequest, outputHook, error, interceptor, null, null);
     }
 
     /**
      * Completes an attempt, whether it produced a response or failed in the transport, then either retries or
      * completes the execution.
+     *
+     * @param attemptRequest Request the attempt started with, used to start a retry.
      */
     private <I extends SerializableStruct, O extends SerializableStruct> O completeAttempt(
             ClientCall<I, O> call,
-            RequestT request,
+            RequestT attemptRequest,
+            OutputHook<I, O, RequestT, ResponseT> outputHook,
+            RuntimeException error,
+            ClientInterceptor interceptor,
+            DataStream abandonedBody,
+            DataStream replacementBody
+    ) {
+        try {
+            O shape;
+            try {
+                shape = interceptor.modifyBeforeAttemptCompletion(outputHook, error);
+                outputHook = outputHook.withOutput(shape);
+                // The expectation is that errors are re-thrown by hooks, or else they are disassociated.
+                error = null;
+            } catch (RuntimeException e) {
+                error = swapError("modifyBeforeAttemptCompletion", error, e);
+            }
+
+            try {
+                interceptor.readAfterAttempt(outputHook, error);
+            } catch (RuntimeException e) {
+                error = swapError("readAfterAttempt", error, e);
+            }
+
+            // 9.a If error is a retryable failure:
+            if (error != null && !call.isRetryDisallowed() && exchange.isRequestBodyAvailable(attemptRequest)) {
+                RefreshRetryTokenResponse acquireResult = null;
+                try {
+                    var suggestedDelay = (error instanceof RetryInfo i) ? i.retryAfter() : null;
+                    var acquireRequest = new RefreshRetryTokenRequest(call.retryToken, error, suggestedDelay);
+                    acquireResult = call.retryStrategy.refreshRetryToken(acquireRequest);
+                } catch (TokenAcquisitionFailedException tafe) {
+                    // 9.b If InterceptorContext.response() is an unretryable failure, continue to step 10.
+                    // For long-polling operations, backoff before returning.
+                    if (tafe.delay() != null && !tafe.delay().isZero()) {
+                        sleep(tafe.delay());
+                    }
+                    LOGGER.debug("Cannot acquire a retry token: {}", tafe);
+                }
+                if (acquireResult != null) {
+                    // If it's retryable, keep retrying and jump to step 8a. The retry completes the execution itself,
+                    // so nothing it throws is caught here.
+                    closeResponseBodies(abandonedBody, replacementBody);
+                    abandonedBody = null;
+                    replacementBody = null;
+                    return retry(call, attemptRequest, acquireResult.token(), acquireResult.delay());
+                }
+            }
+
+            // Clear out the retry token.
+            var token = call.retryToken;
+            call.setRetryToken(null);
+
+            // 9.c.i If successful: RetryStrategy: Invoke RecordSuccess.
+            if (error == null) {
+                try {
+                    call.retryStrategy.recordSuccess(new RecordSuccessRequest(token));
+                } catch (RuntimeException e) {
+                    error = e;
+                }
+            }
+
+            return completeExecution(outputHook, error, interceptor);
+        } finally {
+            closeResponseBodies(abandonedBody, replacementBody);
+        }
+    }
+
+    private static void closeResponseBodies(DataStream original, DataStream replacement) {
+        closeResponseBody(original);
+        if (replacement != original) {
+            closeResponseBody(replacement);
+        }
+    }
+
+    private static void closeResponseBody(DataStream body) {
+        if (body != null) {
+            try {
+                body.close();
+            } catch (RuntimeException e) {
+                LOGGER.debug("Failed to close abandoned response body", e);
+            }
+        }
+    }
+
+    /**
+     * Runs the execution completion hooks, then returns the output or throws the error.
+     */
+    private <I extends SerializableStruct, O extends SerializableStruct> O completeExecution(
             OutputHook<I, O, RequestT, ResponseT> outputHook,
             RuntimeException error,
             ClientInterceptor interceptor
     ) {
         O shape;
-        try {
-            shape = interceptor.modifyBeforeAttemptCompletion(outputHook, error);
-            outputHook = outputHook.withOutput(shape);
-            // The expectation is that errors are re-thrown by hooks, or else they are disassociated.
-            error = null;
-        } catch (RuntimeException e) {
-            error = swapError("modifyBeforeAttemptCompletion", error, e);
-        }
-
-        try {
-            interceptor.readAfterAttempt(outputHook, error);
-        } catch (RuntimeException e) {
-            error = swapError("readAfterAttempt", error, e);
-        }
-
-        // 9.a If error is a retryable failure:
-        if (error != null && !call.isRetryDisallowed()) {
-            try {
-                // If it's retryable, keep retrying and jump to step 8a.
-                var suggestedDelay = (error instanceof RetryInfo i) ? i.retryAfter() : null;
-                var acquireRequest = new RefreshRetryTokenRequest(call.retryToken, error, suggestedDelay);
-                var acquireResult = call.retryStrategy.refreshRetryToken(acquireRequest);
-                return retry(call, request, acquireResult.token(), acquireResult.delay());
-            } catch (TokenAcquisitionFailedException tafe) {
-                // 9.b If InterceptorContext.response() is an unretryable failure, continue to step 10.
-                // For long-polling operations, backoff before returning.
-                if (tafe.delay() != null && !tafe.delay().isZero()) {
-                    sleep(tafe.delay());
-                }
-                LOGGER.debug("Cannot acquire a retry token: {}", tafe);
-            }
-        }
-
-        // Clear out the retry token.
-        var token = call.retryToken;
-        call.setRetryToken(null);
-
-        // 9.c.i If successful: RetryStrategy: Invoke RecordSuccess.
-        if (error == null) {
-            try {
-                call.retryStrategy.recordSuccess(new RecordSuccessRequest(token));
-            } catch (RuntimeException e) {
-                error = e;
-            }
-        }
-
         // 10. Interceptors: Invoke ModifyBeforeCompletion. (End of retry loop).
         try {
             shape = interceptor.modifyBeforeCompletion(outputHook, error);

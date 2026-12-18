@@ -94,6 +94,13 @@ public interface ClientProtocol<RequestT, ResponseT> {
      * or is unaware of a desired shape, the protocol can create an error based on protocol hints (e.g., HTTP status
      * codes).
      *
+     * <p>Any exception thrown here is passed to the attempt and execution completion interceptor hooks. When the
+     * execution ends in failure, the caller receives the exception left after {@code modifyBeforeCompletion} and
+     * {@code readAfterExecution} run, without wrapping. Unless a hook or a later retry attempt replaces it, that is the exception thrown
+     * here. For example, a malformed payload can surface as a
+     * {@link software.amazon.smithy.java.core.serde.SerializationException}, which lets callers tell a decoding
+     * failure apart from a transport failure.
+     *
      * @param operation    Operation to create request for.
      * @param context      Context for the request.
      * @param errorRegistry TypeRegistry that can be used to create shapes.
@@ -101,6 +108,8 @@ public interface ClientProtocol<RequestT, ResponseT> {
      * @param response     Response to deserialize.
      * @return the deserialized output shape.
      * @throws CallException if an error occurs, including deserialized modeled errors and protocol errors.
+     * @throws RuntimeException any other error, such as a
+     *     {@link software.amazon.smithy.java.core.serde.SerializationException} for a malformed payload.
      */
     <I extends SerializableStruct, O extends SerializableStruct> O deserializeResponse(
             ApiOperation<I, O> operation,

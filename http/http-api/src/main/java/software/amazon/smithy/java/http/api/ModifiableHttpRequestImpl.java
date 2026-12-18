@@ -19,12 +19,13 @@ final class ModifiableHttpRequestImpl implements ModifiableHttpRequest {
 
     ModifiableHttpRequestImpl() {}
 
-    ModifiableHttpRequestImpl(ModifiableHttpRequestImpl copy) {
-        this.httpVersion = copy.httpVersion;
-        this.method = copy.method;
-        this.uri = copy.uri;
-        this.headers = copy.headers.copy();
-        this.body = copy.body;
+    ModifiableHttpRequestImpl(HttpRequest copy, ModifiableHttpHeaders headers) {
+        this.httpVersion = copy.httpVersion();
+        this.method = copy.method();
+        this.uri = copy.uri();
+        this.headers = headers;
+        // Copy the body without deriving headers that an interceptor may have removed.
+        this.body = copy.body();
     }
 
     @Override
@@ -94,7 +95,7 @@ final class ModifiableHttpRequestImpl implements ModifiableHttpRequest {
 
     @Override
     public ModifiableHttpRequest toModifiableCopy() {
-        return new ModifiableHttpRequestImpl(this);
+        return new ModifiableHttpRequestImpl(this, headers.copy());
     }
 
     @Override
