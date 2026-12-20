@@ -18,15 +18,15 @@ final class DefaultIdentityResolvers implements IdentityResolvers {
     DefaultIdentityResolvers(List<IdentityResolver<?>> identityResolvers) {
         this.resolvers = List.copyOf(identityResolvers);
         for (IdentityResolver<?> resolver : resolvers) {
-            var type =
-                    Objects.requireNonNull(resolver.identityType(), () -> resolver + " returned a null identityType");
-            cache.put(type, resolver);
+            Objects.requireNonNull(resolver.identityType(), () -> resolver + " returned a null identityType");
         }
     }
 
     @SuppressWarnings("unchecked")
     @Override
     public <T extends Identity> IdentityResolver<T> identityResolver(Class<T> identityClass) {
+        // The last registered resolver whose identity type is the requested type or a subtype of it wins. An exact
+        // type match isn't preferred, so a later resolver (e.g., one added by a request override) always wins.
         var resolver = cache.get(identityClass);
         if (resolver == null) {
             resolver = findAssignable(identityClass);
@@ -38,7 +38,7 @@ final class DefaultIdentityResolvers implements IdentityResolvers {
     }
 
     private IdentityResolver<?> findAssignable(Class<?> identityClass) {
-        // Search in reverse so that the last registered resolver wins, the same as for exact matches.
+        // Search in reverse so that the last registered resolver wins.
         for (int i = resolvers.size() - 1; i >= 0; i--) {
             var resolver = resolvers.get(i);
             if (identityClass.isAssignableFrom(resolver.identityType())) {
