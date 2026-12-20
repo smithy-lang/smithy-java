@@ -34,12 +34,19 @@ class IdentityResolversTest {
     }
 
     @Test
-    void prefersExactTypeOverSubtype() {
+    void lastRegisteredSubtypeResolverWinsOverExactType() {
         var exact = typedResolver(TokenIdentity.class, TokenIdentity.create("exact"));
         var subtype = IdentityResolver.of(TokenIdentity.create("subtype"));
-        var resolvers = IdentityResolvers.of(exact, subtype);
 
-        assertSame(exact, resolvers.identityResolver(TokenIdentity.class));
+        assertSame(subtype, IdentityResolvers.of(exact, subtype).identityResolver(TokenIdentity.class));
+    }
+
+    @Test
+    void lastRegisteredExactTypeResolverWinsOverSubtype() {
+        var subtype = IdentityResolver.of(TokenIdentity.create("subtype"));
+        var exact = typedResolver(TokenIdentity.class, TokenIdentity.create("exact"));
+
+        assertSame(exact, IdentityResolvers.of(subtype, exact).identityResolver(TokenIdentity.class));
     }
 
     @Test
