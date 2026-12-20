@@ -48,6 +48,12 @@
   CBOR that has a null map value. The MCP server hit this for any tool
   whose RpcV2 CBOR output had a null inside a document member.
   ([#1503](https://github.com/smithy-lang/smithy-java/pull/1503))
+* Fixed identity resolver lookup to always use the last registered
+  matching resolver. An exact identity-type match no longer wins over a
+  later resolver for a subtype, so a request override such as
+  `IdentityResolver.of(credentials)` is no longer ignored in favor of the
+  client's default credential chain.
+  ([#1516](https://github.com/smithy-lang/smithy-java/pull/1516))
 * Fixed a `NullPointerException` when a `DynamicClient` detects the AWS
   Query or EC2 Query protocol from the model. Protocol detection now
   passes the service shape's `version`, like generated clients do.
