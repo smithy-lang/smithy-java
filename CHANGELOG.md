@@ -42,6 +42,10 @@
   CBOR that has a null map value. The MCP server hit this for any tool
   whose RpcV2 CBOR output had a null inside a document member.
   ([#1503](https://github.com/smithy-lang/smithy-java/pull/1503))
+* Fixed a `NullPointerException` when a `DynamicClient` detects the AWS
+  Query or EC2 Query protocol from the model. Protocol detection now
+  passes the service shape's `version`, like generated clients do.
+  ([#1514](https://github.com/smithy-lang/smithy-java/pull/1514))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
