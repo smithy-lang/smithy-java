@@ -31,6 +31,11 @@ import software.amazon.smithy.java.client.core.interceptors.ClientInterceptor;
  *
  * <p>To customize the chain (e.g., exclude providers), build the chain manually and register it as an identity
  * resolver directly instead of using this plugin.
+ *
+ * <p>Credential providers that call a service (STS, SSO) use the region the client has when it is built. A region
+ * override on a single request changes that request's endpoint and signing region, but not the region the chain
+ * uses. To resolve credentials in another region for a request, also add an identity resolver to the request
+ * override, such as a chain from {@link IdentityChain#create(Class, software.amazon.smithy.java.aws.config.AwsProfileFile, String)} for that region.
  */
 public final class AwsCredentialChainPlugin implements ClientPlugin {
     /**

@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.aws.client.core;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,9 +17,14 @@ import software.amazon.smithy.java.auth.api.identity.IdentityResolver;
 import software.amazon.smithy.java.auth.api.identity.IdentityResolvers;
 import software.amazon.smithy.java.auth.api.identity.IdentityResult;
 import software.amazon.smithy.java.aws.auth.api.identity.AwsCredentialsIdentity;
+import software.amazon.smithy.java.aws.client.core.settings.RegionSetting;
 import software.amazon.smithy.java.client.core.ClientConfig;
+import software.amazon.smithy.java.client.core.RequestOverrideConfig;
 import software.amazon.smithy.java.client.core.auth.scheme.AuthScheme;
 import software.amazon.smithy.java.context.Context;
+import software.amazon.smithy.java.dynamicclient.DynamicClient;
+import software.amazon.smithy.java.endpoints.EndpointResolver;
+import software.amazon.smithy.model.Model;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 class AwsCredentialChainPluginTest {
@@ -71,6 +77,53 @@ class AwsCredentialChainPluginTest {
     }
 
     @Test
+    void requestRegionOverrideKeepsTheBuildTimeChain() throws Exception {
+        var model = Model.assembler()
+                .addUnparsedModel("test.smithy", """
+                        $version: "2"
+                        namespace smithy.example
+
+                        @aws.protocols#restJson1
+                        service Sprockets {}
+                        """)
+                .discoverModels()
+                .assemble()
+                .unwrap();
+        try (var client = DynamicClient.builder()
+                .serviceId(ShapeId.from("smithy.example#Sprockets"))
+                .model(model)
+                .putSupportedAuthSchemes(SIGV4)
+                .putConfig(RegionSetting.REGION, "us-east-1")
+                .endpointResolver(EndpointResolver.staticEndpoint("https://localhost"))
+                .addPlugin(new AwsCredentialChainPlugin())
+                .build()) {
+            var config = client.config();
+            var chain = resolverFor(config);
+
+            // The chain is pinned to the build-time region, so a region override alone keeps it.
+            var regionOnly = config.withRequestOverride(RequestOverrideConfig.builder()
+                    .putConfig(RegionSetting.REGION, "eu-west-1")
+                    .build());
+
+            assertInstanceOf(LeasedIdentityResolver.class, chain);
+            assertSame(chain, resolverFor(regionOnly));
+
+            // An identity resolver on the override replaces the chain for that request.
+            var overrideResolver = new ExactCredentialsResolver();
+            var withResolver = config.withRequestOverride(RequestOverrideConfig.builder()
+                    .putConfig(RegionSetting.REGION, "eu-west-1")
+                    .addIdentityResolver(overrideResolver)
+                    .build());
+
+            assertSame(overrideResolver, resolverFor(withResolver));
+        }
+    }
+
+    private static IdentityResolver<AwsCredentialsIdentity> resolverFor(ClientConfig config) {
+        return IdentityResolvers.of(config.identityResolvers()).identityResolver(AwsCredentialsIdentity.class);
+    }
+
+    @Test
     void doesNothingWithoutAwsAuthScheme() {
         var config = ClientConfig.builder().putSupportedAuthSchemes(AuthScheme.noAuthAuthScheme());
 
@@ -78,6 +131,18 @@ class AwsCredentialChainPluginTest {
 
         assertTrue(config.identityResolvers().isEmpty());
         assertTrue(config.interceptors().isEmpty());
+    }
+
+    private static final class ExactCredentialsResolver implements IdentityResolver<AwsCredentialsIdentity> {
+        @Override
+        public IdentityResult<AwsCredentialsIdentity> resolveIdentity(Context requestProperties) {
+            return IdentityResult.of(AwsCredentialsIdentity.create("AKID", "secret"));
+        }
+
+        @Override
+        public Class<AwsCredentialsIdentity> identityType() {
+            return AwsCredentialsIdentity.class;
+        }
     }
 
     private interface SessionCredentials extends AwsCredentialsIdentity {}

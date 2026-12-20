@@ -33,6 +33,27 @@ The plugin registers the credential chain as the client's identity resolver and
 adds an interceptor that invalidates cached credentials on auth failures
 (`ExpiredToken`, `InvalidToken`, `AuthFailure`).
 
+### Region
+
+Credential providers that call a service, such as STS assume-role, web
+identity, and SSO, use the region the client has when it's built. Overriding
+the region on a single request changes that request's endpoint and signing
+region, but not the region the credential chain uses. If no region is
+configured, the providers resolve it from the environment and profile.
+
+To resolve credentials in another region for a request, override the identity
+resolver too. The caller owns the chain and must close it:
+
+```java
+try (var chain = IdentityChain.create(AwsCredentialsIdentity.class, null, "eu-west-1")) {
+    var override = RequestOverrideConfig.builder()
+        .putConfig(RegionSetting.REGION, "eu-west-1")
+        .addIdentityResolver(chain)
+        .build();
+    client.call(input, override);
+}
+```
+
 ## Standalone usage
 
 ```java
