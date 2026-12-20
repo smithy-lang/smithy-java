@@ -26,6 +26,7 @@ import software.amazon.smithy.java.dynamicclient.settings.ServiceIdSetting;
 import software.amazon.smithy.java.dynamicschemas.SchemaConverter;
 import software.amazon.smithy.model.Model;
 import software.amazon.smithy.model.knowledge.ServiceIndex;
+import software.amazon.smithy.model.shapes.ServiceShape;
 import software.amazon.smithy.model.shapes.ShapeId;
 import software.amazon.smithy.model.traits.Trait;
 
@@ -155,10 +156,14 @@ public final class DetectProtocolPlugin implements ClientPlugin {
             ClientProtocolFactory<Trait> protocolImpl
     ) {
         var converter = new SchemaConverter(model);
-        var serviceSchema = converter.getSchema(model.expectShape(service));
+        var serviceShape = model.expectShape(service, ServiceShape.class);
+        var serviceSchema = converter.getSchema(serviceShape);
+        // Pass the same settings a generated client gets from the model. Some protocols, like AWS Query and EC2
+        // Query, require the service version.
         var settings = ProtocolSettings.builder()
                 .service(service)
                 .serviceSchema(serviceSchema)
+                .serviceVersion(serviceShape.getVersion())
                 .build();
         return protocolImpl.createProtocol(settings, protocols.get(protocolImpl.id()));
     }
