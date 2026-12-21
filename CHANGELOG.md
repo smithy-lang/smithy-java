@@ -12,6 +12,12 @@
 
 ### Bug Fixes
 
+* Fixed generated clients to keep the endpoint rules context traits
+  (`contextParam`, `staticContextParams` and `operationContextParams`) on
+  their schemas when the service has endpoint rules, so they resolve the same
+  endpoint parameters as a dynamic client.
+  ([#1517](https://github.com/smithy-lang/smithy-java/pull/1517))
+
 * Fixed the modular credential chain to use a profile's `role_arn` instead
   of the same profile's static or session keys. A `role_arn` with
   `web_identity_token_file` now uses web identity. If STS isn't installed,
