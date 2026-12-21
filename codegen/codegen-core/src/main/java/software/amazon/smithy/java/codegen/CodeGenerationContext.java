@@ -191,10 +191,22 @@ public class CodeGenerationContext
      *     <dd>Traits supported explicitly by protocols the service uses should be included in Schemas.</dd>
      *     <dt>AuthScheme traits</dt>
      *     <dd>Traits supported explicitly by auth schemes used by the service should be included in Schemas.</dd>
+     *     <dt>Endpoint rules traits</dt>
+     *     <dd>When the service has endpoint rules, the context parameter traits the rules engine reads.</dd>
      * </dl>
      *
      * @return Set of trait ShapeId's to include in generated Schemas.
      */
+    // The rules engine reads these traits from operation and member schemas at runtime to build endpoint
+    // parameters, so a generated client whose service has endpoint rules must retain them. Without them, the
+    // generated client and a dynamic client loaded from the same model resolve different endpoints.
+    static final List<ShapeId> ENDPOINT_RULES_RUNTIME_TRAITS = List.of(
+            ShapeId.from("smithy.rules#contextParam"),
+            ShapeId.from("smithy.rules#staticContextParams"),
+            ShapeId.from("smithy.rules#operationContextParams"));
+    private static final ShapeId ENDPOINT_BDD_TRAIT = ShapeId.from("smithy.rules#endpointBdd");
+    private static final ShapeId ENDPOINT_RULESET_TRAIT = ShapeId.from("smithy.rules#endpointRuleSet");
+
     private Set<ShapeId> collectRuntimeTraits(ServiceShape service) {
         // Add all default runtime traits from the prelude
         Set<ShapeId> traits = new HashSet<>(PRELUDE_RUNTIME_TRAITS);
@@ -202,6 +214,9 @@ public class CodeGenerationContext
         // Protocol- and auth-scheme-supported traits are rooted in the primary service. Pure types
         // mode has no service, so only the prelude and customer-configured traits apply.
         if (service != null) {
+            if (service.hasTrait(ENDPOINT_BDD_TRAIT) || service.hasTrait(ENDPOINT_RULESET_TRAIT)) {
+                traits.addAll(ENDPOINT_RULES_RUNTIME_TRAITS);
+            }
             for (var entry : service.getAllTraits().entrySet()) {
                 Optional<Shape> traitShapeOptional = model.getShape(entry.getKey());
                 if (traitShapeOptional.isEmpty()) {

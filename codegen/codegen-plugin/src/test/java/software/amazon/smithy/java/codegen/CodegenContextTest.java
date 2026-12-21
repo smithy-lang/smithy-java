@@ -85,6 +85,34 @@ public class CodegenContextTest {
                 containsInAnyOrder(CodeGenerationContext.PRELUDE_RUNTIME_TRAITS.toArray()));
     }
 
+    @Test
+    void retainsEndpointRulesTraitsWhenServiceHasEndpointRules() {
+        var rulesModel = Model.assembler()
+                .addImport(Objects.requireNonNull(
+                        CodegenContextTest.class.getResource("codegen-context-rules-test.smithy")))
+                .discoverModels(CodegenContextTest.class.getClassLoader())
+                .assemble()
+                .unwrap();
+        TestJavaCodegenPlugin plugin = new TestJavaCodegenPlugin();
+        PluginContext context = PluginContext.builder()
+                .fileManifest(new MockManifest())
+                .settings(
+                        ObjectNode.builder()
+                                .withMember("service", "smithy.java.codegen.rules#RulesService")
+                                .withMember("namespace", "software.amazon.smithy.java.codegen.test")
+                                .build())
+                .model(rulesModel)
+                .build();
+        plugin.execute(context);
+
+        var expected = new HashSet<>(CodeGenerationContext.PRELUDE_RUNTIME_TRAITS);
+        expected.addAll(CodeGenerationContext.ENDPOINT_RULES_RUNTIME_TRAITS);
+
+        assertThat(
+                plugin.capturedContext.runtimeTraits(),
+                containsInAnyOrder(expected.toArray()));
+    }
+
     public static class SelectedTrait extends AnnotationTrait {
         public static final ShapeId ID = ShapeId.from("smithy.java.codegen#selectedTrait");
 

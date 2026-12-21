@@ -22,12 +22,7 @@
           "transport": {
             "http-java": {}
           },
-          "modes": ["client"],
-          "runtimeTraits": [
-            "smithy.rules#contextParam",
-            "smithy.rules#staticContextParams",
-            "smithy.rules#operationContextParams"
-          ]
+          "modes": ["client"]
         }
       }
     },
@@ -52,12 +47,7 @@
           "transport": {
             "http-java": {}
           },
-          "modes": ["client"],
-          "runtimeTraits": [
-            "smithy.rules#contextParam",
-            "smithy.rules#staticContextParams",
-            "smithy.rules#operationContextParams"
-          ]
+          "modes": ["client"]
         }
       }
     }
