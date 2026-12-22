@@ -251,6 +251,121 @@ class EpollChannelTest {
     }
 
     @Test
+    void closeEndsEveryReaderThatOverlapsOnOneChannel() throws Exception {
+        // For example a body read on one thread and a close that drains the same body on another.
+        for (boolean virtual : new boolean[] {false, true}) {
+            serve(socket -> {
+                Thread.sleep(5_000);
+                return null;
+            });
+            EpollChannel ch = connect(null);
+            List<CompletableFuture<Integer>> results = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                results.add(startRead1(ch, 0, virtual));
+            }
+            Thread.sleep(300); // let all three block
+            ch.close();
+            for (CompletableFuture<Integer> result : results) {
+                assertEquals(-1, result.get(5, TimeUnit.SECONDS), "every overlapping reader must see the close");
+            }
+        }
+    }
+
+    @Test
+    void aTimedReadThatWaitsForAnotherReaderKeepsItsDeadline() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            serve(socket -> {
+                Thread.sleep(5_000); // silent peer
+                return null;
+            });
+            EpollChannel ch = connect(timer);
+            CompletableFuture<Integer> first = startRead1(ch, 0, virtual); // untimed, holds the read direction
+            Thread.sleep(200);
+            long start = System.nanoTime();
+            CompletableFuture<Integer> second = startRead1(ch, 200, virtual);
+            ExecutionException e = assertThrows(ExecutionException.class, () -> second.get(3, TimeUnit.SECONDS));
+            long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+            assertTrue(e.getCause() instanceof SocketTimeoutException, "got " + e.getCause());
+            assertTrue(elapsedMs < 1_500, "a 200 ms read waited " + elapsedMs + " ms behind another reader");
+            // A read timeout closes the channel, which also ends the first reader.
+            ExecutionException first1 = assertThrows(ExecutionException.class, () -> first.get(5, TimeUnit.SECONDS));
+            assertTrue(first1.getCause() instanceof SocketTimeoutException, "got " + first1.getCause());
+        }
+    }
+
+    @Test
+    void overlappingWritersBothFinishWhenThePeerDrains() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            int each = 16 * 1024 * 1024; // each write alone is larger than the loopback socket buffers
+            AtomicLong drained = new AtomicLong();
+            Future<?> peer = serve(socket -> {
+                Thread.sleep(400); // both writers are blocked by now
+                InputStream in = socket.getInputStream();
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while (drained.get() < 2L * each && (n = in.read(buf)) >= 0) {
+                    drained.addAndGet(n);
+                }
+                return null;
+            });
+            EpollChannel ch = connect(timer);
+            Callable<Object> viaWriteAddress = () -> {
+                write(ch, new byte[each]);
+                return null;
+            };
+            Callable<Object> viaWritev = () -> {
+                ByteBuffer[] bufs = {ByteBuffer.allocateDirect(each / 2), ByteBuffer.allocateDirect(each / 2)};
+                return ch.writev(bufs, 0, bufs.length);
+            };
+            List<CompletableFuture<Object>> writers = new ArrayList<>();
+            for (Callable<Object> body : List.of(viaWriteAddress, viaWritev)) {
+                CompletableFuture<Object> done = new CompletableFuture<>();
+                writers.add(done);
+                Runnable run = () -> {
+                    try {
+                        done.complete(body.call());
+                    } catch (Throwable t) {
+                        done.completeExceptionally(t);
+                    }
+                };
+                if (virtual) {
+                    Thread.ofVirtual().start(run);
+                } else {
+                    Thread.ofPlatform().daemon().start(run);
+                }
+            }
+            for (CompletableFuture<Object> writer : writers) {
+                writer.get(30, TimeUnit.SECONDS); // on the parent one writer is never woken
+            }
+            peer.get(30, TimeUnit.SECONDS);
+            assertEquals(2L * each, drained.get());
+        }
+    }
+
+    @Test
+    void overlappingReadersAreEachWokenForOneByte() throws Exception {
+        Future<?> peer = serve(socket -> {
+            Thread.sleep(300); // all readers are waiting by now
+            for (int i = 0; i < 3; i++) {
+                socket.getOutputStream().write('a' + i);
+                socket.getOutputStream().flush();
+                Thread.sleep(50);
+            }
+            Thread.sleep(500);
+            return null;
+        });
+        EpollChannel ch = connect(timer);
+        List<CompletableFuture<Integer>> results = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            results.add(startRead1(ch, 5_000, true));
+        }
+        for (CompletableFuture<Integer> result : results) {
+            assertEquals(1, result.get(10, TimeUnit.SECONDS), "each reader must be woken for one byte");
+        }
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
     void anOrdinaryCloseBeforeTheDeadlineReadsAsEofAndStaysEof() throws Exception {
         for (boolean virtual : new boolean[] {false, true}) {
             serve(socket -> {
