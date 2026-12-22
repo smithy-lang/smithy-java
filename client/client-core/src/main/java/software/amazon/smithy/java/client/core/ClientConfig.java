@@ -723,6 +723,22 @@ public final class ClientConfig {
             return pluginPredicate;
         }
 
+        /**
+         * Applies the plugins added so far to this builder without building a configuration.
+         *
+         * <p>Plugins are applied as {@link #build()} applies them: filtered by the plugin predicate, with their
+         * child plugins, ordered by phase, and each plugin class at most once per builder. This lets a client
+         * that does not send modeled operations through a {@link ClientProtocol} use the interceptors and
+         * context that plugins configure.
+         *
+         * @return the builder.
+         */
+        @SmithyInternalApi
+        public Builder applyPlugins() {
+            applyFlattenedPlugins(collectPlugins(plugins, pluginPredicate, appliedPluginClasses));
+            return this;
+        }
+
         private void applyFlattenedPlugins(List<ClientPlugin> flattenedPlugins) {
             for (ClientPlugin plugin : flattenedPlugins) {
                 LOGGER.debug("Applying plugin to ClientBuilder: ", plugin.getClass());

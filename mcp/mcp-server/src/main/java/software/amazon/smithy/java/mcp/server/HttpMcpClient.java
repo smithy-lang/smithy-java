@@ -11,6 +11,7 @@ import java.io.InputStreamReader;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -19,10 +20,19 @@ import java.util.concurrent.atomic.AtomicReference;
 import software.amazon.smithy.java.auth.api.Signer;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.auth.api.identity.IdentityResolver;
+import software.amazon.smithy.java.client.core.ClientConfig;
+import software.amazon.smithy.java.client.core.ClientPlugin;
 import software.amazon.smithy.java.client.core.ClientTransport;
 import software.amazon.smithy.java.client.core.auth.scheme.AuthScheme;
+import software.amazon.smithy.java.client.core.interceptors.ClientInterceptor;
+import software.amazon.smithy.java.client.core.interceptors.InputHook;
+import software.amazon.smithy.java.client.core.interceptors.OutputHook;
+import software.amazon.smithy.java.client.core.interceptors.RequestHook;
+import software.amazon.smithy.java.client.core.interceptors.ResponseHook;
+import software.amazon.smithy.java.client.core.plugins.DefaultPlugin;
 import software.amazon.smithy.java.client.http.HttpContext;
 import software.amazon.smithy.java.client.http.JavaHttpClientTransport;
+import software.amazon.smithy.java.client.http.plugins.ResponseDecompressionPlugin;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.http.api.HeaderName;
@@ -43,7 +53,7 @@ import software.amazon.smithy.utils.SmithyUnstableApi;
 public final class HttpMcpClient extends McpRemoteClient {
     private static final InternalLogger LOG = InternalLogger.getLogger(HttpMcpClient.class);
     private static final int UPSTREAM_HTTP_ERROR_CODE = -32000;
-    private static final long MAX_DISCARDED_BODY_BYTES = 8 * 1024;
+    private static final int MAX_DISCARDED_BODY_BYTES = 8 * 1024;
     private static final int MAX_ERROR_MESSAGE_BODY_BYTES = 200;
     private static final int MAX_JSON_ERROR_BODY_BYTES = 64 * 1024;
     private static final int MAX_LOGGED_SSE_CHARS = 200;
@@ -63,6 +73,8 @@ public final class HttpMcpClient extends McpRemoteClient {
     private final AtomicReference<Map<String, Map<String, String>>> toolHeaderParameters =
             new AtomicReference<>(Map.of());
     private final AtomicReference<String> sessionId = new AtomicReference<>();
+    private final ClientInterceptor interceptor;
+    private final Context pluginContext;
 
     private HttpMcpClient(Builder builder) {
         this.transport = builder.transport != null ? builder.transport : new JavaHttpClientTransport();
@@ -74,6 +86,14 @@ public final class HttpMcpClient extends McpRemoteClient {
         this.signerContext = builder.signerContext != null ? builder.signerContext : Context.create();
         this.timeout = builder.timeout != null ? builder.timeout : Duration.ofMinutes(5);
         this.maxResponseBodyBytes = builder.maxResponseBodyBytes;
+        // DefaultPlugin is left out: its plugins configure modeled operations, which this client doesn't send.
+        var config = ClientConfig.builder()
+                .transport(transport)
+                .pluginPredicate(plugin -> plugin != DefaultPlugin.INSTANCE);
+        builder.plugins.forEach(config::addPlugin);
+        config.addPlugin(new ResponseDecompressionPlugin()).applyPlugins();
+        this.interceptor = ClientInterceptor.chain(config.interceptors());
+        this.pluginContext = config.context();
     }
 
     private static String sanitizeName(String host) {
@@ -93,6 +113,7 @@ public final class HttpMcpClient extends McpRemoteClient {
         private ClientTransport<HttpRequest, HttpResponse> transport;
         private Duration timeout;
         private int maxResponseBodyBytes = DEFAULT_MAX_RESPONSE_BODY_BYTES;
+        private final List<ClientPlugin> plugins = new ArrayList<>();
 
         public Builder endpoint(String endpoint) {
             this.endpoint = endpoint;
@@ -149,6 +170,23 @@ public final class HttpMcpClient extends McpRemoteClient {
             return this;
         }
 
+        /**
+         * Adds a client plugin. Its interceptors' hooks run around each JSON-RPC exchange in the order the
+         * client pipeline runs them, from {@code readBeforeExecution} to {@code readAfterExecution}, with the
+         * {@link JsonRpcRequest} as the input and the {@link JsonRpcResponse}, or null, as the output. Each
+         * exchange is a single attempt. {@code modifyBeforeCall} and {@code interceptCall} do not run, since the
+         * client does not make modeled calls. Plugins are deduplicated by class, and the first one added wins. A
+         * {@link ResponseDecompressionPlugin} is added after them unless one was added, so adding one, for
+         * example to limit the decoded size of responses, replaces the default.
+         *
+         * @param plugin Plugin to add.
+         * @return the builder.
+         */
+        public Builder addPlugin(ClientPlugin plugin) {
+            plugins.add(plugin);
+            return this;
+        }
+
         public HttpMcpClient build() {
             if (endpoint == null || endpoint.isEmpty()) {
                 throw new IllegalArgumentException("Endpoint must be provided");
@@ -199,7 +237,18 @@ public final class HttpMcpClient extends McpRemoteClient {
     }
 
     private JsonRpcResponse exchange(JsonRpcRequest request, boolean allowSessionRecovery) {
+        // A session restart sends the request as the caller gave it, so the interceptors see it unchanged.
+        var callerRequest = request;
         try {
+            Context context = Context.modifiableCopy(pluginContext);
+            context.put(HttpContext.HTTP_REQUEST_TIMEOUT, timeout);
+
+            var inputHook = new InputHook<>(McpHttpOperation.INSTANCE, context, request);
+            interceptor.readBeforeExecution(inputHook);
+            inputHook = inputHook.withInput(interceptor.modifyBeforeSerialization(inputHook));
+            interceptor.readBeforeSerialization(inputHook);
+            request = inputHook.input();
+
             byte[] body = ByteBufferUtils.getBytes(McpJson.CODEC.serialize(request));
             LOG.trace("Sending HTTP request to {}", endpoint);
 
@@ -237,8 +286,13 @@ public final class HttpMcpClient extends McpRemoteClient {
                     .setBody(DataStream.ofBytes(body, "application/json"))
                     .toUnmodifiable();
 
-            Context context = Context.create();
-            context.put(HttpContext.HTTP_REQUEST_TIMEOUT, timeout);
+            var requestHook = new RequestHook<>(McpHttpOperation.INSTANCE, context, request, httpRequest);
+            interceptor.readAfterSerialization(requestHook);
+            requestHook = requestHook.withRequest(interceptor.modifyBeforeRetryLoop(requestHook));
+            interceptor.readBeforeAttempt(requestHook);
+            requestHook = requestHook.withRequest(interceptor.modifyBeforeSigning(requestHook));
+            interceptor.readBeforeSigning(requestHook);
+            httpRequest = requestHook.request();
 
             if (authScheme != null) {
                 httpRequest = signWithAuthScheme(httpRequest);
@@ -246,76 +300,184 @@ public final class HttpMcpClient extends McpRemoteClient {
                 httpRequest = signer.sign(httpRequest, null, context).signedRequest();
             }
 
-            HttpResponse response = transport.send(context, httpRequest);
-            LOG.trace("Received HTTP response with status: {}", response.statusCode());
+            requestHook = requestHook.withRequest(httpRequest);
+            interceptor.readAfterSigning(requestHook);
+            requestHook = requestHook.withRequest(interceptor.modifyBeforeTransmit(requestHook));
+            interceptor.readBeforeTransmit(requestHook);
+            httpRequest = requestHook.request();
 
-            // Extract and store session ID from response only during initialize
-            if (McpHttpBinding.isInitialize(request)) {
-                String responseSessionId = response.headers().firstValue("Mcp-Session-Id");
-                if (responseSessionId != null) {
-                    sessionId.set(responseSessionId);
-                    LOG.debug("Stored session ID from initialize response: {}", responseSessionId);
-                }
-            }
-
-            // "When a client receives HTTP 404 in response to a request containing an Mcp-Session-Id,
-            // it MUST start a new session by sending a new InitializeRequest without a session ID attached."
-            if (response.statusCode() == 404 && currentSessionId != null) {
-                LOG.debug("Received 404 with active session ID. Clearing session to force restart.");
-                var ownsRecovery = sessionId.compareAndSet(currentSessionId, null);
-                if (allowSessionRecovery
-                        && !McpHttpBinding.isInitialize(request)) {
-                    discardBody(response);
-                    if (restartSession(currentGeneration)) {
-                        return exchange(request, false);
-                    }
-                    return sessionRecoveryFailure(request, ownsRecovery);
-                }
+            HttpResponse received;
+            try {
+                received = transport.send(context, httpRequest);
+            } catch (Exception e) {
+                // A transport failure has no response to read, but the attempt and execution still complete.
+                return complete(
+                        new OutputHook<>(McpHttpOperation.INSTANCE, context, request, httpRequest, null, null),
+                        exchangeFailure(e));
             }
 
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                return handleErrorResponse(response, request);
+            var responseHook = new ResponseHook<>(McpHttpOperation.INSTANCE, context, request, httpRequest, received);
+            interceptor.readAfterTransmit(responseHook);
+            responseHook = responseHook.withResponse(interceptor.modifyBeforeDeserialization(responseHook));
+            interceptor.readBeforeDeserialization(responseHook);
+            HttpResponse response = responseHook.response();
+
+            JsonRpcResponse output = null;
+            RuntimeException error = null;
+            try {
+                output = readResponse(
+                        callerRequest,
+                        request,
+                        response,
+                        received,
+                        allowSessionRecovery,
+                        currentSessionId,
+                        currentGeneration);
+            } catch (Exception e) {
+                error = exchangeFailure(e);
             }
 
-            // A notification has no JSON-RPC response. Streamable HTTP accepts one with 202 and no body,
-            // but some servers send a body anyway (e.g. "{}"), so discard it instead of parsing it.
-            if (request.getId() == null) {
-                discardBody(response);
-                return null;
+            var outputHook =
+                    new OutputHook<>(McpHttpOperation.INSTANCE, context, request, httpRequest, response, output);
+            try {
+                interceptor.readAfterDeserialization(outputHook, error);
+            } catch (RuntimeException e) {
+                error = e;
             }
-
-            // Check if response is SSE
-            String contentType = response.body().contentType();
-            if (contentType != null && contentType.startsWith("text/event-stream")) {
-                return parseSseResponse(response, request);
-            }
-
-            var responseBody = readAtMost(response, maxResponseBodyBytes);
-            if (responseBody.truncated()) {
-                LOG.warn("Response from {} exceeds {} bytes", endpoint, maxResponseBodyBytes);
-                return upstreamError(request,
-                        "HTTP " + response.statusCode() + ": Response body exceeds " + maxResponseBodyBytes + " bytes");
-            }
-            var responseBytes = responseBody.bytes();
-            if (responseBytes.length == 0) {
-                return null;
-            }
-            return JsonRpcResponse.builder()
-                    .deserialize(McpJson.CODEC.createDeserializer(responseBytes))
-                    .build();
+            return complete(outputHook, error);
         } catch (Exception e) {
-            throw new McpRemoteException("HTTP MCP exchange failed", e);
+            throw exchangeFailure(e);
         }
     }
 
     /**
-     * Reads a short body of known length so the connection can be reused, and closes anything longer,
-     * of unknown length, or streaming without reading it.
+     * Runs the attempt and execution completion hooks, as the client pipeline does at the end of an attempt.
+     * Each exchange is a single attempt, since this client does not retry.
+     *
+     * @return the output left by the hooks.
+     * @throws RuntimeException the error left by the hooks, if any.
      */
-    private static void discardBody(HttpResponse response) {
-        var body = response.body();
+    private JsonRpcResponse complete(
+            OutputHook<JsonRpcRequest, JsonRpcResponse, HttpRequest, HttpResponse> outputHook,
+            RuntimeException error
+    ) {
+        try {
+            outputHook = outputHook.withOutput(interceptor.modifyBeforeAttemptCompletion(outputHook, error));
+            error = null;
+        } catch (RuntimeException e) {
+            error = e;
+        }
+
+        try {
+            interceptor.readAfterAttempt(outputHook, error);
+        } catch (RuntimeException e) {
+            error = e;
+        }
+
+        try {
+            outputHook = outputHook.withOutput(interceptor.modifyBeforeCompletion(outputHook, error));
+            error = null;
+        } catch (RuntimeException e) {
+            error = e;
+        }
+
+        try {
+            interceptor.readAfterExecution(outputHook, error);
+        } catch (RuntimeException e) {
+            error = e;
+        }
+
+        if (error != null) {
+            throw error;
+        }
+        return outputHook.output();
+    }
+
+    private static McpRemoteException exchangeFailure(Exception e) {
+        return e instanceof McpRemoteException remote ? remote : new McpRemoteException("HTTP MCP exchange failed", e);
+    }
+
+    /**
+     * Turns the HTTP response into the JSON-RPC response, or null when there is none. {@code request} is the
+     * request as sent, after the interceptors, and {@code callerRequest} the one to send again after a session
+     * restart.
+     */
+    private JsonRpcResponse readResponse(
+            JsonRpcRequest callerRequest,
+            JsonRpcRequest request,
+            HttpResponse response,
+            HttpResponse received,
+            boolean allowSessionRecovery,
+            String currentSessionId,
+            long currentGeneration
+    ) throws IOException {
+        LOG.trace("Received HTTP response with status: {}", response.statusCode());
+
+        // Extract and store session ID from response only during initialize
+        if (McpHttpBinding.isInitialize(request)) {
+            String responseSessionId = response.headers().firstValue("Mcp-Session-Id");
+            if (responseSessionId != null) {
+                sessionId.set(responseSessionId);
+                LOG.debug("Stored session ID from initialize response: {}", responseSessionId);
+            }
+        }
+
+        // "When a client receives HTTP 404 in response to a request containing an Mcp-Session-Id,
+        // it MUST start a new session by sending a new InitializeRequest without a session ID attached."
+        if (response.statusCode() == 404 && currentSessionId != null) {
+            LOG.debug("Received 404 with active session ID. Clearing session to force restart.");
+            var ownsRecovery = sessionId.compareAndSet(currentSessionId, null);
+            if (allowSessionRecovery
+                    && !McpHttpBinding.isInitialize(request)) {
+                discardBody(response, received);
+                if (restartSession(currentGeneration)) {
+                    return exchange(callerRequest, false);
+                }
+                return sessionRecoveryFailure(request, ownsRecovery);
+            }
+        }
+
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            return handleErrorResponse(response, request);
+        }
+
+        // A notification has no JSON-RPC response. Streamable HTTP accepts one with 202 and no body,
+        // but some servers send a body anyway (e.g. "{}"), so discard it instead of parsing it.
+        if (request.getId() == null) {
+            discardBody(response, received);
+            return null;
+        }
+
+        // Check if response is SSE
+        String contentType = response.body().contentType();
+        if (contentType != null && contentType.startsWith("text/event-stream")) {
+            return parseSseResponse(response, request);
+        }
+
+        var responseBody = readAtMost(response, maxResponseBodyBytes);
+        if (responseBody.truncated()) {
+            LOG.warn("Response from {} exceeds {} bytes", endpoint, maxResponseBodyBytes);
+            return upstreamError(request,
+                    "HTTP " + response.statusCode() + ": Response body exceeds " + maxResponseBodyBytes + " bytes");
+        }
+        var responseBytes = responseBody.bytes();
+        if (responseBytes.length == 0) {
+            return null;
+        }
+        return JsonRpcResponse.builder()
+                .deserialize(McpJson.CODEC.createDeserializer(responseBytes))
+                .build();
+    }
+
+    /**
+     * Reads a short body so the connection can be reused, and closes anything longer, of unknown length, or
+     * streaming without reading it. The body is judged as it was received, before any decompression, and a
+     * decompressed body is read only up to the same limit.
+     */
+    private static void discardBody(HttpResponse response, HttpResponse received) throws IOException {
+        var body = received.body();
         if (body != null && body.hasKnownLength() && body.contentLength() <= MAX_DISCARDED_BODY_BYTES) {
-            ByteBufferUtils.getBytes(body.asByteBuffer());
+            readAtMost(response, MAX_DISCARDED_BODY_BYTES);
         } else {
             response.close();
         }
