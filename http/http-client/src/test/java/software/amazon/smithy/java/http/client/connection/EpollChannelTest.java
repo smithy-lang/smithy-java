@@ -57,8 +57,8 @@ import org.junit.jupiter.api.condition.OS;
 
 /**
  * Exercises {@link EpollChannel} against a loopback peer, from platform threads (which wait in the kernel
- * on an {@link EpollKernelWaiter}) and virtual threads (which park for the reactor). Linux only, since the
- * native epoll transport is.
+ * on an {@link EpollKernelWaiter}) and virtual threads (which try a bounded kernel wait and then park for
+ * the reactor). Linux only, since the native epoll transport is.
  */
 @EnabledOnOs(OS.LINUX)
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -852,7 +852,7 @@ class EpollChannelTest {
     void platformReadsOnARegisteredChannelDropTheReactorRegistration() throws Exception {
         int platformRounds = 20;
         Future<?> peer = serve(socket -> echo(socket, platformRounds + 1, round -> round == 0 ? 150 : 5));
-        EpollChannel ch = connect(timer);
+        EpollChannel ch = connect(timer, 0L); // no bounded wait: the virtual read has to park
         onVirtualThread(() -> {
             write(ch, HELLO);
             return read(ch, HELLO.length, 5_000);
@@ -867,8 +867,182 @@ class EpollChannelTest {
     }
 
     // ---------------------------------------------------------------------
-    // Reactor registration
+    // Virtual threads: bounded kernel wait before parking
     // ---------------------------------------------------------------------
+
+    @Test
+    void aPromptReplyIsServedByTheBoundedWaitWithoutParking() throws Exception {
+        Future<?> peer = serve(socket -> echo(socket, 3, round -> 50));
+        EpollChannel ch = connect(timer, Duration.ofMillis(900).toNanos());
+        onVirtualThread(() -> {
+            for (int i = 0; i < 3; i++) {
+                write(ch, HELLO);
+                assertArrayEquals(HELLO, read(ch, HELLO.length, 5_000));
+            }
+            return null;
+        });
+        assertEquals(3, ch.fastWaitSocketWakes(), "each reply must end a bounded kernel wait");
+        assertEquals(0, ch.readParks(), "the reader must not have parked for the reactor");
+        assertFalse(ch.isRegistered());
+        long ewmaMs = Duration.ofNanos(ch.readinessEwmaNanos()).toMillis();
+        assertTrue(ewmaMs >= 30 && ewmaMs < 900, "EWMA should reflect the ~50 ms reply latency, was " + ewmaMs);
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void aSlowPeerMakesTheReaderParkAndTurnsTheBoundedWaitOff() throws Exception {
+        Future<?> peer = serve(socket -> echo(socket, 2, round -> 150));
+        EpollChannel ch = connect(timer, Duration.ofMillis(1).toNanos());
+        onVirtualThread(() -> {
+            for (int i = 0; i < 2; i++) {
+                write(ch, HELLO);
+                assertArrayEquals(HELLO, read(ch, HELLO.length, 5_000));
+                assertTrue(ch.readinessEwmaNanos() > Duration.ofMillis(1).toNanos(),
+                        "a slow reply must push the latency average over the bound");
+            }
+            return null;
+        });
+        assertTrue(ch.readParks() >= 2, "both replies arrive through a reactor park");
+        assertEquals(0, ch.fastWaitSocketWakes(), "no reply arrives inside the 1 ms bound");
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void theBoundedWaitCanBeTurnedOff() throws Exception {
+        Future<?> peer = serve(socket -> echo(socket, 1, round -> 20));
+        EpollChannel ch = connect(timer, 0L);
+        onVirtualThread(() -> {
+            write(ch, HELLO);
+            return read(ch, HELLO.length, 5_000);
+        });
+        assertEquals(0L, ch.readinessEwmaNanos(), "a disabled bounded wait records nothing");
+        assertEquals(0, ch.fastWaitSocketWakes());
+        assertTrue(ch.readParks() >= 1, "the reader must have parked for the reactor");
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void closeKicksAVirtualReaderOutOfTheBoundedWait() throws Exception {
+        serve(socket -> {
+            Thread.sleep(5_000); // never writes
+            return null;
+        });
+        EpollChannel ch = connect(null, Duration.ofMillis(900).toNanos()); // the bound alone pins for 900 ms
+        CompletableFuture<Integer> result = startRead1(ch, 0, true);
+        Thread.sleep(150); // well inside the bounded wait
+        long closedAt = System.nanoTime();
+        ch.close();
+        assertEquals(-1, result.get(5, TimeUnit.SECONDS));
+        // Without the kick the reader only notices the close when the bound expires, 750 ms later.
+        long wakeMs = Duration.ofNanos(System.nanoTime() - closedAt).toMillis();
+        assertTrue(wakeMs < 400, "close must kick the reader out of the bounded wait, took " + wakeMs + " ms");
+        assertEquals(0, ch.readParks());
+    }
+
+    @Test
+    void aPendingInterruptStopsAVirtualReadBeforeTheBoundedWait() throws Exception {
+        serve(socket -> {
+            Thread.sleep(5_000);
+            return null;
+        });
+        EpollChannel ch = connect(null, Duration.ofMillis(900).toNanos());
+        long start = System.nanoTime();
+        Throwable thrown = onVirtualThread(() -> {
+            Thread.currentThread().interrupt();
+            try {
+                read1(ch, 0);
+                return null;
+            } catch (Throwable t) {
+                return t;
+            }
+        });
+        assertTrue(thrown instanceof InterruptedIOException, "got " + thrown);
+        assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() < 500,
+                "the read must not sit out the 900 ms bounded wait first");
+    }
+
+    @Test
+    void theReadDeadlineCapsTheBoundedWait() throws Exception {
+        for (Timer readTimer : new Timer[] {timer, null}) {
+            Future<?> peer = serve(socket -> {
+                readExactly(socket.getInputStream(), HELLO.length);
+                Thread.sleep(400); // inside the 900 ms bound, after the 100 ms deadline
+                socket.getOutputStream().write(WORLD);
+                Thread.sleep(500);
+                return null;
+            });
+            EpollChannel ch = connect(readTimer, Duration.ofMillis(900).toNanos());
+            long start = System.nanoTime();
+            Throwable thrown = onVirtualThread(() -> {
+                write(ch, HELLO);
+                try {
+                    read(ch, 1, 100);
+                    return null;
+                } catch (Throwable t) {
+                    return t;
+                }
+            });
+            long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+            assertTrue(thrown instanceof SocketTimeoutException, "expected SocketTimeoutException, got " + thrown);
+            assertTrue(elapsedMs >= 90 && elapsedMs < 350,
+                    "a 100 ms deadline must not wait out the 900 ms bound, took " + elapsedMs + " ms");
+            assertFalse(ch.isOpen());
+            peer.cancel(true);
+        }
+    }
+
+    @Test
+    void aStaleKickIsNotCountedAsAReplyAndTheReaderParks() throws Exception {
+        // Leave a kick on the pooled waiter that the next bounded wait takes, the way a late close() of
+        // another channel does.
+        EpollKernelWaiter pooled = EpollKernelWaiter.acquireShared();
+        assumeTrue(pooled != null, "no pooled waiter available");
+        pooled.kick();
+        pooled.releaseShared();
+
+        serve(socket -> {
+            Thread.sleep(5_000); // silent peer
+            return null;
+        });
+        EpollChannel ch = connect(null, Duration.ofMillis(900).toNanos());
+        CompletableFuture<Integer> result = startRead1(ch, 0, true);
+        long start = System.nanoTime();
+        awaitCondition(() -> ch.readParks() >= 1, "the reader parked after the stale kick");
+        // A reader that got a clean waiter would only park when the 900 ms bound expires.
+        assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() < 500,
+                "the stale kick must send the reader straight to the park");
+        assertEquals(0, ch.fastWaitSocketWakes(), "a kick is not a reply");
+        assertEquals(0L, ch.readinessEwmaNanos(), "a kick must not feed the latency average");
+        ch.close();
+        assertEquals(-1, result.get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void aRunOfFastReadsDropsTheReactorRegistrationAndAParkRestoresIt() throws Exception {
+        // One slow reply forces a park (and so a registration); a run of prompt replies then lets the
+        // latency average recover, the bounded wait take over, and the registration be dropped; a last
+        // slow reply has to park and register again.
+        int prompt = 40;
+        Future<?> peer =
+                serve(socket -> echo(socket, prompt + 2, round -> round == 0 || round == prompt + 1 ? 150 : 1));
+        EpollChannel ch = connect(timer, Duration.ofMillis(20).toNanos());
+        onVirtualThread(() -> {
+            write(ch, HELLO);
+            assertArrayEquals(HELLO, read(ch, HELLO.length, 5_000));
+            assertTrue(ch.isRegistered(), "the slow first reply must have parked and registered");
+            for (int i = 0; i < prompt; i++) {
+                write(ch, WORLD);
+                assertArrayEquals(WORLD, read(ch, WORLD.length, 5_000));
+            }
+            assertTrue(ch.fastWaitSocketWakes() >= 16, "prompt replies must be served by the bounded wait");
+            assertFalse(ch.isRegistered(), "sixteen fast reads in a row drop the registration");
+            write(ch, HELLO);
+            assertArrayEquals(HELLO, read(ch, HELLO.length, 5_000));
+            assertTrue(ch.isRegistered(), "the slow last reply must park and register again");
+            return null;
+        });
+        peer.get(10, TimeUnit.SECONDS);
+    }
 
     @Test
     void readsThatFindTheirDataWaitingDropTheReactorRegistration() throws Exception {
@@ -883,7 +1057,7 @@ class EpollChannelTest {
             Thread.sleep(1_000);
             return null;
         });
-        EpollChannel ch = connect(timer);
+        EpollChannel ch = connect(timer, 0L);
         onVirtualThread(() -> {
             write(ch, HELLO);
             assertEquals(1, read1(ch, 5_000));
@@ -952,6 +1126,25 @@ class EpollChannelTest {
     }
 
     @Test
+    void thePoolOfSharedWaitersIsCapped() {
+        List<EpollKernelWaiter> taken = new ArrayList<>();
+        try {
+            for (int i = 0; i < EpollKernelWaiter.MAX_SHARED_WAITERS; i++) {
+                EpollKernelWaiter waiter = EpollKernelWaiter.acquireShared();
+                assertTrue(waiter != null, "waiter " + i + " of the cap must be available");
+                taken.add(waiter);
+            }
+            assertNull(EpollKernelWaiter.acquireShared(), "no waiter beyond the cap");
+            assertEquals(EpollKernelWaiter.MAX_SHARED_WAITERS, EpollKernelWaiter.sharedWaiterCount());
+        } finally {
+            taken.forEach(EpollKernelWaiter::releaseShared);
+        }
+        EpollKernelWaiter again = EpollKernelWaiter.acquireShared();
+        assertTrue(again != null, "a released waiter is available again");
+        again.releaseShared();
+    }
+
+    @Test
     void aStaleKickDoesNotCompleteAPendingConnect() throws Exception {
         // Fill the accept queue of a listener that never accepts, so a further SYN stays unanswered and the
         // connect stays in EINPROGRESS until its deadline.
@@ -973,7 +1166,7 @@ class EpollChannelTest {
             EpollKernelWaiter.current().kick(); // what a late close() of an earlier channel leaves behind
             long start = System.nanoTime();
             assertThrows(SocketTimeoutException.class,
-                    () -> EpollChannel.connect(EpollRuntime.shared(), remote, 400, OPTIONS, null),
+                    () -> EpollChannel.connect(EpollRuntime.shared(), remote, 400, OPTIONS, null, 0L),
                     "the kick must not be taken for writability of the connecting socket");
             assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() >= 350,
                     "the connect must wait out its deadline");
@@ -1031,8 +1224,12 @@ class EpollChannelTest {
     }
 
     private EpollChannel connect(Timer readTimer) throws IOException {
+        return connect(readTimer, EpollChannel.DEFAULT_FAST_WAIT_NANOS);
+    }
+
+    private EpollChannel connect(Timer readTimer, long fastWaitNanos) throws IOException {
         var remote = (InetSocketAddress) server.getLocalSocketAddress();
-        EpollChannel ch = EpollChannel.connect(EpollRuntime.shared(), remote, 5_000, OPTIONS, readTimer);
+        EpollChannel ch = EpollChannel.connect(EpollRuntime.shared(), remote, 5_000, OPTIONS, readTimer, fastWaitNanos);
         synchronized (channels) {
             channels.add(ch);
         }
