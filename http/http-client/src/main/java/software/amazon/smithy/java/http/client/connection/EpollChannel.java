@@ -17,6 +17,8 @@ import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -62,6 +64,15 @@ final class EpollChannel {
     private volatile int closeState = OPEN;
     private static final AtomicIntegerFieldUpdater<EpollChannel> CLOSE_STATE =
             AtomicIntegerFieldUpdater.newUpdater(EpollChannel.class, "closeState");
+    // The read whose watchdog is armed, or 0. The watchdog callback and the read that armed it both try to
+    // move this from the read's id back to 0, and exactly one succeeds. If the callback wins, it closes the
+    // channel and the read reports a timeout, even with data in hand. If the read wins, a callback that
+    // runs late does nothing, so it cannot close a channel that a later exchange is already using.
+    private volatile long armedRead;
+    private static final AtomicLongFieldUpdater<EpollChannel> ARMED_READ =
+            AtomicLongFieldUpdater.newUpdater(EpollChannel.class, "armedRead");
+    private static final AtomicLong WATCH_IDS = new AtomicLong();
+
     private volatile boolean epollOutArmed;
 
     // Guards the file descriptor against the close/syscall race. Every fd syscall (recv/send/writev)
@@ -180,6 +191,8 @@ final class EpollChannel {
         boolean timed = timeoutMs > 0;
         long deadline = timed ? System.nanoTime() + (long) timeoutMs * 1_000_000L : 0L;
         Timeout watchdog = null;
+        long watchId = 0L;
+        int result;
         try {
             for (;;) {
                 int state = closeState;
@@ -187,20 +200,20 @@ final class EpollChannel {
                     if (state > 0) {
                         throw new SocketTimeoutException("Read timed out after " + state + "ms");
                     }
-                    return -1;
+                    result = -1;
+                    break;
                 }
                 if (pos >= limit) {
-                    return 0;
+                    result = 0;
+                    break;
                 }
                 int n = guardedRecv(base, pos, limit); // >0 bytes, 0 EAGAIN, -1 EOF, CLOSED if closed
                 if (n == CLOSED) {
                     continue; // re-run the top-of-loop closed handling
                 }
-                if (n > 0) {
-                    return n;
-                }
-                if (n < 0) {
-                    return -1; // EOF
+                if (n != 0) {
+                    result = n > 0 ? n : -1; // bytes, or EOF
+                    break;
                 }
                 boolean timedPark = false;
                 if (timed) {
@@ -212,7 +225,13 @@ final class EpollChannel {
                     if (readTimer == null) {
                         timedPark = true;
                     } else if (watchdog == null) {
-                        watchdog = readTimer.newTimeout(t -> close(timeoutMs), remaining, TimeUnit.NANOSECONDS);
+                        long id = WATCH_IDS.incrementAndGet();
+                        watchId = id;
+                        armedRead = id;
+                        watchdog = readTimer.newTimeout(
+                                t -> onReadWatchdog(id, timeoutMs),
+                                remaining,
+                                TimeUnit.NANOSECONDS);
                     }
                 }
                 if (!awaitReadable(timedPark, deadline)) {
@@ -225,10 +244,35 @@ final class EpollChannel {
                     close(timeoutMs);
                 }
             }
-        } finally {
+        } catch (Throwable t) {
             if (watchdog != null) {
                 watchdog.cancel();
+                ARMED_READ.compareAndSet(this, watchId, 0L);
             }
+            throw t;
+        }
+        if (watchdog != null) {
+            // A successful cancel proves the callback has not run and never will.
+            boolean cancelled = watchdog.cancel();
+            if (!ARMED_READ.compareAndSet(this, watchId, 0L) && !cancelled) {
+                // The watchdog claimed this read first and is closing the channel. Report the timeout
+                // instead of handing back a result on a connection that is about to go away. If an
+                // ordinary close won before the watchdog, that close keeps its reason and the read keeps
+                // its result.
+                close(timeoutMs);
+                int state = closeState;
+                if (state > 0) {
+                    throw new SocketTimeoutException("Read timed out after " + state + "ms");
+                }
+            }
+        }
+        return result;
+    }
+
+    /** Wheel-timer callback: close the channel as timed out, unless the read it was armed for is over. */
+    private void onReadWatchdog(long watchId, int timeoutMs) {
+        if (ARMED_READ.compareAndSet(this, watchId, 0L)) {
+            close(timeoutMs);
         }
     }
 
