@@ -369,6 +369,85 @@ class EpollChannelTest {
     }
 
     // ---------------------------------------------------------------------
+    // Watchdog
+    // ---------------------------------------------------------------------
+
+    @Test
+    void aWatchdogThatRunsAfterItsReadCompletedDoesNotCloseTheChannel() throws Exception {
+        // The timer has already marked the timeout expired when the read completes, so cancel() fails and
+        // the callback still runs. It must not close a channel that the next exchange may already be using.
+        ManualTimer manual = new ManualTimer();
+        Future<?> peer = serve(socket -> {
+            readExactly(socket.getInputStream(), HELLO.length);
+            manual.awaitTask(); // reply only after the client has parked and armed its watchdog
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            readExactly(socket.getInputStream(), HELLO.length);
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            return null;
+        });
+        EpollChannel ch = connect(manual);
+        onVirtualThread(() -> {
+            write(ch, HELLO);
+            return read(ch, WORLD.length, 5_000);
+        });
+        manual.runLastTask(); // the late callback of the read that is already over
+        assertTrue(ch.isOpen(), "a late watchdog must not close the channel");
+        write(ch, HELLO);
+        assertArrayEquals(WORLD, read(ch, WORLD.length, 5_000), "the connection must still be usable");
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void aWatchdogThatClaimsAReadWithDataInHandTimesTheReadOut() throws Exception {
+        // The timer worker fires between the read's successful recv and its cancel. The watchdog is closing
+        // the channel, so the read must report the timeout instead of handing back bytes from it.
+        for (boolean virtual : new boolean[] {false, true}) {
+            ManualTimer manual = new ManualTimer();
+            manual.fireOnCancel = true;
+            Future<?> peer = serve(socket -> {
+                readExactly(socket.getInputStream(), HELLO.length);
+                manual.awaitTask();
+                socket.getOutputStream().write(WORLD);
+                socket.getOutputStream().flush();
+                Thread.sleep(500);
+                return null;
+            });
+            EpollChannel ch = connect(manual);
+            Callable<Throwable> body = () -> {
+                write(ch, HELLO);
+                try {
+                    read(ch, 1, 5_000);
+                    return null;
+                } catch (Throwable t) {
+                    return t;
+                }
+            };
+            Throwable thrown = virtual ? onVirtualThread(body) : body.call();
+            assertTrue(thrown instanceof SocketTimeoutException, "expected SocketTimeoutException, got " + thrown);
+            assertFalse(ch.isOpen());
+            peer.cancel(true);
+        }
+    }
+
+    @Test
+    void aWatchdogThatFiresDuringItsReadTimesTheReadOut() throws Exception {
+        ManualTimer manual = new ManualTimer();
+        serve(socket -> {
+            Thread.sleep(5_000); // silent peer
+            return null;
+        });
+        EpollChannel ch = connect(manual);
+        CompletableFuture<Integer> result = startRead1(ch, 5_000, true);
+        manual.awaitTask();
+        manual.runLastTask();
+        ExecutionException e = assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+        assertTrue(e.getCause() instanceof SocketTimeoutException, "got " + e.getCause());
+        assertFalse(ch.isOpen());
+    }
+
+    // ---------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------
 
