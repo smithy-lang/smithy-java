@@ -447,6 +447,73 @@ class EpollChannelTest {
         assertFalse(ch.isOpen());
     }
 
+    @Test
+    void aReadThatStartsAfterTheTimerStoppedStillTimesOut() throws Exception {
+        // A pool that is closing stops its timer, which then refuses new tasks. A read on a connection that
+        // is still leased must keep its deadline and must not fail with the timer's unchecked exception.
+        HashedWheelTimer stopped = new HashedWheelTimer(1, TimeUnit.MILLISECONDS);
+        stopped.start();
+        stopped.stop();
+        for (boolean virtual : new boolean[] {false, true}) {
+            serve(socket -> {
+                Thread.sleep(3_000);
+                return null;
+            });
+            EpollChannel ch = connect(stopped);
+            CompletableFuture<Integer> result = startRead1(ch, 200, virtual);
+            ExecutionException e =
+                    assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+            assertTrue(e.getCause() instanceof SocketTimeoutException, "got " + e.getCause());
+        }
+    }
+
+    @Test
+    void aReadParkedWhenTheTimerStopsKeepsItsDeadline() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            HashedWheelTimer poolTimer = new HashedWheelTimer(1, TimeUnit.MILLISECONDS);
+            CountingTimer counting = new CountingTimer(poolTimer);
+            serve(socket -> {
+                Thread.sleep(5_000); // silent peer
+                return null;
+            });
+            EpollChannel ch = connect(counting);
+            long start = System.nanoTime();
+            CompletableFuture<Integer> result = startRead1(ch, 600, virtual);
+            counting.awaitArmed(); // the read is parked behind its watchdog
+            HttpConnectionPool.stopAndExpire(poolTimer); // what closing the pool does
+            ExecutionException e = assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+            long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+            assertTrue(e.getCause() instanceof SocketTimeoutException, "got " + e.getCause());
+            assertTrue(e.getCause().getMessage().contains("600ms"), e.getCause().getMessage());
+            assertTrue(elapsedMs >= 500 && elapsedMs < 3_000,
+                    "the read must end at its own 600 ms deadline, took " + elapsedMs + " ms");
+        }
+    }
+
+    @Test
+    void aReadParkedWhenTheTimerStopsStillGetsItsReply() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            HashedWheelTimer poolTimer = new HashedWheelTimer(1, TimeUnit.MILLISECONDS);
+            CountingTimer counting = new CountingTimer(poolTimer);
+            CompletableFuture<Void> reply = new CompletableFuture<>();
+            Future<?> peer = serve(socket -> {
+                reply.get(10, TimeUnit.SECONDS);
+                socket.getOutputStream().write(WORLD);
+                socket.getOutputStream().flush();
+                Thread.sleep(500);
+                return null;
+            });
+            EpollChannel ch = connect(counting);
+            CompletableFuture<Integer> result = startRead1(ch, 10_000, virtual);
+            counting.awaitArmed();
+            HttpConnectionPool.stopAndExpire(poolTimer);
+            Thread.sleep(100);
+            reply.complete(null);
+            assertEquals(1, result.get(5, TimeUnit.SECONDS), "closing the pool must not abort a read in flight");
+            peer.cancel(true);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------
@@ -536,6 +603,36 @@ class EpollChannelTest {
             io.netty.util.Timeout timeout = last.get();
             assertTrue(timeout != null, "no read armed a watchdog");
             timeout.task().run(timeout);
+        }
+    }
+
+    /** Delegates to a real timer and lets a test wait until a read has armed a watchdog on it. */
+    private static final class CountingTimer implements Timer {
+        private final Timer delegate;
+        private final AtomicLong armed = new AtomicLong();
+
+        CountingTimer(Timer delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public io.netty.util.Timeout newTimeout(TimerTask task, long delay, TimeUnit unit) {
+            io.netty.util.Timeout timeout = delegate.newTimeout(task, delay, unit);
+            armed.incrementAndGet();
+            return timeout;
+        }
+
+        @Override
+        public Set<io.netty.util.Timeout> stop() {
+            return delegate.stop();
+        }
+
+        void awaitArmed() throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (armed.get() == 0) {
+                assertTrue(System.nanoTime() < deadline, "no read armed a watchdog");
+                Thread.sleep(2);
+            }
         }
     }
 

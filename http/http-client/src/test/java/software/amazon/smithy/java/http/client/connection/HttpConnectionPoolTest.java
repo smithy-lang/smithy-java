@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.http.client.connection;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -209,5 +210,22 @@ class HttpConnectionPoolTest {
         public void close() {
             closed = true;
         }
+    }
+
+    @Test
+    void closeStopsTheReadTimer() throws IOException {
+        var pool = new HttpConnectionPool(ConnectionConfig.builder().build());
+        assertFalse(pool.readTimerStopped());
+        pool.close();
+        assertTrue(pool.readTimerStopped());
+    }
+
+    @Test
+    void shutdownStopsTheReadTimerAfterTheGracePeriod() throws IOException {
+        // shutdown() refuses new acquires first and tears down afterwards. The teardown must still run.
+        var pool = new HttpConnectionPool(ConnectionConfig.builder().build());
+        pool.shutdown(Duration.ZERO);
+        assertTrue(pool.readTimerStopped(), "shutdown must stop the read timer, or its thread leaks");
+        pool.close(); // a second teardown is a no-op
     }
 }
