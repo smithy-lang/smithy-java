@@ -9,7 +9,9 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import software.amazon.smithy.java.codecs.commons.OutputBuffers;
 import software.amazon.smithy.java.core.schema.SerializableShape;
+import software.amazon.smithy.java.core.schema.ShapeBuilder;
 import software.amazon.smithy.java.core.serde.Codec;
+import software.amazon.smithy.java.core.serde.SerializationException;
 import software.amazon.smithy.java.core.serde.ShapeDeserializer;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
 import software.amazon.smithy.java.io.datastream.DataStream;
@@ -48,6 +50,30 @@ public final class Rpcv2CborCodec implements Codec {
     @Override
     public ShapeDeserializer createDeserializer(ByteBuffer source) {
         return settings.provider().newDeserializer(source, settings);
+    }
+
+    @Override
+    public <T extends SerializableShape> T deserializeShape(byte[] source, ShapeBuilder<T> builder) {
+        return readAndClose(createDeserializer(source), builder);
+    }
+
+    @Override
+    public <T extends SerializableShape> T deserializeShape(ByteBuffer source, ShapeBuilder<T> builder) {
+        return readAndClose(createDeserializer(source), builder);
+    }
+
+    private static <T extends SerializableShape> T readAndClose(
+            ShapeDeserializer deserializer,
+            ShapeBuilder<T> builder
+    ) {
+        try {
+            T result = builder.deserialize(deserializer).errorCorrection().build();
+            // Closing the deserializer rejects any content after the root value.
+            deserializer.close();
+            return result;
+        } catch (RuntimeException e) {
+            throw SerializationException.wrap(e);
+        }
     }
 
     public static final class Builder {

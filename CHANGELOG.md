@@ -110,6 +110,15 @@
   documents have the same hash code. Core documents with different
   schemas but the same type and value are now equal.
   ([#1506](https://github.com/smithy-lang/smithy-java/pull/1506))
+* Fixed `close()` on the CBOR deserializer throwing "Unexpected CBOR
+  content at end of object" after every successful read. It now succeeds
+  when the root value is fully consumed and throws only when content
+  remains.
+  ([#1520](https://github.com/smithy-lang/smithy-java/pull/1520))
+* The CBOR codec's `deserializeShape` now rejects payloads that have
+  content after the root value, such as a second CBOR item. Previously the
+  extra bytes were ignored.
+  ([#1520](https://github.com/smithy-lang/smithy-java/pull/1520))
 
 ## 1.9.1 (11/18/2026)
 > [!IMPORTANT]
