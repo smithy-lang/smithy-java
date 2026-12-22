@@ -42,7 +42,8 @@ final class EpollChannel {
     // uses). On the hot read path we park UNTIMED and let a one-shot wheel timeout close the channel
     // if the deadline passes, an O(1) bucket arm/cancel per read. This deliberately avoids
     // LockSupport.parkNanos, which arms a JDK DelayScheduler timer entry per read (a measurable
-    // cross-thread signal/unpark tax that the NIO path does not pay). Null => untimed reads.
+    // cross-thread signal/unpark tax that the NIO path does not pay). Null => a timed read enforces its
+    // deadline with timed parks instead.
     private final Timer readTimer;
 
     // Read-direction park state.
@@ -164,6 +165,9 @@ final class EpollChannel {
         Timeout watchdog = (timeoutMs > 0 && readTimer != null)
                 ? readTimer.newTimeout(t -> fireReadTimeout(), timeoutMs, TimeUnit.MILLISECONDS)
                 : null;
+        // Without a wheel timer the deadline is enforced by timed parks. It is fixed once here, so every
+        // park of this read counts against the same deadline.
+        long deadline = watchdog == null ? deadlineNanos(timeoutMs) : 0L;
         try {
             for (;;) {
                 if (closed.get()) {
@@ -185,7 +189,11 @@ final class EpollChannel {
                 if (n < 0) {
                     return -1; // EOF
                 }
-                awaitReadable(watchdog == null ? deadlineNanos(timeoutMs) : 0L);
+                if (!awaitReadable(deadline)) {
+                    // Timed-park path only: the deadline passed while parked. Same outcome as the watchdog.
+                    fireReadTimeout();
+                    throw new SocketTimeoutException("Read timed out after " + timeoutMs + "ms");
+                }
             }
         } finally {
             if (watchdog != null) {
