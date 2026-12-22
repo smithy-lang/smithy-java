@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -48,6 +49,15 @@ final class EpollChannel {
     // cross-thread signal/unpark tax that the NIO path does not pay). The connection pool always supplies
     // a timer; a channel without one is not a supported production configuration.
     private final Timer readTimer;
+
+    // One read and one write may run at a time. The state below that is kept per direction (the parked
+    // thread, the readiness flag, the armed watchdog, the EPOLLOUT interest) has room for one caller only.
+    // A second caller in the same direction therefore waits here until the first has finished; before, it
+    // overwrote the first caller's slot, and close() or the reactor then woke only one of the two. Reads
+    // and writes use separate locks and so stay full duplex. close() takes neither, so it can always wake
+    // the running operation, and each waiting one then sees the close as it takes the lock. ReentrantLock, not a monitor, so a waiting virtual thread does not pin.
+    private final ReentrantLock readOpLock = new ReentrantLock();
+    private final ReentrantLock writeOpLock = new ReentrantLock();
 
     // Read-direction park state.
     private volatile Thread reader;
@@ -187,11 +197,30 @@ final class EpollChannel {
      * @return bytes read ({@code >0}), or {@code -1} on EOF/close
      */
     int readAddress(long base, int pos, int limit, int timeoutMs) throws IOException {
-        // One deadline, fixed on entry, covers the whole call. The watchdog is armed only when the read has
-        // to park, for what is then left of the deadline, so a read that finds data never touches the timer
-        // wheel. Without a wheel timer the deadline is enforced by timed parks.
+        // One deadline, fixed on entry, covers the whole call, including a wait for another reader.
         boolean timed = timeoutMs > 0;
         long deadline = timed ? System.nanoTime() + (long) timeoutMs * 1_000_000L : 0L;
+        if (!lockOperation(readOpLock, timed, deadline)) {
+            // The deadline passed while another read held the channel. Same outcome as any read timeout.
+            close(timeoutMs);
+            int state = closeState;
+            if (state > 0) {
+                throw new SocketTimeoutException("Read timed out after " + state + "ms");
+            }
+            return -1; // another close won first
+        }
+        try {
+            return readLocked(base, pos, limit, timeoutMs, timed, deadline);
+        } finally {
+            readOpLock.unlock();
+        }
+    }
+
+    private int readLocked(long base, int pos, int limit, int timeoutMs, boolean timed, long deadline)
+            throws IOException {
+        // The watchdog is armed only when the read has to park, for what is then left of the deadline, so a
+        // read that finds data never touches the timer wheel. Without a wheel timer the deadline is enforced
+        // by timed parks.
         Timeout watchdog = null;
         long watchId = 0L;
         boolean timerGone = false;
@@ -322,6 +351,15 @@ final class EpollChannel {
      * @param limit end offset within the region
      */
     void writeAddress(long base, int pos, int limit) throws IOException {
+        lockOperation(writeOpLock, false, 0L); // writes are untimed
+        try {
+            writeLocked(base, pos, limit);
+        } finally {
+            writeOpLock.unlock();
+        }
+    }
+
+    private void writeLocked(long base, int pos, int limit) throws IOException {
         boolean armed = false;
         try {
             while (pos < limit) {
@@ -358,6 +396,15 @@ final class EpollChannel {
      *     thrown
      */
     long writev(ByteBuffer[] buffers, int offset, int length) throws IOException {
+        lockOperation(writeOpLock, false, 0L); // writes are untimed
+        try {
+            return writevLocked(buffers, offset, length);
+        } finally {
+            writeOpLock.unlock();
+        }
+    }
+
+    private long writevLocked(ByteBuffer[] buffers, int offset, int length) throws IOException {
         int end = offset + length;
         long remaining = remaining(buffers, offset, end);
         long written = 0;
@@ -523,6 +570,32 @@ final class EpollChannel {
         }
         writeReady = false;
         return true;
+    }
+
+    /**
+     * Take a direction lock. A caller that has to wait for another operation in the same direction can be
+     * interrupted, and gets the lock as soon as that operation ends, which close() forces.
+     *
+     * @param timed whether {@code deadline} applies to the wait
+     * @param deadline {@link System#nanoTime()}-based deadline, used only when {@code timed}
+     * @return true if the lock is held, false if the deadline passed first
+     */
+    private static boolean lockOperation(ReentrantLock lock, boolean timed, long deadline)
+            throws InterruptedIOException {
+        if (lock.tryLock()) {
+            return true; // uncontended, the normal case
+        }
+        try {
+            if (!timed) {
+                lock.lockInterruptibly();
+                return true;
+            }
+            long remaining = deadline - System.nanoTime();
+            return remaining > 0L && lock.tryLock(remaining, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Interrupted while waiting for another operation on the channel");
+        }
     }
 
     /**
