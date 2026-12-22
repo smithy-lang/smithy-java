@@ -276,6 +276,33 @@ class EpollChannelTest {
         assertReadTimesOut(timer, true);
     }
 
+    @Test
+    void aTimedReadTimesOutWithoutAWheelTimer() throws Exception {
+        assertReadTimesOut(null, false);
+        assertReadTimesOut(null, true);
+    }
+
+    @Test
+    void aWakeWithoutDataDoesNotRestartTheDeadline() throws Exception {
+        // The reactor can report readiness when a recv then finds nothing. The reader parks again, and that
+        // second park must count against the same deadline, not a new one.
+        for (boolean virtual : new boolean[] {false, true}) {
+            serve(socket -> {
+                Thread.sleep(3_000); // silent peer
+                return null;
+            });
+            EpollChannel ch = connect(null); // no wheel timer: the deadline is enforced by timed parks
+            long start = System.nanoTime();
+            CompletableFuture<Integer> result = startRead1(ch, 400, virtual);
+            Thread.sleep(300);
+            ch.onReady(io.netty.channel.epoll.EpollAccess.EPOLLIN); // a readiness edge with no bytes behind it
+            ExecutionException e = assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+            long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+            assertTrue(e.getCause() instanceof SocketTimeoutException, "got " + e.getCause());
+            assertTrue(elapsedMs < 600, "a 400 ms deadline restarted at the 300 ms wake: " + elapsedMs + " ms");
+        }
+    }
+
     private void assertReadTimesOut(Timer readTimer, boolean virtual) throws Exception {
         Future<?> peer = serve(socket -> {
             readExactly(socket.getInputStream(), HELLO.length);
@@ -299,6 +326,45 @@ class EpollChannelTest {
         // The upper bound only has to tell a timeout from the peer closing at 3 s.
         assertTrue(elapsedMs >= 150 && elapsedMs < 2_500, "200 ms deadline took " + elapsedMs + " ms");
         assertFalse(ch.isOpen(), "a timed-out read leaves the channel closed");
+        peer.cancel(true);
+    }
+
+    @Test
+    void aReplyThatArrivesAfterTheDeadlineIsNotAcceptedOnAPlatformThread() throws Exception {
+        assertALateReplyIsRefused(false);
+    }
+
+    @Test
+    void aReplyThatArrivesAfterTheDeadlineIsNotAcceptedOnAVirtualThread() throws Exception {
+        assertALateReplyIsRefused(true);
+    }
+
+    private void assertALateReplyIsRefused(boolean virtual) throws Exception {
+        // The production wheel ticks every 100 ms, so its watchdog for a short deadline fires late and a
+        // reply can reach the reader first. Model the worst case with a watchdog that never fires: then
+        // only the reader's own check of the deadline can refuse the late reply.
+        ManualTimer neverFires = new ManualTimer();
+        Future<?> peer = serve(socket -> {
+            readExactly(socket.getInputStream(), HELLO.length);
+            Thread.sleep(300); // well after the 50 ms deadline
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            Thread.sleep(500);
+            return null;
+        });
+        EpollChannel ch = connect(neverFires);
+        Callable<Throwable> body = () -> {
+            write(ch, HELLO);
+            try {
+                read(ch, 1, 50);
+                return null;
+            } catch (Throwable t) {
+                return t;
+            }
+        };
+        Throwable thrown = virtual ? onVirtualThread(body) : body.call();
+        assertTrue(thrown instanceof SocketTimeoutException, "expected SocketTimeoutException, got " + thrown);
+        assertFalse(ch.isOpen());
         peer.cancel(true);
     }
 

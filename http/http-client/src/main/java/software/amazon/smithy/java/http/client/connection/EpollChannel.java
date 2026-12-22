@@ -103,13 +103,16 @@ final class EpollChannel {
             SocketOptions options,
             Timer readTimer
     ) throws IOException {
+        // The deadline starts on entry, so socket set-up counts against it.
+        boolean timed = connectTimeoutMs > 0;
+        long deadline = timed ? System.nanoTime() + (long) connectTimeoutMs * 1_000_000L : 0L;
         Socket socket = Socket.newSocketStream();
         boolean ok = false;
         try {
             options.applyTo(socket);
             EpollChannel ch = new EpollChannel(runtime, socket, readTimer);
             runtime.register(ch.fd, ch, ch.baseFlags); // register before connect so events map
-            ch.doConnect(remote, deadlineNanos(connectTimeoutMs));
+            ch.doConnect(remote, timed, deadline);
             ok = true;
             return ch;
         } finally {
@@ -124,21 +127,25 @@ final class EpollChannel {
         }
     }
 
-    private void doConnect(SocketAddress remote, long deadline) throws IOException {
+    private void doConnect(SocketAddress remote, boolean timed, long deadline) throws IOException {
         if (socket.connect(remote)) {
             return; // connected immediately (common on loopback)
         }
         // EINPROGRESS: arm EPOLLOUT, park until writable, then finish.
         armEpollOut();
         try {
-            if (!awaitWritable(deadline)) {
-                throw new SocketTimeoutException("Connect timed out");
-            }
-            while (!socket.finishConnect()) {
-                // Spurious wakeup before completion, so loop until finished or error thrown.
-                if (!awaitWritable(deadline)) {
+            for (;;) {
+                if (!awaitWritable(timed, deadline)) {
                     throw new SocketTimeoutException("Connect timed out");
                 }
+                // A wake that arrives after the deadline must not complete the connect.
+                if (timed && deadline - System.nanoTime() <= 0L) {
+                    throw new SocketTimeoutException("Connect timed out");
+                }
+                if (socket.finishConnect()) {
+                    return;
+                }
+                // Spurious wakeup before completion, so loop until finished or error thrown.
             }
         } finally {
             disarmEpollOut();
@@ -167,9 +174,12 @@ final class EpollChannel {
      * @return bytes read ({@code >0}), or {@code -1} on EOF/close
      */
     int readAddress(long base, int pos, int limit, int timeoutMs) throws IOException {
-        Timeout watchdog = (timeoutMs > 0 && readTimer != null)
-                ? readTimer.newTimeout(t -> close(timeoutMs), timeoutMs, TimeUnit.MILLISECONDS)
-                : null;
+        // One deadline, fixed on entry, covers the whole call. The watchdog is armed only when the read has
+        // to park, for what is then left of the deadline, so a read that finds data never touches the timer
+        // wheel. Without a wheel timer the deadline is enforced by timed parks.
+        boolean timed = timeoutMs > 0;
+        long deadline = timed ? System.nanoTime() + (long) timeoutMs * 1_000_000L : 0L;
+        Timeout watchdog = null;
         try {
             for (;;) {
                 int state = closeState;
@@ -192,7 +202,28 @@ final class EpollChannel {
                 if (n < 0) {
                     return -1; // EOF
                 }
-                awaitReadable(watchdog == null ? deadlineNanos(timeoutMs) : 0L);
+                boolean timedPark = false;
+                if (timed) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0L) {
+                        close(timeoutMs); // if another close won first, the loop reports that one instead
+                        continue;
+                    }
+                    if (readTimer == null) {
+                        timedPark = true;
+                    } else if (watchdog == null) {
+                        watchdog = readTimer.newTimeout(t -> close(timeoutMs), remaining, TimeUnit.NANOSECONDS);
+                    }
+                }
+                if (!awaitReadable(timedPark, deadline)) {
+                    close(timeoutMs); // timed-park path only: the deadline passed while parked
+                    continue;
+                }
+                // Woken. The wheel timer is coarse, so the reply can arrive after the deadline and still
+                // beat the watchdog. The deadline wins: do not retry the read once it has passed.
+                if (timed && deadline - System.nanoTime() <= 0L) {
+                    close(timeoutMs);
+                }
             }
         } finally {
             if (watchdog != null) {
@@ -229,7 +260,7 @@ final class EpollChannel {
                     armEpollOut();
                     armed = true;
                 }
-                awaitWritable(0L); // untimed
+                awaitWritable(false, 0L); // untimed
             }
         } finally {
             if (armed) {
@@ -270,7 +301,7 @@ final class EpollChannel {
                     armEpollOut();
                     armed = true;
                 }
-                awaitWritable(0L); // untimed
+                awaitWritable(false, 0L); // untimed
             }
             return written;
         } finally {
@@ -353,22 +384,27 @@ final class EpollChannel {
         }
     }
 
-    private boolean awaitReadable(long deadline) throws InterruptedIOException {
+    /**
+     * Park until the reactor reports readability or the channel closes.
+     *
+     * @param timed whether {@code deadline} applies; false parks untimed (a watchdog or nothing bounds it)
+     * @param deadline {@link System#nanoTime()}-based deadline, used only when {@code timed}
+     * @return true on a readability edge or close, false if the deadline passed
+     */
+    private boolean awaitReadable(boolean timed, long deadline) throws InterruptedIOException {
         reader = Thread.currentThread(); // publish waiter (volatile store)
         try {
             while (!readReady && closeState == OPEN) {
                 checkInterrupted();
-                if (deadline == 0L) {
+                if (!timed) {
                     LockSupport.park(this); // re-check after publishing => no lost wakeup
                 } else {
+                    // Compared by subtraction, so the result is right across a nanoTime() sign wrap.
                     long remaining = deadline - System.nanoTime();
                     if (remaining <= 0L) {
                         return false; // timed out
                     }
                     LockSupport.parkNanos(this, remaining);
-                    if (!readReady && closeState == OPEN && System.nanoTime() >= deadline) {
-                        return false;
-                    }
                 }
             }
         } finally {
@@ -382,14 +418,15 @@ final class EpollChannel {
      * Park until writable. Returns true on a writability edge (or close), false if the deadline
      * passed.
      *
-     * @param deadline {@link System#nanoTime()}-relative deadline, or {@code 0} for no deadline
+     * @param timed whether {@code deadline} applies
+     * @param deadline {@link System#nanoTime()}-based deadline, used only when {@code timed}
      */
-    private boolean awaitWritable(long deadline) throws InterruptedIOException {
+    private boolean awaitWritable(boolean timed, long deadline) throws InterruptedIOException {
         writer = Thread.currentThread();
         try {
             while (!writeReady && closeState == OPEN) {
                 checkInterrupted();
-                if (deadline == 0L) {
+                if (!timed) {
                     LockSupport.park(this);
                 } else {
                     long remaining = deadline - System.nanoTime();
@@ -397,9 +434,6 @@ final class EpollChannel {
                         return false;
                     }
                     LockSupport.parkNanos(this, remaining);
-                    if (!writeReady && closeState == OPEN && System.nanoTime() >= deadline) {
-                        return false;
-                    }
                 }
             }
         } finally {
@@ -528,10 +562,6 @@ final class EpollChannel {
         } finally {
             fdLock.writeLock().unlock();
         }
-    }
-
-    private static long deadlineNanos(int timeoutMs) {
-        return timeoutMs > 0 ? System.nanoTime() + (long) timeoutMs * 1_000_000L : 0L;
     }
 
     /**
