@@ -7,11 +7,14 @@ package software.amazon.smithy.java.client.http.plugins;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.Set;
 import software.amazon.smithy.java.client.core.AutoClientPlugin;
 import software.amazon.smithy.java.client.core.CallContext;
 import software.amazon.smithy.java.client.core.ClientConfig;
 import software.amazon.smithy.java.client.core.ClientContext;
 import software.amazon.smithy.java.client.core.ClientTransport;
+import software.amazon.smithy.java.client.core.FeatureId;
 import software.amazon.smithy.java.client.core.interceptors.ClientInterceptor;
 import software.amazon.smithy.java.client.core.interceptors.RequestHook;
 import software.amazon.smithy.java.client.http.HttpMessageExchange;
@@ -46,7 +49,9 @@ public final class UserAgentPlugin implements AutoClientPlugin {
             if (appId != null) {
                 config.putConfigIfAbsent(ClientContext.APPLICATION_ID, appId);
             }
-            config.addInterceptor(UserAgentInterceptor.INSTANCE);
+
+            // Precompute the prefix with the client's configured app ID.
+            config.addInterceptor(new UserAgentInterceptor(config.context().get(ClientContext.APPLICATION_ID)));
         }
     }
 
@@ -57,6 +62,7 @@ public final class UserAgentPlugin implements AutoClientPlugin {
                 return value;
             }
         }
+
         return normalizeAppId(System.getenv(APP_ID_ENV_VAR));
     }
 
@@ -68,18 +74,29 @@ public final class UserAgentPlugin implements AutoClientPlugin {
         return stripped.isEmpty() ? null : stripped;
     }
 
+    /**
+     * Builds the stable User-Agent text once at class initialization and adds the configured app ID once per client.
+     * Requests without metrics or an app ID override can use the prebuilt value directly.
+     *
+     * <p>Read overrides and metric IDs just before transmission. For small metric sets, sanitize each name once
+     * and concatenate the full value, including any app ID override, without an intermediate builder or array.
+     * An upper bound on encoded length skips the UTF-8 byte count when the names are guaranteed to fit. Larger
+     * sets deduplicate names and enforce the byte budget as they append whole IDs.
+     *
+     * <p>When the request has no User-Agent, appending avoids searching for a value to replace. Header insertion
+     * still validates the value.
+     */
     static final class UserAgentInterceptor implements ClientInterceptor {
 
-        private static final UserAgentInterceptor INSTANCE = new UserAgentInterceptor();
-
         private static final String UA_VERSION = "2.1";
-        private static final String STATIC_SEGMENT;
-        // The User-Agent for the common request: no app-id and no per-call feature IDs. Equal to
-        // STATIC_SEGMENT with its single trailing space trimmed. Precomputed so those requests
-        // skip the StringBuilder + toString churn entirely (createUa profiled as a per-request
-        // byte[]/String allocator), reserving the builder path for requests that actually carry an
-        // app-id or feature IDs.
         private static final String DEFAULT_UA;
+        private static final String APP_PREFIX;
+
+        // User Agent 2.1: the list after "m/" is at most 1 KiB, truncated at a comma so no partial ID is sent.
+        static final int MAX_METRICS_BYTES = 1024;
+
+        // Remember the SDK-generated header so a retry can refresh it while preserving caller-supplied values.
+        private static final Context.Key<String> SDK_USER_AGENT = Context.key("SDK-generated User-Agent");
 
         private static final String UA_DENYLIST_CHARS = "[() ,/:;<=>?@[]{}\\]";
         private static final char REPLACEMENT = '_';
@@ -91,55 +108,179 @@ public final class UserAgentPlugin implements AutoClientPlugin {
                 DENYLIST[c] = true;
             }
 
-            STATIC_SEGMENT = "smithy-java/" + Version.VERSION
+            // Replace ASCII controls, including tab and DEL, inside User-Agent tokens.
+            for (char c = 0; c < 0x20; c++) {
+                DENYLIST[c] = true;
+            }
+            DENYLIST[0x7F] = true;
+
+            DEFAULT_UA = "smithy-java/" + Version.VERSION
                     + " ua/" + UA_VERSION
                     + " os/" + getOsFamily() + "#" + sanitizeValue(System.getProperty("os.version"))
-                    + " lang/java#" + sanitizeValue(System.getProperty("java.version"))
-                    + ' ';
-            DEFAULT_UA = STATIC_SEGMENT.substring(0, STATIC_SEGMENT.length() - 1);
+                    + " lang/java#" + sanitizeValue(System.getProperty("java.version"));
+            APP_PREFIX = DEFAULT_UA + " app/";
+        }
+
+        private final String clientAppId;
+        private final String clientPrefix;
+
+        UserAgentInterceptor() {
+            this(null);
+        }
+
+        UserAgentInterceptor(String clientAppId) {
+            this.clientAppId = clientAppId == null || clientAppId.isEmpty() ? null : clientAppId;
+            this.clientPrefix = prefix(this.clientAppId);
         }
 
         @Override
         public <RequestT> RequestT modifyBeforeTransmit(RequestHook<?, ?, RequestT> hook) {
-            // Run after auth resolution + signing so business-metric IDs from identity resolvers
-            // (CredentialChain providers, S3ExpressIdentityProvider, etc.) are reflected in the
-            // "m/..." segment. user-agent is not part of SigV4's signed-headers list, so stamping
-            // it after signing is safe.
-            if (hook.request() instanceof HttpRequest req && !req.headers().hasHeader(HeaderName.USER_AGENT)) {
-                var updated = req.toModifiable();
-                updated.headers().setHeader(HeaderName.USER_AGENT, createUa(hook.context()));
-                return hook.asRequestType(updated);
+            if (!(hook.request() instanceof HttpRequest req)) {
+                return hook.request();
             }
-            return hook.request();
+
+            var context = hook.context();
+            var existing = req.headers().firstValue(HeaderName.USER_AGENT);
+            if (existing != null) {
+                var previous = context.get(SDK_USER_AGENT);
+                if (previous == null || !previous.equals(existing)
+                        || req.headers().allValues(HeaderName.USER_AGENT).size() != 1) {
+                    return hook.request();
+                }
+            }
+
+            // Identity resolution has recorded its metrics by this hook. SigV4 excludes User-Agent from signing.
+            var ua = userAgent(context);
+            if (ua.equals(existing)) {
+                return hook.request();
+            }
+
+            var updated = req.toModifiable();
+            if (existing == null) {
+                // The earlier lookup found no User-Agent, so appending avoids another header scan.
+                updated.headers().addHeader(HeaderName.USER_AGENT, ua);
+            } else {
+                updated.headers().setHeader(HeaderName.USER_AGENT, ua);
+            }
+
+            context.put(SDK_USER_AGENT, ua);
+            return hook.asRequestType(updated);
         }
 
-        private static String createUa(Context context) {
+        String userAgent(Context context) {
             var appId = context.get(ClientContext.APPLICATION_ID);
             if (appId != null && appId.isEmpty()) {
                 appId = null;
             }
-            var features = context.get(CallContext.FEATURE_IDS);
-            // Common case — neither app-id nor feature IDs — is a constant; skip the builder.
-            if (appId == null && (features == null || features.isEmpty())) {
-                return DEFAULT_UA;
+
+            Set<FeatureId> features = context.get(CallContext.FEATURE_IDS);
+            int size = features == null ? 0 : features.size();
+
+            // Keep an override separate so it can be concatenated with the metrics in one step.
+            String head = appId == null ? DEFAULT_UA : Objects.equals(appId, clientAppId) ? clientPrefix : null;
+            String app = head == null ? sanitizeValue(appId) : null;
+
+            if (size == 0) {
+                return head != null ? head : APP_PREFIX + app;
+            }
+            if (size <= 2) {
+                var iterator = features.iterator();
+                var first = sanitizeValue(iterator.next().getShortName());
+                var second = size == 2 ? sanitizeValue(iterator.next().getShortName()) : null;
+                return renderSmall(head, app, first, second);
             }
 
-            StringBuilder b = new StringBuilder(STATIC_SEGMENT);
+            return renderMany(head != null ? head : APP_PREFIX + app, features, size);
+        }
 
-            if (appId != null) {
-                b.append("app/").append(sanitizeValue(appId)).append(' ');
+        private static String renderSmall(String head, String app, String first, String second) {
+            if (first.equals(second)) {
+                second = null;
             }
 
-            if (features != null && !features.isEmpty()) {
-                b.append("m/");
-                for (var feature : features) {
-                    b.append(sanitizeValue(feature.getShortName())).append(',');
+            // Each UTF-16 code unit contributes at most three UTF-8 bytes.
+            long chars = first.length() + (second == null ? 0L : second.length() + 1L);
+            if (chars > MAX_METRICS_BYTES / 3) {
+                int firstBytes = metricUtf8Length(first);
+                if (firstBytes > MAX_METRICS_BYTES) {
+                    first = second != null && metricUtf8Length(second) <= MAX_METRICS_BYTES ? second : null;
+                    second = null;
+                } else if (second != null && firstBytes + 1 + metricUtf8Length(second) > MAX_METRICS_BYTES) {
+                    second = null;
                 }
             }
 
-            // Every segment must end with a space or comma.
-            b.setLength(b.length() - 1);
+            if (second != null) {
+                return head != null
+                        ? head + " m/" + first + ',' + second
+                        : APP_PREFIX + app + " m/" + first + ',' + second;
+            }
+            if (first != null) {
+                return head != null ? head + " m/" + first : APP_PREFIX + app + " m/" + first;
+            }
+            return head != null ? head : APP_PREFIX + app;
+        }
+
+        private static String renderMany(String prefix, Set<FeatureId> features, int size) {
+            // The SEP leaves the order of the list open, so names are appended in the set's iteration order.
+            var b = new StringBuilder(prefix.length() + 3 + size * 4).append(prefix);
+            String[] seen = new String[size];
+            int count = 0;
+            int bytes = 0;
+
+            for (FeatureId feature : features) {
+                var name = sanitizeValue(feature.getShortName());
+                if (contains(seen, count, name)) {
+                    continue;
+                }
+
+                int added = metricUtf8Length(name) + (count == 0 ? 0 : 1);
+                if (bytes + added > MAX_METRICS_BYTES) {
+                    // Whole IDs only. Keep going: a shorter later ID may still fit.
+                    continue;
+                }
+
+                b.append(count == 0 ? " m/" : ",").append(name);
+                seen[count++] = name;
+                bytes += added;
+            }
+
             return b.toString();
+        }
+
+        private static boolean contains(String[] names, int count, String name) {
+            for (int i = 0; i < count; i++) {
+                if (names[i].equals(name)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int metricUtf8Length(String s) {
+            if (s.length() > MAX_METRICS_BYTES) {
+                return MAX_METRICS_BYTES + 1;
+            }
+
+            int length = 0;
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c < 0x80) {
+                    length++;
+                } else if (c < 0x800) {
+                    length += 2;
+                } else if (Character.isHighSurrogate(c) && i + 1 < s.length()) {
+                    length += 4;
+                    i++;
+                } else {
+                    length += 3;
+                }
+            }
+            return length;
+        }
+
+        private static String prefix(String appId) {
+            return appId == null ? DEFAULT_UA : APP_PREFIX + sanitizeValue(appId);
         }
 
         private static String getOsFamily() {
@@ -165,7 +306,7 @@ public final class UserAgentPlugin implements AutoClientPlugin {
             }
         }
 
-        private static String sanitizeValue(String input) {
+        static String sanitizeValue(String input) {
             if (input == null) {
                 return "unknown";
             }
@@ -173,22 +314,21 @@ public final class UserAgentPlugin implements AutoClientPlugin {
             for (var i = 0; i < input.length(); i++) {
                 var c = input.charAt(i);
                 if (c < ASCII_LIMIT && DENYLIST[c]) {
-                    return sanitizeValueSlow(input);
+                    return sanitizeValueSlow(input, i);
                 }
             }
             return input;
         }
 
-        private static String sanitizeValueSlow(String input) {
-            StringBuilder result = new StringBuilder(input.length());
-            for (char c : input.toCharArray()) {
+        private static String sanitizeValueSlow(String input, int start) {
+            char[] chars = input.toCharArray();
+            for (int i = start; i < chars.length; i++) {
+                char c = chars[i];
                 if (c < ASCII_LIMIT && DENYLIST[c]) {
-                    result.append(REPLACEMENT);
-                } else {
-                    result.append(c);
+                    chars[i] = REPLACEMENT;
                 }
             }
-            return result.toString();
+            return new String(chars);
         }
     }
 }
