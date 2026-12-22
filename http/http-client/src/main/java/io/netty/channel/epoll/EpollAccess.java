@@ -63,6 +63,26 @@ public final class EpollAccess {
         return Native.epollWait(epfd, events, timeoutMillis);
     }
 
+    /** A timerfd, for sub-millisecond {@code epoll_wait} deadlines; register it in the set with EPOLLIN | EPOLLET. */
+    public static FileDescriptor newTimerFd() {
+        return Native.newTimerFd();
+    }
+
+    /**
+     * Blocking {@code epoll_wait} bounded by {@code timeoutSec + timeoutNanos}, enforced through the given timerfd
+     * (which must be registered in {@code epfd}) so the bound is not rounded up to whole milliseconds. The
+     * timerfd appears in {@code events} as a ready descriptor when the bound expires.
+     */
+    public static int epollWait(
+            FileDescriptor epfd,
+            EpollEventArray events,
+            FileDescriptor timerFd,
+            int timeoutSec,
+            int timeoutNanos
+    ) throws IOException {
+        return Native.epollWait(epfd, events, timerFd, timeoutSec, timeoutNanos);
+    }
+
     // --- EpollEventArray (package-private) ---
     public static EpollEventArray newEventArray(int length) {
         return new EpollEventArray(length);

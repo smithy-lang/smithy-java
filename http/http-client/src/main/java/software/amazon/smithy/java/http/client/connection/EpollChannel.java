@@ -33,7 +33,9 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  * <ul>
  *   <li><b>Virtual threads</b> park and are unparked by the shared {@link EpollReactor} poller, which
  *       watches the fd through an edge-triggered registration made lazily on the first such wait. This
- *       keeps carriers free while a request waits on the network.</li>
+ *       keeps carriers free while a request waits on the network. Before it parks, a reader first waits
+ *       in the kernel for a short bounded time, which serves a peer that answers quickly without the
+ *       poller.</li>
  *   <li><b>Platform threads</b> sleep in the kernel on a private single-socket epoll set
  *       ({@link EpollKernelWaiter}) and are woken by the kernel directly, like a blocking {@code recv}.
  *       This avoids the poller hand-off (two context switches, a futex wake and poller CPU per event) and
@@ -115,8 +117,21 @@ final class EpollChannel {
     // second. Not final so a test can lengthen it to prove that close() wakes a waiter by kicking it.
     private int kernelWaitSliceMs = 100;
 
-    // Consecutive reads that did not need the reactor (the data was already there, or a platform thread
-    // waited for it in the kernel). Once a connection has parked even once it is registered with the reactor, and
+    // Virtual-thread fast wait. A virtual thread that finds no data may first sleep in the kernel on its
+    // carrier for at most fastWaitNanos (0 disables) before parking for the reactor; the whole park/poller/
+    // scheduler hand-off (measured at ~10 us of CPU per request) is skipped whenever the peer answers within
+    // the bound. The wait is only attempted while the EWMA of observed readiness latency is within the bound.
+    // The EWMA is smoothed (7/8 old, 1/8 new, samples capped at four bounds), so a connection that has been
+    // fast needs a few slow replies in a row, not one, before it stops trying the bounded wait. These
+    // fields are only touched by the reader, under readOpLock.
+    private final long fastWaitNanos;
+    private long readinessEwmaNanos;
+    private boolean fastWaitBroken; // the bounded wait failed with an I/O error once; do not try again
+    // Upper limit for fastWaitNanos (just under one second). Keeps the timerfd arguments, which take the
+    // bound as nanoseconds below one second, and the EWMA arithmetic in range.
+    private static final long MAX_FAST_WAIT_NANOS = 999_999_999L;
+    // Consecutive reads that did not need the reactor (served by the bounded wait, or by a platform
+    // thread's kernel wait). Once a connection has parked even once it is registered with the reactor, and
     // the poller then wakes (and burns CPU) for every byte it receives even while no reader depends on
     // it. After this many such reads in a row the registration is dropped; the next park re-registers, so
     // a connection pays at most one epoll_ctl pair per transition.
@@ -127,11 +142,14 @@ final class EpollChannel {
     // only by the thread that holds that direction's lock.
     private volatile long readKernelWaits; // platform reads that registered with their kernel waiter
     private volatile long writeKernelWaits; // platform writes and connects that did
+    private volatile long fastWaitSocketWakes; // bounded waits that ended on a socket event
     private volatile long readParks; // reactor parks entered by a reader
     private static final AtomicLongFieldUpdater<EpollChannel> READ_KERNEL_WAITS =
             AtomicLongFieldUpdater.newUpdater(EpollChannel.class, "readKernelWaits");
     private static final AtomicLongFieldUpdater<EpollChannel> WRITE_KERNEL_WAITS =
             AtomicLongFieldUpdater.newUpdater(EpollChannel.class, "writeKernelWaits");
+    private static final AtomicLongFieldUpdater<EpollChannel> FAST_WAIT_SOCKET_WAKES =
+            AtomicLongFieldUpdater.newUpdater(EpollChannel.class, "fastWaitSocketWakes");
     private static final AtomicLongFieldUpdater<EpollChannel> READ_PARKS =
             AtomicLongFieldUpdater.newUpdater(EpollChannel.class, "readParks");
 
@@ -146,10 +164,11 @@ final class EpollChannel {
     // concurrently and close() never waits on a parked thread.
     private final ReentrantReadWriteLock fdLock = new ReentrantReadWriteLock();
 
-    private EpollChannel(EpollRuntime runtime, Socket socket, Timer readTimer) {
+    private EpollChannel(EpollRuntime runtime, Socket socket, Timer readTimer, long fastWaitNanos) {
         this.runtime = runtime;
         this.socket = socket;
         this.readTimer = readTimer;
+        this.fastWaitNanos = Math.min(MAX_FAST_WAIT_NANOS, Math.max(0L, fastWaitNanos));
         this.fd = socket.intValue();
         this.baseFlags = EpollAccess.EPOLLIN | EpollAccess.EPOLLET | EpollAccess.EPOLLRDHUP;
     }
@@ -157,6 +176,24 @@ final class EpollChannel {
     // ---------------------------------------------------------------------
     // Factory
     // ---------------------------------------------------------------------
+
+    /** Bound of the virtual-thread kernel fast wait used by production connections. Not configurable. */
+    static final long DEFAULT_FAST_WAIT_NANOS = 50_000L;
+
+    /**
+     * Connect with the default virtual-thread fast wait ({@link #DEFAULT_FAST_WAIT_NANOS}).
+     *
+     * @see #connect(EpollRuntime, InetSocketAddress, int, SocketOptions, Timer, long)
+     */
+    static EpollChannel connect(
+            EpollRuntime runtime,
+            InetSocketAddress remote,
+            int connectTimeoutMs,
+            SocketOptions options,
+            Timer readTimer
+    ) throws IOException {
+        return connect(runtime, remote, connectTimeoutMs, options, readTimer, DEFAULT_FAST_WAIT_NANOS);
+    }
 
     /**
      * Open a fresh non-blocking stream socket, apply socket options, and connect (waiting until writable
@@ -167,13 +204,15 @@ final class EpollChannel {
      * @param connectTimeoutMs connect deadline in milliseconds; {@code 0} means wait indefinitely
      * @param options socket options to apply before connecting
      * @param readTimer shared wheel timer for virtual-thread read deadlines, or null
+     * @param fastWaitNanos bound of the virtual-thread kernel fast wait, {@code 0} to disable it
      */
     static EpollChannel connect(
             EpollRuntime runtime,
             InetSocketAddress remote,
             int connectTimeoutMs,
             SocketOptions options,
-            Timer readTimer
+            Timer readTimer,
+            long fastWaitNanos
     ) throws IOException {
         // The deadline starts on entry, so socket set-up counts against it.
         boolean timed = connectTimeoutMs > 0;
@@ -183,7 +222,7 @@ final class EpollChannel {
         boolean ok = false;
         try {
             options.applyTo(socket);
-            ch = new EpollChannel(runtime, socket, readTimer);
+            ch = new EpollChannel(runtime, socket, readTimer, fastWaitNanos);
             // Reactor registration is deferred to the first virtual-thread wait (see ensureRegistered), so
             // a connection driven only from platform threads never wakes the poller. Reject an fd the
             // reactor could not register now, before any request is sent on it, instead of failing a later
@@ -291,7 +330,7 @@ final class EpollChannel {
 
     private int readLocked(long base, int pos, int limit, int timeoutMs, boolean timed, long deadline)
             throws IOException {
-        // The deadline covers the kernel wait and the park alike. The watchdog is armed
+        // The deadline covers the kernel wait, the bounded wait and the park alike. The watchdog is armed
         // only when a virtual thread has to park, for what is then left of the deadline, so a read that
         // finds data or is served by a kernel wait never touches the timer wheel. Without a wheel timer the
         // deadline is enforced by timed parks.
@@ -346,7 +385,35 @@ final class EpollChannel {
                     continue;
                 }
 
-                // Virtual threads park for the reactor.
+                // Virtual threads: a short bounded kernel wait first, then park for the reactor.
+                long waitStart = timed || fastWaitNanos > 0 ? System.nanoTime() : 0L;
+                if (timed && deadline - waitStart <= 0L) {
+                    close(timeoutMs);
+                    continue;
+                }
+                if (fastWaitNanos > 0 && !fastWaitBroken && readinessEwmaNanos <= fastWaitNanos) {
+                    // The bounded wait pins the carrier and cannot be interrupted, so honour a pending
+                    // interrupt first, and never wait past the read deadline.
+                    checkInterrupted();
+                    long bound = timed ? Math.min(fastWaitNanos, deadline - waitStart) : fastWaitNanos;
+                    int kind = kernelAwaitBounded(bound);
+                    if (closeState != OPEN) {
+                        continue; // a close that is already recorded wins; the loop reports it
+                    }
+                    // Whatever ended the wait, an interrupt that arrived during it comes first.
+                    checkInterrupted();
+                    if (kind == EpollKernelWaiter.SOCKET) {
+                        long now = System.nanoTime();
+                        if (timed && deadline - now <= 0L) {
+                            close(timeoutMs);
+                        } else {
+                            recordReadiness(now - waitStart);
+                        }
+                        continue; // re-poll without ever parking
+                    }
+                    // The bound expired, no waiter was free, or a kick arrived that was meant for an
+                    // earlier user of the pooled waiter. None of these is a reply: park.
+                }
                 parked = true;
                 reactorFreeStreak = 0;
                 boolean timedPark = false;
@@ -378,10 +445,13 @@ final class EpollChannel {
                 // Woken. The park loop checks for an interrupt only before it parks, so an interrupt that
                 // arrived together with the data would otherwise be ignored and the read would succeed.
                 checkInterruptedAfterWake();
+                long now = timed || fastWaitNanos > 0 ? System.nanoTime() : 0L;
                 // The wheel timer is coarse, so the reply can arrive after the deadline and still beat the
                 // watchdog. The deadline wins: do not retry the read once it has passed.
-                if (timed && deadline - System.nanoTime() <= 0L) {
+                if (timed && deadline - now <= 0L) {
                     close(timeoutMs);
+                } else if (fastWaitNanos > 0 && closeState == OPEN) {
+                    recordReadiness(now - waitStart); // includes the bounded wait, if any
                 }
             }
         } catch (Throwable t) {
@@ -407,6 +477,68 @@ final class EpollChannel {
             }
         }
         return result;
+    }
+
+    /**
+     * Feed one observed readiness latency (EAGAIN to readable) into the EWMA that gates the virtual-thread
+     * fast wait. Samples are capped at four bounds so a peer that turns fast again re-enables the fast wait
+     * within a handful of requests instead of after an unbounded decay.
+     */
+    private void recordReadiness(long sampleNanos) {
+        long capped = Math.min(sampleNanos, 4 * fastWaitNanos);
+        readinessEwmaNanos = readinessEwmaNanos == 0L ? capped : (readinessEwmaNanos * 7 + capped) >> 3;
+    }
+
+    /**
+     * Virtual-thread fast wait: sleep in the kernel on the carrier for at most {@code nanos}, pinning it,
+     * using a pooled {@link EpollKernelWaiter} (a thread-local would mean descriptors per virtual thread).
+     *
+     * @return {@link EpollKernelWaiter#SOCKET} if the socket reported an event,
+     *     {@link EpollKernelWaiter#KICKED} if the waiter was kicked or the channel is closing,
+     *     {@link EpollKernelWaiter#TIMEOUT} if the bound expired or the wait is not available; for the last
+     *     two the caller checks for a close and then parks
+     */
+    private int kernelAwaitBounded(long nanos) {
+        EpollKernelWaiter waiter = EpollKernelWaiter.acquireShared();
+        if (waiter == null) {
+            return EpollKernelWaiter.TIMEOUT; // every pooled waiter is in use
+        }
+        readerWaiter = waiter; // publish before the closed check, see kernelAwait
+        try {
+            // tryLock: the read lock is only unavailable while close() holds the write lock, and a virtual
+            // thread must not park here while it holds a pooled waiter.
+            if (!fdLock.readLock().tryLock()) {
+                return EpollKernelWaiter.KICKED; // closing
+            }
+            try {
+                if (closeState != OPEN) {
+                    return EpollKernelWaiter.KICKED;
+                }
+                waiter.add(fd, EpollAccess.EPOLLIN | EpollAccess.EPOLLRDHUP);
+            } catch (IOException e) {
+                // Out of epoll watches, for example. This wait is only an optimization, and the reactor
+                // can still serve the read, so park instead of failing it.
+                fastWaitBroken = true;
+                return EpollKernelWaiter.TIMEOUT;
+            } finally {
+                fdLock.readLock().unlock();
+            }
+            try {
+                int kind = waiter.awaitNanos(nanos);
+                if (kind == EpollKernelWaiter.SOCKET) {
+                    FAST_WAIT_SOCKET_WAKES.lazySet(this, fastWaitSocketWakes + 1);
+                }
+                return kind;
+            } catch (IOException e) {
+                fastWaitBroken = true; // for example a timerfd that cannot be armed
+                return EpollKernelWaiter.TIMEOUT;
+            } finally {
+                waiter.remove(fd);
+            }
+        } finally {
+            readerWaiter = null;
+            waiter.releaseShared();
+        }
     }
 
     /**
@@ -490,6 +622,11 @@ final class EpollChannel {
         this.kernelWaitSliceMs = sliceMs;
     }
 
+    /** Current readiness-latency EWMA in nanoseconds (0 until the first wait); exposed for tests. */
+    long readinessEwmaNanos() {
+        return readinessEwmaNanos;
+    }
+
     /** Platform reads that entered a kernel wait; exposed for tests. */
     long readKernelWaits() {
         return readKernelWaits;
@@ -498,6 +635,11 @@ final class EpollChannel {
     /** Platform writes and connects that entered a kernel wait; exposed for tests. */
     long writeKernelWaits() {
         return writeKernelWaits;
+    }
+
+    /** Bounded virtual-thread waits that ended on a socket event; exposed for tests. */
+    long fastWaitSocketWakes() {
+        return fastWaitSocketWakes;
     }
 
     /** Reactor parks entered by a reader; exposed for tests. */
