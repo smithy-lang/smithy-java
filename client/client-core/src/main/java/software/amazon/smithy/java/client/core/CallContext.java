@@ -97,5 +97,21 @@ public final class CallContext {
             "Feature IDs used with a request",
             HashSet::new);
 
+    /**
+     * Records a feature used by the current call for the User-Agent header.
+     *
+     * <p>Adds {@code featureId} to the set under {@link #FEATURE_IDS}, including a caller-supplied set.
+     * The method has no effect when the key is absent.
+     *
+     * @param context the call's context
+     * @param featureId the feature to record
+     */
+    public static void recordFeature(Context context, FeatureId featureId) {
+        var ids = context.get(FEATURE_IDS);
+        if (ids != null) {
+            ids.add(featureId);
+        }
+    }
+
     private CallContext() {}
 }

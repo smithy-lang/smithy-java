@@ -11,6 +11,7 @@ import software.amazon.smithy.java.auth.api.identity.IdentityResolvers;
 import software.amazon.smithy.java.aws.auth.api.identity.AwsCredentialsIdentity;
 import software.amazon.smithy.java.aws.client.auth.scheme.sigv4.SigV4Settings;
 import software.amazon.smithy.java.aws.client.core.settings.RegionSetting;
+import software.amazon.smithy.java.client.core.CallContext;
 import software.amazon.smithy.java.client.core.auth.scheme.AuthScheme;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.http.api.HttpRequest;
@@ -93,10 +94,8 @@ final class S3ExpressAuthScheme implements AuthScheme<HttpRequest, AwsCredential
         // runs only when the s3express auth scheme is actually being prepared for the call, so
         // it's the right "this is an S3 Express request" signal. The UserAgentInterceptor reads
         // FEATURE_IDS later (in modifyBeforeTransmit) and emits "m/J".
-        var ids = context.get(software.amazon.smithy.java.client.core.CallContext.FEATURE_IDS);
-        if (ids != null) {
-            ids.add(S3ExpressFeatureId.S3_EXPRESS_BUCKET);
-        }
+        CallContext.recordFeature(context, S3ExpressFeatureId.S3_EXPRESS_BUCKET);
+
         var ctx = Context.create();
         ctx.put(S3ExpressContext.BUCKET, bucket);
         return Context.unmodifiableView(ctx);

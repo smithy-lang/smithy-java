@@ -406,12 +406,10 @@ public final class IdentityChain<I extends Identity> implements IdentityResolver
         for (var nr : resolvers) {
             var result = nr.resolver().resolveIdentity(requestProperties);
             if (result.identity() != null) {
-                if (!nr.featureIds().isEmpty()) {
-                    var ids = requestProperties.get(CallContext.FEATURE_IDS);
-                    if (ids != null) {
-                        ids.addAll(nr.featureIds());
-                    }
+                for (var featureId : nr.featureIds()) {
+                    CallContext.recordFeature(requestProperties, featureId);
                 }
+
                 var selected = requestProperties.get(SELECTED_PROVIDER);
                 if (selected != null) {
                     selected.accept(nr.name());
