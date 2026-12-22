@@ -50,15 +50,36 @@ final class EpollReactor implements AutoCloseable {
     }
 
     /**
-     * Register a freshly-created fd's channel. The slot is published BEFORE {@code epoll_ctl ADD} so
+     * Register an fd's channel. The slot is published BEFORE {@code epoll_ctl ADD} so
      * the poller can never see an event for an fd it cannot map.
      */
     void register(int fd, EpollChannel ch, int flags) throws IOException {
+        checkRegistrable(fd);
+        channels.set(fd, ch);
+        boolean added = false;
+        try {
+            EpollAccess.epollCtlAdd(epfd, fd, flags);
+            added = true;
+        } finally {
+            if (!added) {
+                // Registration is lazy now, so a caller whose add failed does not consider itself registered
+                // and will not deregister. Do not leave its channel published. compareAndSet, so a newer
+                // channel that already reused this fd number keeps its slot.
+                channels.compareAndSet(fd, ch, null);
+            }
+        }
+    }
+
+    /** Fail if {@code fd} is outside the range this reactor can map to a channel. */
+    void checkRegistrable(int fd) throws IOException {
         if (fd >= channels.length()) {
             throw new IOException("fd " + fd + " exceeds map capacity " + channels.length());
         }
-        channels.set(fd, ch);
-        EpollAccess.epollCtlAdd(epfd, fd, flags);
+    }
+
+    /** The channel currently mapped to {@code fd}, or null; exposed for tests. */
+    EpollChannel channelAt(int fd) {
+        return fd < channels.length() ? channels.get(fd) : null;
     }
 
     /** Change interest flags for an already-registered fd (e.g. arm/disarm EPOLLOUT). */
