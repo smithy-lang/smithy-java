@@ -85,6 +85,9 @@ final class EpollChannel {
     private static final AtomicLong WATCH_IDS = new AtomicLong();
 
     private volatile boolean epollOutArmed;
+    // Serializes arming and disarming EPOLLOUT with the deregistration in close(). See disarmEpollOut for
+    // the race it closes. (The registration in connect() runs before the channel is shared.)
+    private final ReentrantLock registrationLock = new ReentrantLock();
 
     // Guards the file descriptor against the close/syscall race. Every fd syscall (recv/send/writev)
     // runs under the read lock; close() takes the write lock before calling socket.close(). This
@@ -658,19 +661,41 @@ final class EpollChannel {
 
     private void armEpollOut() throws IOException {
         if (!epollOutArmed) {
-            runtime.ctlMod(fd, baseFlags | EpollAccess.EPOLLOUT);
-            epollOutArmed = true;
+            registrationLock.lock();
+            try {
+                if (closeState != OPEN) {
+                    throw new IOException("channel closed");
+                }
+                runtime.ctlMod(fd, baseFlags | EpollAccess.EPOLLOUT);
+                epollOutArmed = true;
+            } finally {
+                registrationLock.unlock();
+            }
         }
     }
 
     private void disarmEpollOut() {
         if (epollOutArmed) {
+            // A writer disarms in its finally block, which can run after close() has released the fd. The
+            // kernel may by then have given the same fd number to a new connection, and an EPOLL_CTL_MOD
+            // on it would remove EPOLLOUT from that connection's registration and strand its writer.
+            // close() deregisters and releases the fd under this lock, so once the channel is closed the
+            // MOD is skipped.
+            registrationLock.lock();
             try {
-                runtime.ctlMod(fd, baseFlags);
-            } catch (IOException ignore) {
-                // channel may be closing; ignore.
+                if (epollOutArmed) {
+                    if (closeState == OPEN) {
+                        try {
+                            runtime.ctlMod(fd, baseFlags);
+                        } catch (IOException ignore) {
+                            // channel may be closing; ignore.
+                        }
+                    }
+                    epollOutArmed = false;
+                }
+            } finally {
+                registrationLock.unlock();
             }
-            epollOutArmed = false;
         }
     }
 
@@ -720,10 +745,15 @@ final class EpollChannel {
         // overlap a recv/send/writev. The non-blocking syscalls return promptly, so this wait is bounded.
         fdLock.writeLock().lock();
         try {
-            runtime.deregister(fd);
-            socket.close();
-        } catch (IOException ignore) {
-            // best effort
+            registrationLock.lock();
+            try {
+                runtime.deregister(fd);
+                socket.close();
+            } catch (IOException ignore) {
+                // best effort
+            } finally {
+                registrationLock.unlock();
+            }
         } finally {
             fdLock.writeLock().unlock();
         }
