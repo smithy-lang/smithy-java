@@ -19,6 +19,7 @@ import io.netty.util.TimerTask;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.lang.ref.Reference;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -366,6 +367,37 @@ class EpollChannelTest {
         assertTrue(thrown instanceof SocketTimeoutException, "expected SocketTimeoutException, got " + thrown);
         assertFalse(ch.isOpen());
         peer.cancel(true);
+    }
+
+    // ---------------------------------------------------------------------
+    // Interrupts
+    // ---------------------------------------------------------------------
+
+    @Test
+    void anInterruptEndsABlockedReadAndKeepsTheFlagSet() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            serve(socket -> {
+                Thread.sleep(5_000); // silent peer
+                return null;
+            });
+            EpollChannel ch = connect(null);
+            CompletableFuture<Boolean> flagKept = new CompletableFuture<>();
+            AtomicReference<Throwable> thrown = new AtomicReference<>();
+            Runnable body = () -> {
+                try {
+                    read1(ch, 0);
+                } catch (Throwable t) {
+                    thrown.set(t);
+                } finally {
+                    flagKept.complete(Thread.currentThread().isInterrupted());
+                }
+            };
+            Thread reader = virtual ? Thread.ofVirtual().start(body) : Thread.ofPlatform().daemon().start(body);
+            Thread.sleep(200); // let the reader block
+            reader.interrupt();
+            assertTrue(flagKept.get(5, TimeUnit.SECONDS), "the interrupt flag must stay set");
+            assertTrue(thrown.get() instanceof InterruptedIOException, "got " + thrown.get());
+        }
     }
 
     // ---------------------------------------------------------------------

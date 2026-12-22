@@ -228,4 +228,32 @@ class HttpConnectionPoolTest {
         assertTrue(pool.readTimerStopped(), "shutdown must stop the read timer, or its thread leaks");
         pool.close(); // a second teardown is a no-op
     }
+
+    @Test
+    void theReadTimerRunsFromConstructionUntilClose() throws IOException {
+        // The worker must not start lazily inside a read: the timer's start() swallows an interrupt there.
+        long before = readTimerThreads();
+        var pool = new HttpConnectionPool(ConnectionConfig.builder().build());
+        assertEquals(before + 1, readTimerThreads(), "the timer worker starts with the pool");
+        pool.close();
+        assertEquals(before, readTimerThreads(), "and stops with it");
+    }
+
+    @Test
+    void constructingAPoolKeepsTheInterruptFlagOfTheCaller() throws IOException {
+        Thread.currentThread().interrupt();
+        try (var pool = new HttpConnectionPool(ConnectionConfig.builder().build())) {
+            assertTrue(Thread.interrupted(), "starting the timer must not swallow the caller's interrupt");
+        } finally {
+            Thread.interrupted(); // leave the test thread clean
+        }
+    }
+
+    private static long readTimerThreads() {
+        return Thread.getAllStackTraces()
+                .keySet()
+                .stream()
+                .filter(t -> t.isAlive() && t.getName().startsWith("smithy-http-read-timeout"))
+                .count();
+    }
 }
