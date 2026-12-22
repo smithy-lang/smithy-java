@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Assertions;
@@ -468,6 +469,69 @@ class CborCodecTest {
 
             assertEquals(withMillis, de.lastSquawkAt);
         }
+
+        // Regression: close() required the FINISHED token, which reads never reach, so it threw after
+        // every successful read.
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "", // empty payload
+                "a0", // {}
+                "bfff", // {} with indefinite length
+                "a1646e616d656161", // {"name": "a"}
+                "80", // []
+                "820102", // [1, 2]
+                "9f0102ff", // [1, 2] with indefinite length
+                "01", // 1
+                "1864", // 100
+                "6161", // "a"
+                "7f61616162ff", // "ab" with indefinite length
+                "f5", // true
+                "c101", // epoch timestamp
+                "c2410a", // bignum
+                "c48221196ab3", // decimal
+                "a261618201a06162c48221196ab3" // nested containers ending with a decimal
+        })
+        void closeSucceedsAfterReadingTheRootValue(String hex) {
+            ShapeDeserializer de = CODEC.newDeserializer(HexFormat.of().parseHex(hex), SETTINGS);
+            if (!hex.isEmpty()) {
+                de.readDocument();
+            }
+
+            de.close();
+            // close() doesn't move the parser, so a second call gives the same answer.
+            de.close();
+        }
+
+        @Test
+        void closeSucceedsAfterReadingAStruct() {
+            var bird = new CborTestData.BirdBuilder().name("falcon").flightRange(BigInteger.TEN).build();
+            var builder = new CborTestData.BirdBuilder();
+
+            try (ShapeDeserializer de = CODEC.newDeserializer(roundTrip(bird), SETTINGS)) {
+                builder.deserialize(de);
+            }
+
+            assertEquals("falcon", builder.build().name);
+        }
+
+        @Test
+        void closeUsesTheBoundsOfTheByteBuffer() {
+            // {"name": "a"} in the middle of a larger array. The bytes around it aren't trailing content.
+            byte[] backing = HexFormat.of().parseHex("ffffa1646e616d6561610000");
+            ShapeDeserializer de = CODEC.newDeserializer(ByteBuffer.wrap(backing, 2, 8), SETTINGS);
+            new CborTestData.BirdBuilder().deserialize(de);
+
+            de.close();
+        }
+
+        @Test
+        void deserializeShapeAcceptsACompletePayload() {
+            var codec = Rpcv2CborCodec.builder().build();
+            byte[] payload = HexFormat.of().parseHex("a1646e616d656161");
+
+            assertEquals("a", codec.deserializeShape(payload, new CborTestData.BirdBuilder()).name);
+            assertEquals("a", codec.deserializeShape(ByteBuffer.wrap(payload), new CborTestData.BirdBuilder()).name);
+        }
     }
 
     // Regression: readDouble rejected any non-FLOAT token, so a whole-valued double/float written as a
@@ -713,6 +777,49 @@ class CborCodecTest {
                 de.readDocument();
             });
             assertTrue(e.getMessage().contains("incomplete map"), e.getMessage());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "a0a0", // {} {}
+                "a000", // {} 0
+                "a0ff", // {} then a stray break
+                "a01c", // {} then a reserved byte
+                "bfffff", // indefinite {} then a stray break
+                "8080", // [] []
+                "82010203", // [1, 2] 3
+                "0101", // 1 1
+                "616100", // "a" 0
+                "c10100", // epoch timestamp then 0
+                "c48221196ab300" // decimal then 0
+        })
+        void closeRejectsContentAfterTheRootValue(String hex) {
+            ShapeDeserializer de = CODEC.newDeserializer(HexFormat.of().parseHex(hex), SETTINGS);
+            de.readDocument();
+
+            assertThrows(SerializationException.class, de::close);
+            // close() doesn't move the parser, so a second call gives the same answer.
+            assertThrows(SerializationException.class, de::close);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"a0", "8101"})
+        void closeRejectsARootContainerThatWasNotRead(String hex) {
+            ShapeDeserializer de = CODEC.newDeserializer(HexFormat.of().parseHex(hex), SETTINGS);
+
+            assertThrows(SerializationException.class, de::close);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"a0a0", "a000", "a0ff", "a01c", "a1646e616d65616100"})
+        void deserializeShapeRejectsContentAfterTheRootValue(String hex) {
+            var codec = Rpcv2CborCodec.builder().build();
+            byte[] payload = HexFormat.of().parseHex(hex);
+
+            assertThrows(SerializationException.class,
+                    () -> codec.deserializeShape(payload, new CborTestData.BirdBuilder()));
+            assertThrows(SerializationException.class,
+                    () -> codec.deserializeShape(ByteBuffer.wrap(payload), new CborTestData.BirdBuilder()));
         }
     }
 

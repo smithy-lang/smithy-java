@@ -475,7 +475,10 @@ final class CborDeserializer implements ShapeDeserializer {
 
     @Override
     public void close() {
-        if (token != Token.FINISHED) {
+        // The root value is fully consumed when no collection is still open and the current item ends exactly at
+        // the end of the input. The current token can't be used for this: reads leave it on the last token of the
+        // root value and never advance to FINISHED.
+        if (inCollection || idx + itemLength(itemLength) + overhead != end) {
             throw new SerializationException("Unexpected CBOR content at end of object");
         }
     }
