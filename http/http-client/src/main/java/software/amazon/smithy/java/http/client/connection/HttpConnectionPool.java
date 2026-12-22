@@ -223,6 +223,20 @@ public final class HttpConnectionPool implements ConnectionPool {
                 listeners,
                 this::onNewH2Connection);
         this.cleanupThread = Thread.ofVirtual().name("http-pool-cleanup").start(this::cleanupIdleConnections);
+
+        // Start the timer's worker now. Otherwise it starts inside the first read that arms a deadline, and
+        // the timer's start() swallows an interrupt that arrives while it waits for the worker, which loses
+        // the cancellation of that request. Last step of construction, so a constructor that fails earlier
+        // leaves no thread behind. start() would swallow an interrupt of the constructing thread in the
+        // same way, so keep that flag.
+        boolean interrupted = Thread.interrupted();
+        try {
+            this.readTimer.start();
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     @Override

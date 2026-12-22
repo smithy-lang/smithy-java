@@ -150,6 +150,7 @@ final class EpollChannel {
                 if (!awaitWritable(timed, deadline)) {
                     throw new SocketTimeoutException("Connect timed out");
                 }
+                checkInterruptedAfterWake(); // an interrupt wins over writability that arrived with it
                 // A wake that arrives after the deadline must not complete the connect.
                 if (timed && deadline - System.nanoTime() <= 0L) {
                     throw new SocketTimeoutException("Connect timed out");
@@ -243,8 +244,11 @@ final class EpollChannel {
                     close(timeoutMs); // timed-park path only: the deadline passed while parked
                     continue;
                 }
-                // Woken. The wheel timer is coarse, so the reply can arrive after the deadline and still
-                // beat the watchdog. The deadline wins: do not retry the read once it has passed.
+                // Woken. The park loop checks for an interrupt only before it parks, so an interrupt that
+                // arrived together with the data would otherwise be ignored and the read would succeed.
+                checkInterruptedAfterWake();
+                // The wheel timer is coarse, so the reply can arrive after the deadline and still beat the
+                // watchdog. The deadline wins: do not retry the read once it has passed.
                 if (timed && deadline - System.nanoTime() <= 0L) {
                     close(timeoutMs);
                 }
@@ -337,6 +341,7 @@ final class EpollChannel {
                     armed = true;
                 }
                 awaitWritable(false, 0L); // untimed
+                checkInterruptedAfterWake(); // an interrupt wins over writability that arrived with it
             }
         } finally {
             if (armed) {
@@ -378,6 +383,7 @@ final class EpollChannel {
                     armed = true;
                 }
                 awaitWritable(false, 0L); // untimed
+                checkInterruptedAfterWake(); // an interrupt wins over writability that arrived with it
             }
             return written;
         } finally {
@@ -517,6 +523,16 @@ final class EpollChannel {
         }
         writeReady = false;
         return true;
+    }
+
+    /**
+     * Check for an interrupt after a wake, before the I/O is retried. A close that is already recorded
+     * wins: the caller's loop reports it, so a timeout is not turned into an interrupt.
+     */
+    private void checkInterruptedAfterWake() throws InterruptedIOException {
+        if (closeState == OPEN) {
+            checkInterrupted();
+        }
     }
 
     private static void checkInterrupted() throws InterruptedIOException {
