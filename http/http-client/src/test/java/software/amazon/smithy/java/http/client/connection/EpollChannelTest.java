@@ -366,6 +366,35 @@ class EpollChannelTest {
     }
 
     @Test
+    void closeEndsAWriterThatWaitsOnBackPressure() throws Exception {
+        // The writer has EPOLLOUT armed when the channel closes, so its cleanup runs on a closed channel.
+        for (boolean virtual : new boolean[] {false, true}) {
+            serve(socket -> {
+                Thread.sleep(5_000); // never drains
+                return null;
+            });
+            EpollChannel ch = connect(timer);
+            CompletableFuture<Throwable> thrown = new CompletableFuture<>();
+            Runnable run = () -> {
+                try {
+                    write(ch, new byte[32 * 1024 * 1024]);
+                    thrown.complete(null);
+                } catch (Throwable t) {
+                    thrown.complete(t);
+                }
+            };
+            if (virtual) {
+                Thread.ofVirtual().start(run);
+            } else {
+                Thread.ofPlatform().daemon().start(run);
+            }
+            Thread.sleep(300); // let the writer fill the socket buffers and block
+            ch.close();
+            assertTrue(thrown.get(5, TimeUnit.SECONDS) instanceof IOException, "close must end the blocked write");
+        }
+    }
+
+    @Test
     void anOrdinaryCloseBeforeTheDeadlineReadsAsEofAndStaysEof() throws Exception {
         for (boolean virtual : new boolean[] {false, true}) {
             serve(socket -> {
