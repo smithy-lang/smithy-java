@@ -6,6 +6,8 @@
 package software.amazon.smithy.java.http.client.connection;
 
 import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timeout;
+import io.netty.util.Timer;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.io.IOException;
 import java.net.Socket;
@@ -17,6 +19,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import software.amazon.smithy.java.http.client.HttpClientListener;
 import software.amazon.smithy.java.http.client.RequestOptions;
 import software.amazon.smithy.java.http.client.dns.DnsResolver;
@@ -146,6 +149,7 @@ public final class HttpConnectionPool implements ConnectionPool {
     // Cleanup thread
     private final Thread cleanupThread;
     private volatile boolean closed = false;
+    private final AtomicBoolean tornDown = new AtomicBoolean();
 
     // Shared single-thread watchdog enforcing read deadlines for the SSLEngineTransport channel path.
     // A blocking SocketChannel.read ignores SO_TIMEOUT, so instead of opening an epoll Selector per
@@ -380,13 +384,14 @@ public final class HttpConnectionPool implements ConnectionPool {
 
     @Override
     public void close() throws IOException {
-        if (closed) {
+        closed = true;
+        // shutdown() sets `closed` before its grace period and then calls close(), so `closed` cannot also
+        // mean "torn down". The teardown runs exactly once.
+        if (!tornDown.compareAndSet(false, true)) {
             return;
         }
-
-        closed = true;
         cleanupThread.interrupt();
-        readTimer.stop();
+        stopAndExpire(readTimer);
 
         List<IOException> exceptions = new ArrayList<>();
 
@@ -417,13 +422,14 @@ public final class HttpConnectionPool implements ConnectionPool {
     public void shutdown(Duration gracePeriod) throws IOException {
         Objects.requireNonNull(gracePeriod, "gracePeriod cannot be null");
 
-        if (closed) {
+        if (tornDown.get()) {
             return;
         }
 
         closed = true; // Stop new acquires
         cleanupThread.interrupt();
-        readTimer.stop();
+        // The read timer keeps running during the grace period, so reads that are still in flight keep
+        // their deadlines. close() below stops it.
 
         // Wait for connections to be closed (permits represent physical connections, not streams).
         // For HTTP/2, permits are released when the connection closes, not when streams finish.
@@ -439,6 +445,34 @@ public final class HttpConnectionPool implements ConnectionPool {
 
         // Force close remaining
         close();
+    }
+
+    /**
+     * Stop the read-timeout timer and hand back every read deadline that is still pending on it. A read
+     * that parked behind a watchdog relies on the timer to end it, so dropping those tasks would leave a
+     * read on a leased connection parked for as long as its peer stays silent. {@code stop()} returns the
+     * pending timeouts cancelled. Each task runs once here: an epoll read sees the cancelled timeout, wakes,
+     * and enforces what is left of its own deadline; a blocking NIO read cannot do that, so its task
+     * closes its channel.
+     */
+    static void stopAndExpire(Timer timer) {
+        for (Timeout pending : timer.stop()) {
+            try {
+                pending.task().run(pending);
+            } catch (Exception e) {
+                // Each task serves one connection; a failure there must not stop the others.
+            }
+        }
+    }
+
+    /** Whether the read timer has been stopped; exposed for tests. */
+    boolean readTimerStopped() {
+        try {
+            readTimer.newTimeout(t -> {}, 1, TimeUnit.DAYS).cancel();
+            return false;
+        } catch (IllegalStateException stopped) {
+            return true;
+        }
     }
 
     /**

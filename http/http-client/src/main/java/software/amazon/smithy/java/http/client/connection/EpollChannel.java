@@ -15,6 +15,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
@@ -192,6 +193,7 @@ final class EpollChannel {
         long deadline = timed ? System.nanoTime() + (long) timeoutMs * 1_000_000L : 0L;
         Timeout watchdog = null;
         long watchId = 0L;
+        boolean timerGone = false;
         int result;
         try {
             for (;;) {
@@ -222,17 +224,20 @@ final class EpollChannel {
                         close(timeoutMs); // if another close won first, the loop reports that one instead
                         continue;
                     }
-                    if (readTimer == null) {
-                        timedPark = true;
-                    } else if (watchdog == null) {
+                    if (watchdog != null && armedRead != watchId) {
+                        // The timer was stopped while this read was parked, and handed the deadline back
+                        // (see onReadWatchdog). The channel is still open, or the loop would not be here.
+                        watchdog = null;
+                        timerGone = true;
+                    }
+                    if (watchdog == null && readTimer != null && !timerGone) {
                         long id = WATCH_IDS.incrementAndGet();
                         watchId = id;
-                        armedRead = id;
-                        watchdog = readTimer.newTimeout(
-                                t -> onReadWatchdog(id, timeoutMs),
-                                remaining,
-                                TimeUnit.NANOSECONDS);
+                        watchdog = armReadWatchdog(id, remaining, timeoutMs);
+                        timerGone = watchdog == null; // refused: do not ask again on every park
                     }
+                    // No wheel timer, or it has been stopped: enforce the deadline with a timed park.
+                    timedPark = watchdog == null;
                 }
                 if (!awaitReadable(timedPark, deadline)) {
                     close(timeoutMs); // timed-park path only: the deadline passed while parked
@@ -254,11 +259,11 @@ final class EpollChannel {
         if (watchdog != null) {
             // A successful cancel proves the callback has not run and never will.
             boolean cancelled = watchdog.cancel();
-            if (!ARMED_READ.compareAndSet(this, watchId, 0L) && !cancelled) {
+            if (!ARMED_READ.compareAndSet(this, watchId, 0L) && !cancelled && !watchdog.isCancelled()) {
                 // The watchdog claimed this read first and is closing the channel. Report the timeout
                 // instead of handing back a result on a connection that is about to go away. If an
                 // ordinary close won before the watchdog, that close keeps its reason and the read keeps
-                // its result.
+                // its result. A timeout that a stopped timer cancelled is not a claim either.
                 close(timeoutMs);
                 int state = closeState;
                 if (state > 0) {
@@ -269,10 +274,37 @@ final class EpollChannel {
         return result;
     }
 
-    /** Wheel-timer callback: close the channel as timed out, unless the read it was armed for is over. */
-    private void onReadWatchdog(long watchId, int timeoutMs) {
+    /**
+     * Arm the wheel-timer watchdog for a read that is about to park.
+     *
+     * @return the timeout, or null if the timer has been stopped (its pool is closing) and refuses the task
+     */
+    private Timeout armReadWatchdog(long watchId, long remainingNanos, int timeoutMs) {
+        armedRead = watchId;
+        try {
+            return readTimer.newTimeout(
+                    t -> onReadWatchdog(t, watchId, timeoutMs),
+                    remainingNanos,
+                    TimeUnit.NANOSECONDS);
+        } catch (IllegalStateException | RejectedExecutionException stopped) {
+            armedRead = 0L;
+            return null;
+        }
+    }
+
+    /**
+     * Wheel-timer callback for the read with this id. Does nothing if that read is already over. If the
+     * deadline expired, closes the channel as timed out. If instead the timer was stopped and is handing
+     * back a deadline it will never enforce (see {@link HttpConnectionPool#stopAndExpire}), wakes the reader,
+     * which then enforces what is left of its deadline with timed parks.
+     */
+    private void onReadWatchdog(Timeout timeout, long watchId, int timeoutMs) {
         if (ARMED_READ.compareAndSet(this, watchId, 0L)) {
-            close(timeoutMs);
+            if (timeout.isCancelled()) {
+                wakeRead();
+            } else {
+                close(timeoutMs);
+            }
         }
     }
 
