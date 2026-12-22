@@ -25,11 +25,23 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * A single TCP connection with a <b>blocking virtual-thread API</b> ({@link #readAddress}/
- * {@link #writeAddress}) backed by <b>persistent</b> epoll registration in an {@link EpollRuntime}.
+ * A single TCP connection with a <b>blocking API</b> ({@link #readAddress}/{@link #writeAddress}) over a
+ * non-blocking epoll socket in an {@link EpollRuntime}.
  *
- * <p>This class is package-private and instantiated only when the experimental epoll transport
- * backend is enabled and {@link EpollRuntime#isAvailable()} is true.
+ * <p>Two wait strategies share the same socket and I/O loops, chosen per call from the kind of thread
+ * making it:
+ * <ul>
+ *   <li><b>Virtual threads</b> park and are unparked by the shared {@link EpollReactor} poller, which
+ *       watches the fd through an edge-triggered registration made lazily on the first such wait. This
+ *       keeps carriers free while a request waits on the network.</li>
+ *   <li><b>Platform threads</b> sleep in the kernel on a private single-socket epoll set
+ *       ({@link EpollKernelWaiter}) and are woken by the kernel directly, like a blocking {@code recv}.
+ *       This avoids the poller hand-off (two context switches, a futex wake and poller CPU per event) and
+ *       the per-read watchdog; a connection used only from platform threads never involves the poller.</li>
+ * </ul>
+ *
+ * <p>This class is package-private and instantiated only when the epoll transport backend is enabled and
+ * {@link EpollRuntime#isAvailable()} is true.
  */
 final class EpollChannel {
 
@@ -88,6 +100,40 @@ final class EpollChannel {
     // Serializes arming and disarming EPOLLOUT with the deregistration in close(). See disarmEpollOut for
     // the race it closes. (The registration in connect() runs before the channel is shared.)
     private final ReentrantLock registrationLock = new ReentrantLock();
+    // Reactor registration is lazy: only a virtual thread about to park needs the poller to watch this fd.
+    // Written under registrationLock; volatile so the wait paths can skip the lock when already registered.
+    private volatile boolean registered;
+
+    // Kernel-wait state: the waiter a thread is blocked on in the kernel, per direction, published so that
+    // close() can kick it out of epoll_wait. The direction locks allow one reader and one writer, so one
+    // slot per direction is enough. A connect uses the writer slot. See EpollKernelWaiter.
+    private volatile EpollKernelWaiter readerWaiter;
+    private volatile EpollKernelWaiter writerWaiter;
+
+    // A thread in a kernel wait is not woken by Thread.interrupt(), so a platform thread waits in slices of
+    // this length and checks the interrupt flag after each one. An idle wait therefore wakes ten times a
+    // second. Not final so a test can lengthen it to prove that close() wakes a waiter by kicking it.
+    private int kernelWaitSliceMs = 100;
+
+    // Consecutive reads that did not need the reactor (the data was already there, or a platform thread
+    // waited for it in the kernel). Once a connection has parked even once it is registered with the reactor, and
+    // the poller then wakes (and burns CPU) for every byte it receives even while no reader depends on
+    // it. After this many such reads in a row the registration is dropped; the next park re-registers, so
+    // a connection pays at most one epoll_ctl pair per transition.
+    private static final int REGISTRATION_RELEASE_THRESHOLD = 16;
+    private int reactorFreeStreak;
+
+    // Wait-path counters for tests. Each counts the entry into one specific kind of wait, and is written
+    // only by the thread that holds that direction's lock.
+    private volatile long readKernelWaits; // platform reads that registered with their kernel waiter
+    private volatile long writeKernelWaits; // platform writes and connects that did
+    private volatile long readParks; // reactor parks entered by a reader
+    private static final AtomicLongFieldUpdater<EpollChannel> READ_KERNEL_WAITS =
+            AtomicLongFieldUpdater.newUpdater(EpollChannel.class, "readKernelWaits");
+    private static final AtomicLongFieldUpdater<EpollChannel> WRITE_KERNEL_WAITS =
+            AtomicLongFieldUpdater.newUpdater(EpollChannel.class, "writeKernelWaits");
+    private static final AtomicLongFieldUpdater<EpollChannel> READ_PARKS =
+            AtomicLongFieldUpdater.newUpdater(EpollChannel.class, "readParks");
 
     // Guards the file descriptor against the close/syscall race. Every fd syscall (recv/send/writev)
     // runs under the read lock; close() takes the write lock before calling socket.close(). This
@@ -113,13 +159,14 @@ final class EpollChannel {
     // ---------------------------------------------------------------------
 
     /**
-     * Open a fresh non-blocking stream socket, apply socket options, register it persistently, and
-     * connect (parking until writable if the kernel returns EINPROGRESS).
+     * Open a fresh non-blocking stream socket, apply socket options, and connect (waiting until writable
+     * if the kernel returns EINPROGRESS).
      *
      * @param runtime the shared epoll runtime
      * @param remote the resolved remote address to connect to
      * @param connectTimeoutMs connect deadline in milliseconds; {@code 0} means wait indefinitely
      * @param options socket options to apply before connecting
+     * @param readTimer shared wheel timer for virtual-thread read deadlines, or null
      */
     static EpollChannel connect(
             EpollRuntime runtime,
@@ -132,21 +179,29 @@ final class EpollChannel {
         boolean timed = connectTimeoutMs > 0;
         long deadline = timed ? System.nanoTime() + (long) connectTimeoutMs * 1_000_000L : 0L;
         Socket socket = Socket.newSocketStream();
+        EpollChannel ch = null;
         boolean ok = false;
         try {
             options.applyTo(socket);
-            EpollChannel ch = new EpollChannel(runtime, socket, readTimer);
-            runtime.register(ch.fd, ch, ch.baseFlags); // register before connect so events map
+            ch = new EpollChannel(runtime, socket, readTimer);
+            // Reactor registration is deferred to the first virtual-thread wait (see ensureRegistered), so
+            // a connection driven only from platform threads never wakes the poller. Reject an fd the
+            // reactor could not register now, before any request is sent on it, instead of failing a later
+            // virtual-thread wait in the middle of an exchange.
+            runtime.checkRegistrable(ch.fd);
             ch.doConnect(remote, timed, deadline);
             ok = true;
             return ch;
         } finally {
             if (!ok) {
-                runtime.deregister(socket.intValue());
-                try {
-                    socket.close();
-                } catch (IOException ignore) {
-                    // best effort
+                if (ch != null) {
+                    ch.close(); // deregisters if registered, and releases the socket
+                } else {
+                    try {
+                        socket.close();
+                    } catch (IOException ignore) {
+                        // best effort
+                    }
                 }
             }
         }
@@ -156,14 +211,26 @@ final class EpollChannel {
         if (socket.connect(remote)) {
             return; // connected immediately (common on loopback)
         }
-        // EINPROGRESS: arm EPOLLOUT, park until writable, then finish.
-        armEpollOut();
+        // EINPROGRESS: wait until writable, then finish.
+        boolean virtual = Thread.currentThread().isVirtual();
+        if (virtual) {
+            armEpollOut(); // registers with the reactor
+        }
         try {
             for (;;) {
-                if (!awaitWritable(timed, deadline)) {
+                // Either wait returns true only for an event on this socket or a close of this channel. A
+                // stale kick must not reach finishConnect(): SO_ERROR is still zero while the handshake is
+                // in flight, so the connect would be reported complete too early.
+                boolean ready = virtual
+                        ? awaitWritable(timed, deadline)
+                        : kernelAwait(EpollAccess.EPOLLOUT, timed, deadline, false);
+                if (!ready) {
                     throw new SocketTimeoutException("Connect timed out");
                 }
-                checkInterruptedAfterWake(); // an interrupt wins over writability that arrived with it
+                if (closeState != OPEN) {
+                    throw new IOException("channel closed");
+                }
+                checkInterrupted(); // an interrupt wins over writability that arrived with it
                 // A wake that arrives after the deadline must not complete the connect.
                 if (timed && deadline - System.nanoTime() <= 0L) {
                     throw new SocketTimeoutException("Connect timed out");
@@ -174,7 +241,9 @@ final class EpollChannel {
                 // Spurious wakeup before completion, so loop until finished or error thrown.
             }
         } finally {
-            disarmEpollOut();
+            if (virtual) {
+                disarmEpollOut();
+            }
         }
     }
 
@@ -184,10 +253,11 @@ final class EpollChannel {
 
     /**
      * Read into {@code [base+pos, base+limit)} of an off-heap region (the memory address of a direct
-     * buffer, obtained via {@code io.netty.channel.unix.Buffer#memoryAddress}). Blocks the calling virtual
+     * buffer, obtained via {@code io.netty.channel.unix.Buffer#memoryAddress}). Blocks the calling
      * thread until at least one byte is read (returning the count), EOF/peer-close/local-close is observed
      * (returning {@code -1}), or, if {@code timeoutMs > 0}, the deadline passes (throwing
-     * {@link SocketTimeoutException}).
+     * {@link SocketTimeoutException}). A platform thread waits in the kernel and notices an interrupt within
+     * one wait slice (100 ms); a virtual thread parks and notices it at once.
      *
      * <p>Uses Netty's {@code recvAddress}, which goes straight to {@code recv(2)} on the raw pointer,
      * skipping the {@code GetDirectBufferAddress} + {@code ByteBuffer} bounds/{@code instanceof}
@@ -221,12 +291,15 @@ final class EpollChannel {
 
     private int readLocked(long base, int pos, int limit, int timeoutMs, boolean timed, long deadline)
             throws IOException {
-        // The watchdog is armed only when the read has to park, for what is then left of the deadline, so a
-        // read that finds data never touches the timer wheel. Without a wheel timer the deadline is enforced
-        // by timed parks.
+        // The deadline covers the kernel wait and the park alike. The watchdog is armed
+        // only when a virtual thread has to park, for what is then left of the deadline, so a read that
+        // finds data or is served by a kernel wait never touches the timer wheel. Without a wheel timer the
+        // deadline is enforced by timed parks.
+        boolean virtual = Thread.currentThread().isVirtual();
         Timeout watchdog = null;
         long watchId = 0L;
         boolean timerGone = false;
+        boolean parked = false;
         int result;
         try {
             for (;;) {
@@ -242,19 +315,45 @@ final class EpollChannel {
                     result = 0;
                     break;
                 }
+                // While the channel is registered, the reactor reports every arrival, also the ones a kernel
+                // wait already served. Drop such a stale flag before the recv, so a later park does not
+                // return at once on it. Clear-then-recv loses nothing: data that arrives after the clear
+                // sets the flag again or is seen by the recv.
+                if (readReady) {
+                    readReady = false;
+                }
                 int n = guardedRecv(base, pos, limit); // >0 bytes, 0 EAGAIN, -1 EOF, CLOSED if closed
                 if (n == CLOSED) {
                     continue; // re-run the top-of-loop closed handling
                 }
                 if (n != 0) {
+                    // A read that got its bytes without a reactor park did not need the registration.
+                    if (n > 0 && !parked && registered && ++reactorFreeStreak >= REGISTRATION_RELEASE_THRESHOLD) {
+                        releaseReactorRegistration();
+                    }
                     result = n > 0 ? n : -1; // bytes, or EOF
                     break;
                 }
+
+                // No data yet. Platform threads wait in the kernel.
+                if (!virtual) {
+                    if (!kernelAwait(EpollAccess.EPOLLIN | EpollAccess.EPOLLRDHUP, timed, deadline, true)
+                            || (timed && deadline - System.nanoTime() <= 0L)) {
+                        // The deadline passed, in the wait or by the time it returned: the slice timeout is
+                        // rounded up to a millisecond, so a socket event can arrive just after the deadline.
+                        close(timeoutMs); // if another close won first, the loop reports that one instead
+                    }
+                    continue;
+                }
+
+                // Virtual threads park for the reactor.
+                parked = true;
+                reactorFreeStreak = 0;
                 boolean timedPark = false;
                 if (timed) {
                     long remaining = deadline - System.nanoTime();
                     if (remaining <= 0L) {
-                        close(timeoutMs); // if another close won first, the loop reports that one instead
+                        close(timeoutMs);
                         continue;
                     }
                     if (watchdog != null && armedRead != watchId) {
@@ -308,6 +407,107 @@ final class EpollChannel {
             }
         }
         return result;
+    }
+
+    /**
+     * Sleep the calling platform thread in the kernel until this socket reports {@code interest}, the
+     * channel is closed, or the deadline passes. The wait is done in slices so that an interrupt is
+     * noticed, and a kick that was meant for an earlier wait of this thread on another channel is ignored.
+     *
+     * @param interest level-triggered epoll interest flags
+     * @param timed whether {@code deadline} applies
+     * @param deadline {@link System#nanoTime()}-based deadline, used only when {@code timed}
+     * @param read true for the read direction (selects the slot close() looks at to kick the waiter)
+     * @return true if this socket reported an event or the channel closed (the caller re-checks both and
+     *     its deadline), false if the deadline passed
+     * @throws InterruptedIOException if the thread is interrupted; the interrupt flag stays set
+     */
+    private boolean kernelAwait(int interest, boolean timed, long deadline, boolean read) throws IOException {
+        checkInterrupted();
+        EpollKernelWaiter waiter = EpollKernelWaiter.current();
+        // Publish (volatile store) BEFORE re-checking the close state: close() sets the state and then
+        // reads the slot, so either this thread sees the close below or close() sees the waiter and kicks it.
+        if (read) {
+            readerWaiter = waiter;
+        } else {
+            writerWaiter = waiter;
+        }
+        try {
+            // Register under the fd read lock: close() holds the write lock while it releases the fd, so the
+            // number cannot be recycled to another socket between the closed check and the epoll_ctl.
+            fdLock.readLock().lock();
+            try {
+                if (closeState != OPEN) {
+                    return true; // caller observes the close
+                }
+                waiter.add(fd, interest);
+            } finally {
+                fdLock.readLock().unlock();
+            }
+            // Counted by the one thread the direction lock admits, so a plain add is enough.
+            if (read) {
+                READ_KERNEL_WAITS.lazySet(this, readKernelWaits + 1);
+            } else {
+                WRITE_KERNEL_WAITS.lazySet(this, writeKernelWaits + 1);
+            }
+            try {
+                for (;;) {
+                    // The remaining time is computed here, after the waiter and lock set-up above.
+                    int sliceMs = kernelWaitSliceMs;
+                    if (timed) {
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0L) {
+                            return false;
+                        }
+                        sliceMs = (int) Math.min(sliceMs, (remaining + 999_999L) / 1_000_000L);
+                    }
+                    int kind = waiter.await(sliceMs);
+                    if (closeState != OPEN) {
+                        return true; // a close that is already recorded wins; the caller reports it
+                    }
+                    // After every return from the kernel, also one with a socket event: an interrupt wins
+                    // over readiness that arrived in the same slice.
+                    checkInterrupted();
+                    if (kind == EpollKernelWaiter.SOCKET) {
+                        return true;
+                    }
+                    // Slice expired, or a stale kick: keep waiting with what is left of the deadline.
+                }
+            } finally {
+                waiter.remove(fd);
+            }
+        } finally {
+            if (read) {
+                readerWaiter = null;
+            } else {
+                writerWaiter = null;
+            }
+        }
+    }
+
+    /** Lengthen or shorten the kernel wait slice; for tests. */
+    void kernelWaitSliceMs(int sliceMs) {
+        this.kernelWaitSliceMs = sliceMs;
+    }
+
+    /** Platform reads that entered a kernel wait; exposed for tests. */
+    long readKernelWaits() {
+        return readKernelWaits;
+    }
+
+    /** Platform writes and connects that entered a kernel wait; exposed for tests. */
+    long writeKernelWaits() {
+        return writeKernelWaits;
+    }
+
+    /** Reactor parks entered by a reader; exposed for tests. */
+    long readParks() {
+        return readParks;
+    }
+
+    /** Whether this channel is currently registered with the reactor; exposed for tests. */
+    boolean isRegistered() {
+        return registered;
     }
 
     /**
@@ -377,6 +577,11 @@ final class EpollChannel {
                     pos += n;
                     continue;
                 }
+                if (!Thread.currentThread().isVirtual()) {
+                    // Untimed, woken by the kernel directly. Checks for an interrupt itself.
+                    kernelAwait(EpollAccess.EPOLLOUT, false, 0L, false);
+                    continue;
+                }
                 if (!armed) {
                     armEpollOut();
                     armed = true;
@@ -426,6 +631,11 @@ final class EpollChannel {
                     advance(buffers, first, end, n);
                     written += n;
                     remaining -= n;
+                    continue;
+                }
+                if (!Thread.currentThread().isVirtual()) {
+                    // Untimed, woken by the kernel directly. Checks for an interrupt itself.
+                    kernelAwait(EpollAccess.EPOLLOUT, false, 0L, false);
                     continue;
                 }
                 if (!armed) {
@@ -523,11 +733,13 @@ final class EpollChannel {
      * @param deadline {@link System#nanoTime()}-based deadline, used only when {@code timed}
      * @return true on a readability edge or close, false if the deadline passed
      */
-    private boolean awaitReadable(boolean timed, long deadline) throws InterruptedIOException {
+    private boolean awaitReadable(boolean timed, long deadline) throws IOException {
+        ensureRegistered();
         reader = Thread.currentThread(); // publish waiter (volatile store)
         try {
             while (!readReady && closeState == OPEN) {
                 checkInterrupted();
+                READ_PARKS.lazySet(this, readParks + 1);
                 if (!timed) {
                     LockSupport.park(this); // re-check after publishing => no lost wakeup
                 } else {
@@ -553,7 +765,8 @@ final class EpollChannel {
      * @param timed whether {@code deadline} applies
      * @param deadline {@link System#nanoTime()}-based deadline, used only when {@code timed}
      */
-    private boolean awaitWritable(boolean timed, long deadline) throws InterruptedIOException {
+    private boolean awaitWritable(boolean timed, long deadline) throws IOException {
+        ensureRegistered();
         writer = Thread.currentThread();
         try {
             while (!writeReady && closeState == OPEN) {
@@ -666,12 +879,58 @@ final class EpollChannel {
                 if (closeState != OPEN) {
                     throw new IOException("channel closed");
                 }
-                runtime.ctlMod(fd, baseFlags | EpollAccess.EPOLLOUT);
-                epollOutArmed = true;
+                if (registered) {
+                    runtime.ctlMod(fd, baseFlags | EpollAccess.EPOLLOUT);
+                } else {
+                    runtime.register(fd, this, baseFlags | EpollAccess.EPOLLOUT);
+                    registered = true;
+                }
+                epollOutArmed = true; // inside the lock: releaseReactorRegistration must never see armed-but-unregistered
             } finally {
                 registrationLock.unlock();
             }
         }
+    }
+
+    /**
+     * Register this socket with the reactor (edge-triggered) if it is not yet. Only the virtual-thread park
+     * paths need the poller. Registering after an EAGAIN loses nothing: an {@code EPOLL_CTL_ADD} on an
+     * already-readable socket reports that readiness immediately.
+     */
+    private void ensureRegistered() throws IOException {
+        if (registered) {
+            // Cannot be dropped underneath this caller: only the reader drops it, the reader is this
+            // thread or is not waiting, and a writer keeps EPOLLOUT armed, which blocks the drop.
+            return;
+        }
+        registrationLock.lock();
+        try {
+            if (!registered && closeState == OPEN) {
+                runtime.register(fd, this, baseFlags);
+                registered = true;
+            }
+        } finally {
+            registrationLock.unlock();
+        }
+    }
+
+    /**
+     * Drop the reactor registration after a run of reads that did not need it, so the poller stops waking
+     * for this socket. Skipped while a writer depends on it (EPOLLOUT armed or a writer parked); the next
+     * {@link #ensureRegistered()} re-adds the fd. Called by the reader only, which holds readOpLock and is
+     * not parked, so no reader depends on the registration either.
+     */
+    private void releaseReactorRegistration() {
+        registrationLock.lock();
+        try {
+            if (registered && !epollOutArmed && writer == null && closeState == OPEN) {
+                runtime.deregister(fd);
+                registered = false;
+            }
+        } finally {
+            registrationLock.unlock();
+        }
+        reactorFreeStreak = 0;
     }
 
     private void disarmEpollOut() {
@@ -684,7 +943,7 @@ final class EpollChannel {
             registrationLock.lock();
             try {
                 if (epollOutArmed) {
-                    if (closeState == OPEN) {
+                    if (closeState == OPEN && registered) {
                         try {
                             runtime.ctlMod(fd, baseFlags);
                         } catch (IOException ignore) {
@@ -727,35 +986,55 @@ final class EpollChannel {
         if (!CLOSE_STATE.compareAndSet(this, OPEN, reason)) {
             return;
         }
-        // The channel is now closed, so any syscall helper that has not yet taken the read lock will see it and
-        // bail. Wake parked waiters first (this never blocks): a thread parked in awaitReadable/Writable
-        // holds no lock, so it can wake, observe `closed`, and release without contending for the fd lock.
-        readReady = true;
-        writeReady = true;
-        Thread r = reader;
-        Thread w = writer;
-        if (r != null) {
-            LockSupport.unpark(r);
-        }
-        if (w != null) {
-            LockSupport.unpark(w);
-        }
-        // Take the write lock to release the fd. This drains any syscall already in flight under the read
-        // lock and blocks new ones, so socket.close() (which returns the fd number to the kernel) cannot
-        // overlap a recv/send/writev. The non-blocking syscalls return promptly, so this wait is bounded.
-        fdLock.writeLock().lock();
+        // The channel is now closed, so any syscall helper that has not yet taken the read lock will see it
+        // and bail. Wake waiters first (this never blocks): a waiting thread holds no lock that close needs,
+        // so it can wake, observe the close, and return.
         try {
-            registrationLock.lock();
-            try {
-                runtime.deregister(fd);
-                socket.close();
-            } catch (IOException ignore) {
-                // best effort
-            } finally {
-                registrationLock.unlock();
-            }
+            readReady = true;
+            writeReady = true;
+            LockSupport.unpark(reader); // unpark(null) is a no-op
+            LockSupport.unpark(writer);
+            // A thread sleeping in the kernel on its own epoll set is not woken by the socket closing (the
+            // kernel drops the fd from the set silently), so kick its eventfd.
+            kickQuietly(readerWaiter);
+            kickQuietly(writerWaiter);
         } finally {
-            fdLock.writeLock().unlock();
+            // Release the socket whatever happened above: this call owns the close, and a later close()
+            // returns at once. Take the write lock to release the fd. This drains any syscall already in
+            // flight under the read lock and blocks new ones, so socket.close() (which returns the fd
+            // number to the kernel) cannot overlap a recv/send/writev or a kernel waiter's epoll_ctl. The
+            // non-blocking syscalls return promptly, so this wait is bounded.
+            fdLock.writeLock().lock();
+            try {
+                registrationLock.lock();
+                try {
+                    if (registered) {
+                        runtime.deregister(fd);
+                        registered = false;
+                    }
+                } finally {
+                    registrationLock.unlock();
+                }
+            } finally {
+                try {
+                    socket.close();
+                } catch (IOException ignore) {
+                    // best effort
+                } finally {
+                    fdLock.writeLock().unlock();
+                }
+            }
+        }
+    }
+
+    /** Kick a waiter; a failure must not stop close() from releasing the socket. */
+    private static void kickQuietly(EpollKernelWaiter waiter) {
+        if (waiter != null) {
+            try {
+                waiter.kick();
+            } catch (RuntimeException ignore) {
+                // best effort; the waiter's slice timeout re-checks the close state anyway
+            }
         }
     }
 

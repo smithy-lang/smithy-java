@@ -118,6 +118,11 @@ final class EpollRuntime implements AutoCloseable {
         reactorFor(fd).register(fd, ch, flags);
     }
 
+    /** Fail if {@code fd} could not be registered later; see {@link EpollReactor#checkRegistrable}. */
+    void checkRegistrable(int fd) throws IOException {
+        reactorFor(fd).checkRegistrable(fd);
+    }
+
     void ctlMod(int fd, int flags) throws IOException {
         reactorFor(fd).ctlMod(fd, flags);
     }

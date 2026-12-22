@@ -8,10 +8,12 @@ package software.amazon.smithy.java.http.client.connection;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import io.netty.channel.epoll.EpollAccess;
 import io.netty.channel.unix.Buffer;
 import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
@@ -20,6 +22,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.lang.ref.Reference;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -42,6 +45,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntToLongFunction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,8 +56,9 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 
 /**
- * Exercises {@link EpollChannel} against a loopback peer, from platform and virtual threads. Linux only,
- * since the native epoll transport is.
+ * Exercises {@link EpollChannel} against a loopback peer, from platform threads (which wait in the kernel
+ * on an {@link EpollKernelWaiter}) and virtual threads (which park for the reactor). Linux only, since the
+ * native epoll transport is.
  */
 @EnabledOnOs(OS.LINUX)
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -114,6 +120,9 @@ class EpollChannelTest {
         EpollChannel ch = connect(timer);
         write(ch, HELLO);
         assertArrayEquals(WORLD, read(ch, WORLD.length, 5_000));
+        assertTrue(ch.readKernelWaits() >= 1, "the read must have waited in the kernel");
+        assertEquals(0, ch.readParks(), "a platform thread never parks for the reactor");
+        assertFalse(ch.isRegistered(), "a platform-only channel is never registered with the reactor");
         peer.get(10, TimeUnit.SECONDS);
     }
 
@@ -234,7 +243,8 @@ class EpollChannelTest {
 
     @Test
     void aWatchdogThatLosesToAnOrdinaryCloseDoesNotRelabelIt() throws Exception {
-        for (boolean virtual : new boolean[] {false, true}) {
+        // Platform threads wait in the kernel with their own deadline and never arm the watchdog.
+        for (boolean virtual : new boolean[] {true}) {
             ManualTimer manual = new ManualTimer();
             serve(socket -> {
                 Thread.sleep(5_000); // silent peer
@@ -579,7 +589,8 @@ class EpollChannelTest {
     void aWatchdogThatClaimsAReadWithDataInHandTimesTheReadOut() throws Exception {
         // The timer worker fires between the read's successful recv and its cancel. The watchdog is closing
         // the channel, so the read must report the timeout instead of handing back bytes from it.
-        for (boolean virtual : new boolean[] {false, true}) {
+        // Platform threads wait in the kernel with their own deadline and never arm the watchdog.
+        for (boolean virtual : new boolean[] {true}) {
             ManualTimer manual = new ManualTimer();
             manual.fireOnCancel = true;
             Future<?> peer = serve(socket -> {
@@ -645,7 +656,8 @@ class EpollChannelTest {
 
     @Test
     void aReadParkedWhenTheTimerStopsKeepsItsDeadline() throws Exception {
-        for (boolean virtual : new boolean[] {false, true}) {
+        // Platform threads wait in the kernel with their own deadline and never arm the watchdog.
+        for (boolean virtual : new boolean[] {true}) {
             HashedWheelTimer poolTimer = new HashedWheelTimer(1, TimeUnit.MILLISECONDS);
             CountingTimer counting = new CountingTimer(poolTimer);
             serve(socket -> {
@@ -668,7 +680,8 @@ class EpollChannelTest {
 
     @Test
     void aReadParkedWhenTheTimerStopsStillGetsItsReply() throws Exception {
-        for (boolean virtual : new boolean[] {false, true}) {
+        // Platform threads wait in the kernel with their own deadline and never arm the watchdog.
+        for (boolean virtual : new boolean[] {true}) {
             HashedWheelTimer poolTimer = new HashedWheelTimer(1, TimeUnit.MILLISECONDS);
             CountingTimer counting = new CountingTimer(poolTimer);
             CompletableFuture<Void> reply = new CompletableFuture<>();
@@ -691,8 +704,331 @@ class EpollChannelTest {
     }
 
     // ---------------------------------------------------------------------
+    // Platform threads: kernel wait
+    // ---------------------------------------------------------------------
+
+    @Test
+    void closeKicksAPlatformReaderOutOfTheKernel() throws Exception {
+        serve(socket -> {
+            Thread.sleep(10_000); // silent peer
+            return null;
+        });
+        EpollChannel ch = connect(null);
+        ch.kernelWaitSliceMs(30_000); // so only the kick can end the wait, not the end of a slice
+        CompletableFuture<Integer> result = startRead1(ch, 0, false);
+        awaitCondition(() -> ch.readKernelWaits() >= 1, "the reader registered with its kernel waiter");
+        ch.close();
+        assertEquals(-1, result.get(5, TimeUnit.SECONDS), "close must kick the reader out of epoll_wait");
+    }
+
+    @Test
+    void closeKicksAPlatformWriterOutOfTheKernel() throws Exception {
+        serve(socket -> {
+            Thread.sleep(10_000); // never drains
+            return null;
+        });
+        EpollChannel ch = connect(null);
+        ch.kernelWaitSliceMs(30_000);
+        long before = ch.writeKernelWaits(); // a connect that had to wait counts here too
+        CompletableFuture<Throwable> thrown = new CompletableFuture<>();
+        Thread.ofPlatform().daemon().start(() -> {
+            try {
+                write(ch, new byte[32 * 1024 * 1024]);
+                thrown.complete(null);
+            } catch (Throwable t) {
+                thrown.complete(t);
+            }
+        });
+        awaitCondition(() -> ch.writeKernelWaits() > before, "the writer blocked on back-pressure");
+        ch.close();
+        assertTrue(thrown.get(5, TimeUnit.SECONDS) instanceof IOException, "close must end the blocked write");
+    }
+
+    @Test
+    void anInterruptEndsAPlatformWriteBlockedInTheKernel() throws Exception {
+        serve(socket -> {
+            Thread.sleep(10_000); // never drains
+            return null;
+        });
+        EpollChannel ch = connect(null);
+        long before = ch.writeKernelWaits();
+        CompletableFuture<Throwable> thrown = new CompletableFuture<>();
+        Thread writer = Thread.ofPlatform().daemon().start(() -> {
+            try {
+                write(ch, new byte[32 * 1024 * 1024]);
+                thrown.complete(null);
+            } catch (Throwable t) {
+                thrown.complete(t);
+            }
+        });
+        awaitCondition(() -> ch.writeKernelWaits() > before, "the writer blocked on back-pressure");
+        writer.interrupt();
+        assertTrue(thrown.get(5, TimeUnit.SECONDS) instanceof InterruptedIOException);
+    }
+
+    @Test
+    void aPendingInterruptStopsAPlatformReadBeforeItWaits() throws Exception {
+        serve(socket -> {
+            Thread.sleep(10_000);
+            return null;
+        });
+        EpollChannel ch = connect(null);
+        CompletableFuture<Throwable> thrown = new CompletableFuture<>();
+        Thread.ofPlatform().daemon().start(() -> {
+            Thread.currentThread().interrupt();
+            try {
+                read1(ch, 0);
+                thrown.complete(null);
+            } catch (Throwable t) {
+                thrown.complete(t);
+            }
+        });
+        assertTrue(thrown.get(5, TimeUnit.SECONDS) instanceof InterruptedIOException);
+        assertEquals(0, ch.readKernelWaits(), "the read must not enter the kernel wait");
+    }
+
+    @Test
+    void anInterruptWinsOverDataThatArrivesInTheSameKernelWait() throws Exception {
+        CompletableFuture<Void> sendNow = new CompletableFuture<>();
+        Future<?> peer = serve(socket -> {
+            sendNow.get(10, TimeUnit.SECONDS);
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            Thread.sleep(500);
+            return null;
+        });
+        EpollChannel ch = connect(null);
+        ch.kernelWaitSliceMs(30_000); // the interrupt alone does not wake the reader; the data does
+        CompletableFuture<Throwable> thrown = new CompletableFuture<>();
+        Thread reader = Thread.ofPlatform().daemon().start(() -> {
+            try {
+                read1(ch, 0);
+                thrown.complete(null);
+            } catch (Throwable t) {
+                thrown.complete(t);
+            }
+        });
+        awaitCondition(() -> ch.readKernelWaits() >= 1, "the reader registered with its kernel waiter");
+        reader.interrupt();
+        sendNow.complete(null);
+        assertTrue(thrown.get(5, TimeUnit.SECONDS) instanceof InterruptedIOException,
+                "the read must report the interrupt, not return the data");
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void manyPlatformThreadsRoundTripConcurrently() throws Exception {
+        int threads = 16;
+        int rounds = 50;
+        Future<?> acceptor = serverPool.submit(() -> {
+            for (int i = 0; i < threads; i++) {
+                Socket socket = server.accept();
+                serverPool.submit(() -> echo(socket, rounds, round -> 1));
+            }
+            return null;
+        });
+        List<Future<Integer>> clients = new ArrayList<>();
+        try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+            for (int t = 0; t < threads; t++) {
+                int id = t;
+                clients.add(pool.submit(() -> {
+                    EpollChannel ch = connect(timer);
+                    byte[] payload = ("thread-" + id + "-").getBytes(StandardCharsets.US_ASCII);
+                    for (int r = 0; r < rounds; r++) {
+                        write(ch, payload);
+                        assertArrayEquals(payload, read(ch, payload.length, 10_000));
+                    }
+                    return rounds;
+                }));
+            }
+            for (Future<Integer> f : clients) {
+                assertEquals(rounds, f.get(30, TimeUnit.SECONDS));
+            }
+        }
+        acceptor.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void platformReadsOnARegisteredChannelDropTheReactorRegistration() throws Exception {
+        int platformRounds = 20;
+        Future<?> peer = serve(socket -> echo(socket, platformRounds + 1, round -> round == 0 ? 150 : 5));
+        EpollChannel ch = connect(timer);
+        onVirtualThread(() -> {
+            write(ch, HELLO);
+            return read(ch, HELLO.length, 5_000);
+        });
+        assertTrue(ch.isRegistered(), "the virtual read parked and registered the channel");
+        for (int i = 0; i < platformRounds; i++) {
+            write(ch, WORLD);
+            assertArrayEquals(WORLD, read(ch, WORLD.length, 5_000));
+        }
+        assertFalse(ch.isRegistered(), "sixteen kernel-wait reads in a row drop the registration");
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    // ---------------------------------------------------------------------
+    // Reactor registration
+    // ---------------------------------------------------------------------
+
+    @Test
+    void readsThatFindTheirDataWaitingDropTheReactorRegistration() throws Exception {
+        int buffered = 20;
+        Future<?> peer = serve(socket -> {
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            in.read(new byte[16]);
+            Thread.sleep(150); // the first read parks and registers
+            out.write(new byte[1 + buffered]); // everything else is already there when it is read
+            out.flush();
+            Thread.sleep(1_000);
+            return null;
+        });
+        EpollChannel ch = connect(timer);
+        onVirtualThread(() -> {
+            write(ch, HELLO);
+            assertEquals(1, read1(ch, 5_000));
+            assertTrue(ch.isRegistered(), "the first read parked and registered the channel");
+            Thread.sleep(200); // let the rest of the bytes arrive
+            for (int i = 0; i < buffered; i++) {
+                assertEquals(1, read1(ch, 5_000));
+            }
+            return null;
+        });
+        assertFalse(ch.isRegistered(), "sixteen reads in a row that needed no park drop the registration");
+        peer.cancel(true);
+    }
+
+    @Test
+    void platformAndVirtualThreadsCanShareOneChannel() throws Exception {
+        Future<?> peer = serve(socket -> echo(socket, 3, round -> 50));
+        EpollChannel ch = connect(timer);
+        write(ch, HELLO);
+        assertArrayEquals(HELLO, read(ch, HELLO.length, 5_000)); // platform: kernel wait
+        byte[] viaVirtual = onVirtualThread(() -> { // virtual: lazy reactor registration and park
+            write(ch, WORLD);
+            return read(ch, WORLD.length, 5_000);
+        });
+        assertArrayEquals(WORLD, viaVirtual);
+        assertTrue(ch.isRegistered(), "the virtual read registered the channel");
+        long kernelWaits = ch.readKernelWaits();
+        write(ch, HELLO); // platform again on a channel that is now reactor-registered
+        assertArrayEquals(HELLO, read(ch, HELLO.length, 5_000));
+        assertTrue(ch.readKernelWaits() > kernelWaits, "the platform read still waits in the kernel");
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    // ---------------------------------------------------------------------
+    // Kernel waiter, connect and reactor registration
+    // ---------------------------------------------------------------------
+
+    @Test
+    void theWaiterTellsAKickASocketEventAndATimeoutApart() throws Exception {
+        EpollKernelWaiter waiter = EpollKernelWaiter.current();
+        assertEquals(EpollKernelWaiter.TIMEOUT, waiter.await(10));
+        waiter.kick();
+        assertEquals(EpollKernelWaiter.KICKED, waiter.await(1_000));
+        assertEquals(EpollKernelWaiter.TIMEOUT, waiter.await(10), "a kick is consumed by one wait");
+
+        Future<?> peer = serve(socket -> {
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            Thread.sleep(1_000);
+            return null;
+        });
+        EpollChannel ch = connect(null);
+        waiter.add(ch.fd(), EpollAccess.EPOLLIN);
+        try {
+            // Wait until the bytes are there. Nothing reads them, so the socket stays readable.
+            assertEquals(EpollKernelWaiter.SOCKET, waiter.await(5_000));
+            waiter.kick();
+            assertEquals(EpollKernelWaiter.SOCKET,
+                    waiter.await(1_000),
+                    "one wait with a kick and a readable socket must report the socket");
+        } finally {
+            waiter.remove(ch.fd());
+        }
+        assertEquals(EpollKernelWaiter.TIMEOUT, waiter.await(10), "that wait consumed the kick as well");
+        peer.cancel(true);
+    }
+
+    @Test
+    void aStaleKickDoesNotCompleteAPendingConnect() throws Exception {
+        // Fill the accept queue of a listener that never accepts, so a further SYN stays unanswered and the
+        // connect stays in EINPROGRESS until its deadline.
+        List<Socket> fillers = new ArrayList<>();
+        try (ServerSocket stalled = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            var remote = (InetSocketAddress) stalled.getLocalSocketAddress();
+            boolean full = false;
+            for (int i = 0; i < 16 && !full; i++) {
+                Socket filler = new Socket();
+                fillers.add(filler);
+                try {
+                    filler.connect(remote, 300);
+                } catch (SocketTimeoutException e) {
+                    full = true;
+                }
+            }
+            assumeTrue(full, "could not fill the accept queue on this host");
+
+            EpollKernelWaiter.current().kick(); // what a late close() of an earlier channel leaves behind
+            long start = System.nanoTime();
+            assertThrows(SocketTimeoutException.class,
+                    () -> EpollChannel.connect(EpollRuntime.shared(), remote, 400, OPTIONS, null),
+                    "the kick must not be taken for writability of the connecting socket");
+            assertTrue(Duration.ofNanos(System.nanoTime() - start).toMillis() >= 350,
+                    "the connect must wait out its deadline");
+        } finally {
+            for (Socket filler : fillers) {
+                filler.close();
+            }
+        }
+    }
+
+    @Test
+    void aFailedReactorRegistrationLeavesNoChannelInTheTable() throws Exception {
+        serve(socket -> null);
+        EpollChannel ch = connect(null);
+        // A private reactor, and a descriptor this test owns for its whole length: the reactor's own epoll
+        // fd. The kernel refuses to add an epoll fd to itself, so the add fails every time.
+        EpollReactor reactor = new EpollReactor("epoll-test", 1 << 16, 8);
+        try {
+            int fd = reactor.epfd();
+            assertThrows(IOException.class, () -> reactor.register(fd, ch, EpollAccess.EPOLLIN));
+            assertNull(reactor.channelAt(fd), "a failed registration must not leave the channel published");
+        } finally {
+            reactor.close();
+        }
+    }
+
+    @Test
+    void anFdTheReactorCannotMapIsRejected() {
+        assertThrows(IOException.class, () -> EpollRuntime.shared().checkRegistrable(1 << 16));
+    }
+
+    // ---------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------
+
+    /** Echo {@code rounds} messages (one per read), each after {@code delayMs(round)} milliseconds. */
+    private static Object echo(Socket socket, int rounds, IntToLongFunction delayMs)
+            throws Exception {
+        try (socket) {
+            socket.setTcpNoDelay(true);
+            InputStream in = socket.getInputStream();
+            OutputStream out = socket.getOutputStream();
+            byte[] buf = new byte[256];
+            for (int i = 0; i < rounds; i++) {
+                int n = in.read(buf);
+                if (n < 0) {
+                    return null;
+                }
+                Thread.sleep(delayMs.applyAsLong(i));
+                out.write(buf, 0, n);
+                out.flush();
+            }
+        }
+        return null;
+    }
 
     private EpollChannel connect(Timer readTimer) throws IOException {
         var remote = (InetSocketAddress) server.getLocalSocketAddress();
@@ -864,6 +1200,16 @@ class EpollChannelTest {
             return ch.readAddress(Buffer.memoryAddress(buf), 0, 1, timeoutMs);
         } finally {
             Reference.reachabilityFence(buf);
+        }
+    }
+
+    private static void awaitCondition(BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("timed out waiting until: " + what);
+            }
+            Thread.sleep(2);
         }
     }
 
