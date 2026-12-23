@@ -160,8 +160,10 @@ public final class H2Connection implements MultiplexedHttpConnection, H2Muxer.Co
         try {
             sendConnectionPreface();
             receiveServerPreface();
-            // Try to receive initial connection WINDOW_UPDATE (server often sends this right after SETTINGS)
-            receiveInitialWindowUpdate();
+            // Nothing more is read here. The reader thread applies the connection-level WINDOW_UPDATE and
+            // the SETTINGS ACK that the server sends next, whenever they arrive. A read with a short
+            // timeout cannot be used to wait for them: a read timeout closes an epoll transport, so a
+            // server that takes longer than the timeout would lose the connection it just opened.
         } catch (IOException e) {
             close();
             throw new IOException("HTTP/2 connection preface failed", e);
@@ -537,55 +539,6 @@ public final class H2Connection implements MultiplexedHttpConnection, H2Muxer.Co
 
             frameCodec.writeSettingsAck();
             frameCodec.flush();
-        } finally {
-            transport.setReadTimeout(originalTimeout);
-        }
-    }
-
-    /**
-     * Try to receive the initial connection-level WINDOW_UPDATE that servers typically send
-     * right after SETTINGS to expand the connection flow control window.
-     * Uses a short timeout - if no frame arrives quickly, we proceed anyway.
-     *
-     * <p>At this point in the handshake, the only valid frames the server can send are:
-     * <ul>
-     *   <li>WINDOW_UPDATE - what we're looking for, apply it</li>
-     *   <li>SETTINGS ACK - acknowledgment of our SETTINGS, safe to ignore</li>
-     * </ul>
-     * Any other frame type is a protocol error.
-     */
-    private void receiveInitialWindowUpdate() throws IOException {
-        int originalTimeout = transport.getReadTimeout();
-        try {
-            transport.setReadTimeout(50); // Short timeout - don't block long if server doesn't send one
-            int type = frameCodec.nextFrame();
-            switch (type) {
-                case -1:
-                    break;
-                case FRAME_TYPE_SETTINGS:
-                    if (!frameCodec.hasFrameFlag(FLAG_ACK)) {
-                        throw new H2Exception(ERROR_PROTOCOL_ERROR,
-                                "Unexpected non-ACK SETTINGS during handshake");
-                    }
-                    break;
-                case FRAME_TYPE_WINDOW_UPDATE:
-                    if (frameCodec.frameStreamId() == 0) {
-                        int increment = frameCodec.readAndParseWindowUpdate();
-                        muxer.releaseConnectionWindow(increment);
-                    } else {
-                        int sid = frameCodec.frameStreamId();
-                        frameCodec.skipBytes(frameCodec.framePayloadLength());
-                        throw new H2Exception(ERROR_PROTOCOL_ERROR,
-                                "Stream-level WINDOW_UPDATE during handshake (stream " + sid + ")");
-                    }
-                    break;
-                default:
-                    throw new H2Exception(
-                            ERROR_PROTOCOL_ERROR,
-                            "Unexpected frame during handshake: " + H2Constants.frameTypeName(type));
-            }
-        } catch (SocketTimeoutException e) {
-            // No initial WINDOW_UPDATE - that's fine, proceed with default window
         } finally {
             transport.setReadTimeout(originalTimeout);
         }
