@@ -16,7 +16,7 @@ import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -42,20 +42,26 @@ final class EpollChannel {
     // uses). On the hot read path we park UNTIMED and let a one-shot wheel timeout close the channel
     // if the deadline passes, an O(1) bucket arm/cancel per read. This deliberately avoids
     // LockSupport.parkNanos, which arms a JDK DelayScheduler timer entry per read (a measurable
-    // cross-thread signal/unpark tax that the NIO path does not pay). Null => untimed reads.
+    // cross-thread signal/unpark tax that the NIO path does not pay). The connection pool always supplies
+    // a timer; a channel without one is not a supported production configuration.
     private final Timer readTimer;
 
     // Read-direction park state.
     private volatile Thread reader;
     private volatile boolean readReady;
-    // Set by the read watchdog immediately before it closes the channel, so a parked reader that wakes
-    // to a closed channel can distinguish a deadline expiry (SocketTimeoutException) from a normal EOF.
-    private volatile boolean readTimedOut;
     // Write-direction park state.
     private volatile Thread writer;
     private volatile boolean writeReady;
 
-    private final AtomicBoolean closed = new AtomicBoolean();
+    // Lifecycle. OPEN until the first close wins the transition; that close also decides why the channel
+    // closed, so a read timeout that loses the race cannot relabel an ordinary close, or the reverse. A
+    // positive value means a read deadline expired and holds its duration in milliseconds, for the
+    // exception message.
+    private static final int OPEN = 0;
+    private static final int CLOSED_NORMALLY = -1;
+    private volatile int closeState = OPEN;
+    private static final AtomicIntegerFieldUpdater<EpollChannel> CLOSE_STATE =
+            AtomicIntegerFieldUpdater.newUpdater(EpollChannel.class, "closeState");
     private volatile boolean epollOutArmed;
 
     // Guards the file descriptor against the close/syscall race. Every fd syscall (recv/send/writev)
@@ -162,13 +168,14 @@ final class EpollChannel {
      */
     int readAddress(long base, int pos, int limit, int timeoutMs) throws IOException {
         Timeout watchdog = (timeoutMs > 0 && readTimer != null)
-                ? readTimer.newTimeout(t -> fireReadTimeout(), timeoutMs, TimeUnit.MILLISECONDS)
+                ? readTimer.newTimeout(t -> close(timeoutMs), timeoutMs, TimeUnit.MILLISECONDS)
                 : null;
         try {
             for (;;) {
-                if (closed.get()) {
-                    if (readTimedOut) {
-                        throw new SocketTimeoutException("Read timed out after " + timeoutMs + "ms");
+                int state = closeState;
+                if (state != OPEN) {
+                    if (state > 0) {
+                        throw new SocketTimeoutException("Read timed out after " + state + "ms");
                     }
                     return -1;
                 }
@@ -194,11 +201,6 @@ final class EpollChannel {
         }
     }
 
-    private void fireReadTimeout() {
-        readTimedOut = true;
-        close();
-    }
-
     /**
      * Write all of {@code [base+pos, base+limit)} from an off-heap region (untimed, matching the JDK
      * blocking-channel write path). Parks on EPOLLOUT under back-pressure, arming it exactly once for
@@ -212,7 +214,7 @@ final class EpollChannel {
         boolean armed = false;
         try {
             while (pos < limit) {
-                if (closed.get()) {
+                if (closeState != OPEN) {
                     throw new IOException("channel closed");
                 }
                 int n = guardedSend(base, pos, limit); // >0 bytes, 0 EAGAIN, CLOSED if closed
@@ -250,7 +252,7 @@ final class EpollChannel {
         boolean armed = false;
         try {
             while (remaining > 0) {
-                if (closed.get()) {
+                if (closeState != OPEN) {
                     throw new IOException("channel closed");
                 }
                 int first = firstRemaining(buffers, offset, end);
@@ -318,7 +320,7 @@ final class EpollChannel {
     private int guardedRecv(long base, int pos, int limit) throws IOException {
         fdLock.readLock().lock();
         try {
-            if (closed.get()) {
+            if (closeState != OPEN) {
                 return CLOSED;
             }
             return socket.recvAddress(base, pos, limit);
@@ -330,7 +332,7 @@ final class EpollChannel {
     private int guardedSend(long base, int pos, int limit) throws IOException {
         fdLock.readLock().lock();
         try {
-            if (closed.get()) {
+            if (closeState != OPEN) {
                 return CLOSED;
             }
             return socket.sendAddress(base, pos, limit);
@@ -342,7 +344,7 @@ final class EpollChannel {
     private long guardedWritev(ByteBuffer[] buffers, int offset, int length, long maxBytes) throws IOException {
         fdLock.readLock().lock();
         try {
-            if (closed.get()) {
+            if (closeState != OPEN) {
                 return CLOSED;
             }
             return socket.writev(buffers, offset, length, maxBytes);
@@ -354,7 +356,7 @@ final class EpollChannel {
     private boolean awaitReadable(long deadline) throws InterruptedIOException {
         reader = Thread.currentThread(); // publish waiter (volatile store)
         try {
-            while (!readReady && !closed.get()) {
+            while (!readReady && closeState == OPEN) {
                 checkInterrupted();
                 if (deadline == 0L) {
                     LockSupport.park(this); // re-check after publishing => no lost wakeup
@@ -364,7 +366,7 @@ final class EpollChannel {
                         return false; // timed out
                     }
                     LockSupport.parkNanos(this, remaining);
-                    if (!readReady && !closed.get() && System.nanoTime() >= deadline) {
+                    if (!readReady && closeState == OPEN && System.nanoTime() >= deadline) {
                         return false;
                     }
                 }
@@ -385,7 +387,7 @@ final class EpollChannel {
     private boolean awaitWritable(long deadline) throws InterruptedIOException {
         writer = Thread.currentThread();
         try {
-            while (!writeReady && !closed.get()) {
+            while (!writeReady && closeState == OPEN) {
                 checkInterrupted();
                 if (deadline == 0L) {
                     LockSupport.park(this);
@@ -395,7 +397,7 @@ final class EpollChannel {
                         return false;
                     }
                     LockSupport.parkNanos(this, remaining);
-                    if (!writeReady && !closed.get() && System.nanoTime() >= deadline) {
+                    if (!writeReady && closeState == OPEN && System.nanoTime() >= deadline) {
                         return false;
                     }
                 }
@@ -478,7 +480,7 @@ final class EpollChannel {
     // ---------------------------------------------------------------------
 
     boolean isOpen() {
-        return !closed.get();
+        return closeState == OPEN;
     }
 
     int fd() {
@@ -486,10 +488,22 @@ final class EpollChannel {
     }
 
     void close() {
-        if (!closed.compareAndSet(false, true)) {
+        close(CLOSED_NORMALLY);
+    }
+
+    /**
+     * Close the channel. The first caller decides the reason; later calls do nothing.
+     *
+     * @param reason {@link #CLOSED_NORMALLY}, or the read timeout in milliseconds that expired
+     */
+    private void close(int reason) {
+        if (reason == OPEN) {
+            reason = CLOSED_NORMALLY; // OPEN is not a reason; it would leave the state open and free the fd
+        }
+        if (!CLOSE_STATE.compareAndSet(this, OPEN, reason)) {
             return;
         }
-        // `closed` is now set, so any syscall helper that has not yet taken the read lock will see it and
+        // The channel is now closed, so any syscall helper that has not yet taken the read lock will see it and
         // bail. Wake parked waiters first (this never blocks): a thread parked in awaitReadable/Writable
         // holds no lock, so it can wake, observe `closed`, and release without contending for the fd lock.
         readReady = true;
