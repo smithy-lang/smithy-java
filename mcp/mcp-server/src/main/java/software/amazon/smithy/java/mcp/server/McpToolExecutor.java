@@ -146,10 +146,16 @@ final class McpToolExecutor {
                 call.name(),
                 call.arguments(),
                 call.metadata().forwardedTo(protocol));
+        // Scope callbacks to this outer call when the remote client is shared.
+        var routing = McpSession.routingFor(requestContext, call.metadata().clientCapabilities());
         return target.client()
-                .forwarding(
-                        protocol,
-                        () -> wireCodec.decode(target.client().exchangeForwarded(wireCodec.encode(forwarded))));
+                .withServerRequestRouting(
+                        routing,
+                        () -> target.client()
+                                .forwarding(
+                                        protocol,
+                                        () -> wireCodec.decode(
+                                                target.client().exchangeForwarded(wireCodec.encode(forwarded)))));
     }
 
     private McpOutcome toolFailure(McpCall.CallTool call, RuntimeException exception) {

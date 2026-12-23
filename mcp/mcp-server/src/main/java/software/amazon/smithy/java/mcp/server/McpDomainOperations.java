@@ -58,7 +58,14 @@ final class McpDomainOperations implements McpOperations {
     public McpOutcome initialize(McpCall.Initialize call, McpRequestContext context) {
         observeInitialize(call);
         var protocol = protocols.require(context.protocolVersion());
-        sources.initializeRemoteClients(protocol);
+        // Never advertise capabilities that the outer transport cannot deliver.
+        var outerCapabilities =
+                context.transport().supportsServerNotifications() ? call.capabilities() : Document.of(Map.of());
+        var session = context.attributes().get(McpSession.KEY);
+        if (session != null) {
+            session.recordOuterCapabilities(outerCapabilities);
+        }
+        sources.initializeRemoteClients(protocol, outerCapabilities);
 
         var result = InitializeResult.builder()
                 .protocolVersion(context.protocolVersion().identifier())
@@ -152,6 +159,7 @@ final class McpDomainOperations implements McpOperations {
         var remote = prompt.remoteClient();
         var forwardProtocol = remote == null ? protocol : sources.remoteProtocol(remote, protocol);
         var metadata = remote == null ? call.metadata() : call.metadata().forwardedTo(forwardProtocol);
+        var routing = McpSession.routingFor(context, call.metadata().clientCapabilities());
         return new McpOutcome.Success(
                 call.id(),
                 Document.of(prompt.prompt()
@@ -159,7 +167,8 @@ final class McpDomainOperations implements McpOperations {
                                 arguments,
                                 call.id(),
                                 metadata,
-                                forwardProtocol)));
+                                forwardProtocol,
+                                routing)));
     }
 
     private Capabilities initializeCapabilities(

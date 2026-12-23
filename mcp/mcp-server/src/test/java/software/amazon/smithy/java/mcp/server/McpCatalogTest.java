@@ -192,7 +192,8 @@ class McpCatalogTest {
         try (var catalog = new McpCatalog(Map.of(), List.of(remote))) {
             catalog.bindTransport(ignored -> {}, ignored -> {});
             catalog.initializeRemoteClients(
-                    BuiltInProtocols.protocol(KnownProtocolVersion.V2025_11_25));
+                    BuiltInProtocols.protocol(KnownProtocolVersion.V2025_11_25),
+                    Document.of(Map.of()));
 
             var first = catalog.listTools(null);
             catalog.listTools(first.nextCursor());
@@ -402,6 +403,73 @@ class McpCatalogTest {
     }
 
     @Test
+    void ensureRemoteCatalogLoadedRetriesWithTheLastRecordedOuterCapabilities() {
+        var initializeCount = new AtomicInteger();
+        var initialized = new AtomicBoolean();
+        var capabilitiesOnSuccess = new AtomicReference<Document>();
+        var nanoTime = new AtomicLong();
+        var remote = new TestRemoteClient("transient-then-elicitation-capable") {
+            @Override
+            protected boolean supportsServerRequests() {
+                return true;
+            }
+
+            @Override
+            protected JsonRpcResponse exchange(JsonRpcRequest request) {
+                if (McpHttpBinding.isInitialize(request)) {
+                    if (initializeCount.incrementAndGet() == 1) {
+                        return JsonRpcResponse.builder()
+                                .jsonrpc("2.0")
+                                .id(request.getId())
+                                .error(JsonRpcErrorResponse.builder()
+                                        .code(-32000)
+                                        .message("temporarily unavailable")
+                                        .build())
+                                .build();
+                    }
+                    capabilitiesOnSuccess.set(request.getParams().getMember("capabilities"));
+                    initialized.set(true);
+                    return JsonRpcResponse.builder()
+                            .jsonrpc("2.0")
+                            .id(request.getId())
+                            .result(Document.of(Map.of(
+                                    "protocolVersion",
+                                    Document.of(KnownProtocolVersion.V2025_11_25.identifier()))))
+                            .build();
+                }
+                return super.exchange(request);
+            }
+
+            @Override
+            public McpPage<ToolInfo> listTools() {
+                if (!initialized.get()) {
+                    throw new McpRemoteException("not initialized");
+                }
+                return McpPage.last(List.of(tool("RecoveredTool")));
+            }
+        };
+        var protocol = BuiltInProtocols.protocol(KnownProtocolVersion.V2025_11_25);
+
+        try (var catalog = catalogWithClock(remote, nanoTime)) {
+            catalog.bindTransport(ignored -> {}, ignored -> {});
+            catalog.initializeRemoteClients(
+                    protocol,
+                    Document.of(Map.of("elicitation", Document.of(Map.of()))));
+            assertEquals(1, initializeCount.get());
+            assertNull(catalog.tool("RecoveredTool"));
+
+            nanoTime.set(SECONDS.toNanos(31));
+            catalog.ensureRemoteCatalogLoaded(protocol);
+
+            assertEquals(2, initializeCount.get());
+            assertNotNull(catalog.tool("RecoveredTool"));
+            assertEquals(
+                    Document.of(Map.of()),
+                    capabilitiesOnSuccess.get().getMember("elicitation"));
+        }
+    }
+
+    @Test
     void concurrentProtocolLoadsInitializeARemoteOnlyOnce() throws Exception {
         var initializeCount = new AtomicInteger();
         var secondInitialize = new CountDownLatch(1);
@@ -600,7 +668,8 @@ class McpCatalogTest {
             catalog.bindTransport(ignored -> first.incrementAndGet(), ignored -> {});
             catalog.bindTransport(ignored -> second.incrementAndGet(), ignored -> {});
             catalog.initializeRemoteClients(
-                    BuiltInProtocols.protocol(KnownProtocolVersion.V2025_11_25));
+                    BuiltInProtocols.protocol(KnownProtocolVersion.V2025_11_25),
+                    Document.of(Map.of()));
 
             remote.sendNotification(JsonRpcRequest.builder()
                     .jsonrpc("2.0")

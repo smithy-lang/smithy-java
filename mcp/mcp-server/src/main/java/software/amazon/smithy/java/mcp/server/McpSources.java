@@ -7,6 +7,7 @@ package software.amazon.smithy.java.mcp.server;
 
 import java.util.Map;
 import java.util.function.Consumer;
+import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.mcp.model.JsonRpcRequest;
 import software.amazon.smithy.java.mcp.model.JsonRpcResponse;
 import software.amazon.smithy.java.server.Service;
@@ -34,7 +35,8 @@ interface McpSources extends AutoCloseable {
             Consumer<JsonRpcResponse> responseWriter
     );
 
-    void initializeRemoteClients(McpProtocol protocol);
+    /** Initializes remotes with capabilities only when their transport can relay server requests. */
+    void initializeRemoteClients(McpProtocol protocol, Document outerCapabilities);
 
     default void ensureRemoteCatalogLoaded() {
         ensureRemoteCatalogLoaded(BuiltInProtocols.protocol(ProtocolVersion.defaultVersion()));
