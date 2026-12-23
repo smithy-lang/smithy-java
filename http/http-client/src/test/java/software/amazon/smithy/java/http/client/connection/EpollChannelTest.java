@@ -1,0 +1,490 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package software.amazon.smithy.java.http.client.connection;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import io.netty.channel.unix.Buffer;
+import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timer;
+import io.netty.util.TimerTask;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.ref.Reference;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+
+/**
+ * Exercises {@link EpollChannel} against a loopback peer, from platform and virtual threads. Linux only,
+ * since the native epoll transport is.
+ */
+@EnabledOnOs(OS.LINUX)
+@Timeout(value = 60, unit = TimeUnit.SECONDS)
+class EpollChannelTest {
+
+    private static final EpollChannel.SocketOptions OPTIONS = new EpollChannel.SocketOptions(null, null, true);
+    private static final byte[] HELLO = "hello".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] WORLD = "world".getBytes(StandardCharsets.US_ASCII);
+
+    private ServerSocket server;
+    private ExecutorService serverPool;
+    private HashedWheelTimer timer;
+    private final List<EpollChannel> channels = new ArrayList<>();
+
+    @BeforeAll
+    static void requireEpoll() {
+        String why = "native epoll transport unavailable: " + EpollRuntime.unavailabilityCause();
+        if (System.getenv("CI") != null) {
+            // CI runs on Linux hosts where the native transport must load. Fail there instead of skipping,
+            // so a broken native setup cannot hide the whole suite.
+            assertTrue(EpollRuntime.isAvailable(), why);
+        }
+        // Elsewhere (musl, an unsupported architecture, -Dio.netty.transport.noNative=true) the client falls
+        // back to NIO on purpose, so skip.
+        assumeTrue(EpollRuntime.isAvailable(), why);
+    }
+
+    @BeforeEach
+    void setUp() throws IOException {
+        server = new ServerSocket(0, 64, InetAddress.getLoopbackAddress());
+        serverPool = Executors.newCachedThreadPool();
+        timer = new HashedWheelTimer(1, TimeUnit.MILLISECONDS);
+    }
+
+    @AfterEach
+    void tearDown() throws IOException {
+        synchronized (channels) {
+            channels.forEach(EpollChannel::close);
+        }
+        server.close();
+        serverPool.shutdownNow();
+        timer.stop();
+    }
+
+    // ---------------------------------------------------------------------
+    // Round trips and end of stream
+    // ---------------------------------------------------------------------
+
+    @Test
+    void platformThreadRoundTrip() throws Exception {
+        assertFalse(Thread.currentThread().isVirtual());
+        Future<?> peer = serve(socket -> {
+            assertArrayEquals(HELLO, readExactly(socket.getInputStream(), HELLO.length));
+            Thread.sleep(150); // force the client past EAGAIN and into a wait
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            return null;
+        });
+        EpollChannel ch = connect(timer);
+        write(ch, HELLO);
+        assertArrayEquals(WORLD, read(ch, WORLD.length, 5_000));
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void virtualThreadRoundTrip() throws Exception {
+        Future<?> peer = serve(socket -> {
+            readExactly(socket.getInputStream(), HELLO.length);
+            Thread.sleep(150);
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            return null;
+        });
+        byte[] reply = onVirtualThread(() -> {
+            assertTrue(Thread.currentThread().isVirtual());
+            EpollChannel ch = connect(timer);
+            write(ch, HELLO);
+            return read(ch, WORLD.length, 5_000);
+        });
+        assertArrayEquals(WORLD, reply);
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void peerCloseReadsAsEof() throws Exception {
+        Future<?> peer = serve(socket -> {
+            readExactly(socket.getInputStream(), HELLO.length);
+            socket.close();
+            return null;
+        });
+        EpollChannel ch = connect(timer);
+        write(ch, HELLO);
+        assertEquals(-1, read1(ch, 5_000));
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void aPeerResetEndsABlockedReadOnBothKindsOfThread() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            Future<?> peer = serve(socket -> {
+                readExactly(socket.getInputStream(), HELLO.length);
+                Thread.sleep(100);
+                socket.setSoLinger(true, 0); // close with RST instead of FIN
+                return null;
+            });
+            EpollChannel ch = connect(timer);
+            Callable<Integer> body = () -> {
+                write(ch, HELLO);
+                try {
+                    return read1(ch, 5_000);
+                } catch (SocketTimeoutException e) {
+                    throw e;
+                } catch (IOException reset) {
+                    return -1; // ECONNRESET is as good as EOF here; what matters is that the read ends
+                }
+            };
+            assertEquals(-1, virtual ? onVirtualThread(body) : body.call());
+            peer.get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void connectToAClosedPortFails() throws IOException {
+        int port;
+        try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            port = probe.getLocalPort();
+        }
+        var remote = new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
+        assertThrows(IOException.class,
+                () -> EpollChannel.connect(EpollRuntime.shared(), remote, 2_000, OPTIONS, timer));
+    }
+
+    @Test
+    void writeBackPressureBlocksUntilThePeerDrains() throws Exception {
+        int total = 32 * 1024 * 1024; // comfortably larger than loopback socket buffers
+        AtomicLong drained = new AtomicLong();
+        Future<?> peer = serve(socket -> {
+            Thread.sleep(300); // let the client fill the socket buffers and hit EAGAIN
+            InputStream in = socket.getInputStream();
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while (drained.get() < total && (n = in.read(buf)) >= 0) {
+                drained.addAndGet(n);
+            }
+            return null;
+        });
+        EpollChannel ch = connect(timer);
+        int half = total / 2;
+        ByteBuffer first = ByteBuffer.allocateDirect(half);
+        try {
+            ch.writeAddress(Buffer.memoryAddress(first), 0, half);
+        } finally {
+            Reference.reachabilityFence(first); // the raw address must not outlive its buffer
+        }
+        ByteBuffer[] rest = {ByteBuffer.allocateDirect(half / 2), ByteBuffer.allocateDirect(half - half / 2)};
+        assertEquals(half, ch.writev(rest, 0, rest.length));
+        peer.get(30, TimeUnit.SECONDS);
+        assertEquals(total, drained.get());
+    }
+
+    // ---------------------------------------------------------------------
+    // Close
+    // ---------------------------------------------------------------------
+
+    @Test
+    void closeWakesABlockedReaderOnBothKindsOfThread() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            serve(socket -> {
+                Thread.sleep(5_000); // holds the connection open, never writes
+                return null;
+            });
+            EpollChannel ch = connect(null); // no timer, untimed read
+            CompletableFuture<Integer> result = startRead1(ch, 0, virtual);
+            Thread.sleep(200); // let the reader block
+            ch.close();
+            assertEquals(-1, result.get(5, TimeUnit.SECONDS), "a closed channel reads as EOF");
+        }
+    }
+
+    @Test
+    void aWatchdogThatLosesToAnOrdinaryCloseDoesNotRelabelIt() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            ManualTimer manual = new ManualTimer();
+            serve(socket -> {
+                Thread.sleep(5_000); // silent peer
+                return null;
+            });
+            EpollChannel ch = connect(manual);
+            CompletableFuture<Integer> result = startRead1(ch, 400, virtual);
+            manual.awaitTask(); // the read has armed its watchdog
+            ch.close();
+            assertEquals(-1, result.get(5, TimeUnit.SECONDS), "the close came first, so the read sees EOF");
+            manual.runLastTask(); // the watchdog fires after it has lost
+            assertEquals(-1, read1(ch, 400), "the losing watchdog must not turn the close into a timeout");
+        }
+    }
+
+    @Test
+    void anOrdinaryCloseBeforeTheDeadlineReadsAsEofAndStaysEof() throws Exception {
+        for (boolean virtual : new boolean[] {false, true}) {
+            serve(socket -> {
+                Thread.sleep(5_000);
+                return null;
+            });
+            EpollChannel ch = connect(timer);
+            CompletableFuture<Integer> result = startRead1(ch, 400, virtual);
+            Thread.sleep(100);
+            ch.close();
+            assertEquals(-1, result.get(5, TimeUnit.SECONDS), "the close came first, so the read sees EOF");
+            Thread.sleep(500); // past the first read's deadline
+            assertEquals(-1, read1(ch, 400), "a later read must not report the stale deadline as a timeout");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Read deadline
+    // ---------------------------------------------------------------------
+
+    @Test
+    void aTimedReadTimesOutWithTheWheelTimer() throws Exception {
+        assertReadTimesOut(timer, false);
+        assertReadTimesOut(timer, true);
+    }
+
+    private void assertReadTimesOut(Timer readTimer, boolean virtual) throws Exception {
+        Future<?> peer = serve(socket -> {
+            readExactly(socket.getInputStream(), HELLO.length);
+            Thread.sleep(3_000); // never answers within the client's deadline
+            return null;
+        });
+        EpollChannel ch = connect(readTimer);
+        Callable<Throwable> body = () -> {
+            write(ch, HELLO);
+            try {
+                read(ch, 1, 200);
+                return null;
+            } catch (Throwable t) {
+                return t;
+            }
+        };
+        long start = System.nanoTime();
+        Throwable thrown = virtual ? onVirtualThread(body) : body.call();
+        long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+        assertTrue(thrown instanceof SocketTimeoutException, "expected SocketTimeoutException, got " + thrown);
+        // The upper bound only has to tell a timeout from the peer closing at 3 s.
+        assertTrue(elapsedMs >= 150 && elapsedMs < 2_500, "200 ms deadline took " + elapsedMs + " ms");
+        assertFalse(ch.isOpen(), "a timed-out read leaves the channel closed");
+        peer.cancel(true);
+    }
+
+    // ---------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------
+
+    private EpollChannel connect(Timer readTimer) throws IOException {
+        var remote = (InetSocketAddress) server.getLocalSocketAddress();
+        EpollChannel ch = EpollChannel.connect(EpollRuntime.shared(), remote, 5_000, OPTIONS, readTimer);
+        synchronized (channels) {
+            channels.add(ch);
+        }
+        return ch;
+    }
+
+    /** Accept one connection and run {@code handler} on it in the server pool. */
+    private Future<?> serve(PeerHandler handler) {
+        return serverPool.submit(() -> {
+            try (Socket socket = server.accept()) {
+                socket.setTcpNoDelay(true);
+                return handler.handle(socket);
+            }
+        });
+    }
+
+    /**
+     * A timer that never fires on its own: the test runs the captured task when it chooses to. Its timeouts
+     * behave like those of a wheel timer whose worker has already picked them up: cancel() fails.
+     */
+    private static final class ManualTimer implements Timer {
+        private final AtomicReference<io.netty.util.Timeout> last = new AtomicReference<>();
+        /** Run the task from inside cancel(), the way a worker that fires at that instant does. */
+        volatile boolean fireOnCancel;
+
+        @Override
+        public io.netty.util.Timeout newTimeout(TimerTask task, long delay, TimeUnit unit) {
+            io.netty.util.Timeout timeout = new io.netty.util.Timeout() {
+                @Override
+                public Timer timer() {
+                    return ManualTimer.this;
+                }
+
+                @Override
+                public TimerTask task() {
+                    return task;
+                }
+
+                @Override
+                public boolean isExpired() {
+                    return true;
+                }
+
+                @Override
+                public boolean isCancelled() {
+                    return false;
+                }
+
+                @Override
+                public boolean cancel() {
+                    if (fireOnCancel) {
+                        try {
+                            task.run(this);
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return false; // too late to cancel
+                }
+            };
+            last.set(timeout);
+            return timeout;
+        }
+
+        @Override
+        public Set<io.netty.util.Timeout> stop() {
+            return Set.of();
+        }
+
+        /** Wait until a read has armed a watchdog. */
+        void awaitTask() throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (last.get() == null) {
+                assertTrue(System.nanoTime() < deadline, "no read armed a watchdog");
+                Thread.sleep(2);
+            }
+        }
+
+        void runLastTask() throws Exception {
+            io.netty.util.Timeout timeout = last.get();
+            assertTrue(timeout != null, "no read armed a watchdog");
+            timeout.task().run(timeout);
+        }
+    }
+
+    private interface PeerHandler {
+        Object handle(Socket socket) throws Exception;
+    }
+
+    private static byte[] readExactly(InputStream in, int n) throws IOException {
+        byte[] out = in.readNBytes(n);
+        if (out.length < n) {
+            throw new EOFException("peer closed after " + out.length + " of " + n + " bytes");
+        }
+        return out;
+    }
+
+    // The helpers below pass a raw address into a call that can block. The fence keeps the direct buffer
+    // reachable until the call returns, so a GC cannot free the memory underneath the native read or write.
+
+    private static void write(EpollChannel ch, byte[] bytes) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocateDirect(bytes.length);
+        buf.put(bytes);
+        try {
+            ch.writeAddress(Buffer.memoryAddress(buf), 0, bytes.length);
+        } finally {
+            Reference.reachabilityFence(buf);
+        }
+    }
+
+    private static byte[] read(EpollChannel ch, int n, int timeoutMs) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocateDirect(n);
+        try {
+            long base = Buffer.memoryAddress(buf);
+            int pos = 0;
+            while (pos < n) {
+                int r = ch.readAddress(base, pos, n, timeoutMs);
+                if (r < 0) {
+                    throw new EOFException("EOF after " + pos + " of " + n + " bytes");
+                }
+                pos += r;
+            }
+            byte[] out = new byte[n];
+            buf.get(0, out);
+            return out;
+        } finally {
+            Reference.reachabilityFence(buf);
+        }
+    }
+
+    /** Reads at most one byte; returns -1 on EOF/close. */
+    private static int read1(EpollChannel ch, int timeoutMs) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocateDirect(1);
+        try {
+            return ch.readAddress(Buffer.memoryAddress(buf), 0, 1, timeoutMs);
+        } finally {
+            Reference.reachabilityFence(buf);
+        }
+    }
+
+    /** Start {@link #read1} on a new platform or virtual thread. */
+    private static CompletableFuture<Integer> startRead1(EpollChannel ch, int timeoutMs, boolean virtual) {
+        CompletableFuture<Integer> result = new CompletableFuture<>();
+        Runnable body = () -> {
+            try {
+                result.complete(read1(ch, timeoutMs));
+            } catch (Throwable t) {
+                result.completeExceptionally(t);
+            }
+        };
+        if (virtual) {
+            Thread.ofVirtual().name("epoll-test-reader").start(body);
+        } else {
+            Thread.ofPlatform().name("epoll-test-reader").daemon().start(body);
+        }
+        return result;
+    }
+
+    private static <T> T onVirtualThread(Callable<T> body) throws Exception {
+        CompletableFuture<T> result = new CompletableFuture<>();
+        Thread.ofVirtual().name("epoll-test-vt").start(() -> {
+            try {
+                result.complete(body.call());
+            } catch (Throwable t) {
+                result.completeExceptionally(t);
+            }
+        });
+        try {
+            return result.get(20, TimeUnit.SECONDS);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Exception cause) {
+                throw cause;
+            }
+            throw e;
+        } catch (TimeoutException e) {
+            throw new AssertionError("virtual-thread body did not finish in time", e);
+        }
+    }
+}
