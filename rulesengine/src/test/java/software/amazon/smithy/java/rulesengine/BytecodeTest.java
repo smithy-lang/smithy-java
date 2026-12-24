@@ -11,7 +11,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class BytecodeTest {
@@ -88,13 +87,13 @@ class BytecodeTest {
                 new int[0],
                 0);
 
-        Map<String, Integer> inputMap = bytecode.getInputRegisterMap();
+        NameIndex inputMap = bytecode.getInputRegisterMap();
 
         assertEquals(2, inputMap.size());
         assertEquals(0, inputMap.get("input1"));
         assertEquals(2, inputMap.get("input2"));
-        assertNull(inputMap.get("temp1"));
-        assertNull(inputMap.get("temp2"));
+        assertEquals(-1, inputMap.get("temp1"));
+        assertEquals(-1, inputMap.get("temp2"));
     }
 
     @Test

@@ -14,15 +14,14 @@ import java.util.Objects;
 import software.amazon.smithy.java.codecs.commons.CompactStringAccess;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.io.uri.SmithyUriTemplate;
-import software.amazon.smithy.java.io.uri.URLEncoding;
 import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.Split;
 
 /**
  * A condition or result compiled out of the stack bytecode into a tree of immutable nodes.
  *
  * <p>This is how a rules program is evaluated. The bytecode is the serialization format — what
- * {@link BytecodeWriter} emits and {@link BytecodeReader} parses — and {@link NodeCompiler} decodes it
- * into these trees on first use.
+ * {@link BytecodeWriter} emits and {@link BytecodeReader} parses. Both bytecode ({@link BytecodeDecoder}) and the {@code endpointBdd} trait
+ * ({@link ExprCompiler}) produce {@link Expr}, which {@link ExprLowering} turns into these trees on first use.
  *
  * <p>It used to be executed directly by a stack interpreter, which paid a mispredicted indirect branch
  * for every instruction because all ~55 opcodes shared one {@code tableswitch} dispatch site. A typical
@@ -31,11 +30,11 @@ import software.amazon.smithy.rulesengine.language.syntax.expressions.functions.
  * decoded into final fields and carry no operand stack except where a node genuinely needs scratch space,
  * which measured 1.24x to 1.59x faster end to end.
  *
- * <p>Nodes are shared across every {@link BytecodeEvaluator} built from the same {@code Bytecode}, and
+ * <p>Nodes are shared across every {@link RulesEvaluator} built from the same {@code Bytecode}, and
  * therefore across threads, so they must stay immutable — {@link Bytecode} relies on every field of
  * every node being final to publish lazily compiled trees by a plain array write, with no
  * synchronization. Anything per-resolution (registers, context, the URI hot-slot cache, scratch buffers)
- * is reached through the {@link BytecodeEvaluator} passed to {@link #eval}.
+ * is reached through the {@link RulesEvaluator} passed to {@link #eval}.
  *
  * <p>That is why the hierarchy is sealed: it confines the set of node types to this file, so the
  * all-fields-final invariant the publication relies on can be checked by reading one compilation unit. A
@@ -50,7 +49,7 @@ abstract sealed class CompiledNode {
      * @param ev evaluator holding the per-resolution state.
      * @return the value, which may be null.
      */
-    abstract Object eval(BytecodeEvaluator ev);
+    abstract Object eval(RulesEvaluator ev);
 
     /**
      * Evaluates this node as a condition: anything but null or {@link Boolean#FALSE} is true.
@@ -60,7 +59,7 @@ abstract sealed class CompiledNode {
      * @param ev evaluator holding the per-resolution state.
      * @return true if the value is neither null nor {@link Boolean#FALSE}.
      */
-    boolean test(BytecodeEvaluator ev) {
+    boolean test(RulesEvaluator ev) {
         Object v = eval(ev);
         return v != null && v != Boolean.FALSE;
     }
@@ -68,7 +67,7 @@ abstract sealed class CompiledNode {
     /** Base for nodes that are naturally boolean, so {@link #test} avoids boxing. */
     private abstract static sealed class BoolNode extends CompiledNode {
         @Override
-        final Object eval(BytecodeEvaluator ev) {
+        final Object eval(RulesEvaluator ev) {
             return test(ev) ? Boolean.TRUE : Boolean.FALSE;
         }
     }
@@ -85,7 +84,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return value;
         }
 
@@ -102,7 +101,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return ev.registers[index];
         }
     }
@@ -115,7 +114,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return ev.registers[index] != null;
         }
     }
@@ -128,7 +127,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return ev.registers[index] == null;
         }
     }
@@ -141,7 +140,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return ev.registers[index] == Boolean.TRUE;
         }
     }
@@ -154,7 +153,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return ev.registers[index] == Boolean.FALSE;
         }
     }
@@ -174,14 +173,14 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             Object v = value.eval(ev);
             ev.registers[index] = v;
             return v;
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             Object v = value.eval(ev);
             ev.registers[index] = v;
             return v != null && v != Boolean.FALSE;
@@ -202,7 +201,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return EndpointUtils.getProperty(target.eval(ev), name);
         }
     }
@@ -218,7 +217,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return EndpointUtils.getProperty(ev.registers[index], name);
         }
     }
@@ -233,7 +232,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return EndpointUtils.getIndex(target.eval(ev), index);
         }
     }
@@ -248,7 +247,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return EndpointUtils.getNegativeIndex(target.eval(ev), index);
         }
     }
@@ -271,7 +270,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return EndpointUtils.getSubstring((String) target.eval(ev), start, end, reverse);
         }
     }
@@ -297,7 +296,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return EndpointUtils.substringEquals((String) ev.registers[index], start, end, reverse, expected);
         }
     }
@@ -323,7 +322,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return EndpointUtils.substringIsEmpty((String) ev.registers[index], start, end, reverse);
         }
     }
@@ -338,7 +337,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             var a = (String) left.eval(ev);
             return a != null && a.equals(right.eval(ev));
         }
@@ -355,7 +354,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             var a = (String) left.eval(ev);
             return a != null && a.equals(expected);
         }
@@ -371,7 +370,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             var a = (String) ev.registers[index];
             return a != null && a.equals(expected);
         }
@@ -385,8 +384,8 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
-            return URLEncoding.encodeUnreserved((String) target.eval(ev), false);
+        Object eval(RulesEvaluator ev) {
+            return EndpointUtils.uriEncode((String) target.eval(ev));
         }
     }
 
@@ -402,7 +401,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             var s = (String) value.eval(ev);
             var d = (String) delimiter.eval(ev);
             return Split.split(s, d, ((Number) limit.eval(ev)).intValue());
@@ -421,7 +420,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return EndpointUtils.splitGet((String) ev.registers[index], delimiter, element);
         }
     }
@@ -452,7 +451,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             Object[] stack = ev.stack;
             int base = ev.stackPosition;
             int total = literalLength;
@@ -494,7 +493,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return target.eval(ev) == Boolean.TRUE;
         }
     }
@@ -507,7 +506,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return target.eval(ev) != null;
         }
     }
@@ -520,7 +519,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return target.eval(ev) == Boolean.FALSE;
         }
     }
@@ -535,7 +534,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return Objects.equals(left.eval(ev), right.eval(ev));
         }
     }
@@ -550,7 +549,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             var a = (Boolean) left.eval(ev);
             return a != null && a.equals(right.eval(ev));
         }
@@ -566,7 +565,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             var label = (String) target.eval(ev);
             return EndpointUtils.isValidHostLabel(label, (Boolean) allowDots.eval(ev));
         }
@@ -583,7 +582,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        boolean test(BytecodeEvaluator ev) {
+        boolean test(RulesEvaluator ev) {
             return EndpointUtils.isValidHostLabel((String) target.eval(ev), allowDots);
         }
     }
@@ -596,7 +595,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             var s = (String) target.eval(ev);
             return s == null ? null : ev.uriFactory.createUri(s);
         }
@@ -611,7 +610,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             for (int i = 0; i < options.length - 1; i++) {
                 Object v = options[i].eval(ev);
                 if (v != null) {
@@ -635,7 +634,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return condition.eval(ev) == Boolean.TRUE ? whenTrue.eval(ev) : whenFalse.eval(ev);
         }
     }
@@ -653,7 +652,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             Object v = ev.registers[index];
             return v != null && v != Boolean.FALSE ? whenTrue : whenFalse;
         }
@@ -671,7 +670,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return fn.apply0();
         }
     }
@@ -686,7 +685,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return fn.apply1(arg1.eval(ev));
         }
     }
@@ -703,7 +702,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return fn.apply2(arg1.eval(ev), arg2.eval(ev));
         }
     }
@@ -722,7 +721,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return fn.apply(arg1.eval(ev), arg2.eval(ev), arg3.eval(ev));
         }
     }
@@ -737,7 +736,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             var values = new Object[args.length];
             for (int i = 0; i < args.length; i++) {
                 values[i] = args[i].eval(ev);
@@ -765,7 +764,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return List.of(element0.eval(ev));
         }
 
@@ -785,7 +784,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return List.of(element0.eval(ev), element1.eval(ev));
         }
 
@@ -811,7 +810,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             var values = new Object[elements.length];
             for (int i = 0; i < elements.length; i++) {
                 values[i] = elements[i].eval(ev);
@@ -842,7 +841,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return Map.of(key0, value0.eval(ev));
         }
 
@@ -870,7 +869,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             return Map.of(key0, value0.eval(ev), key1, value1.eval(ev));
         }
 
@@ -910,7 +909,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             Map<String, Object> map = new HashMap<>(keys.length + 1, 1.0f);
             for (int i = 0; i < keys.length; i++) {
                 map.put(keys[i], values[i].eval(ev));
@@ -941,7 +940,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             Object[] data = new Object[keys.length * 2];
             for (int i = 0; i < values.length; i++) {
                 data[i * 2] = values[i].eval(ev);
@@ -979,9 +978,11 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
-            var h = EndpointUtils.lowercaseHost((String) host.eval(ev));
-            var p = (String) path.eval(ev);
+        Object eval(RulesEvaluator ev) {
+            return buildUri(ev, scheme, EndpointUtils.lowercaseHost((String) host.eval(ev)), (String) path.eval(ev));
+        }
+
+        private static SmithyUri buildUri(RulesEvaluator ev, String scheme, String h, String p) {
             if (h != null && p != null && h.equals(ev.cachedUriHost) && p.equals(ev.cachedUriPath)) {
                 return ev.cachedUri;
             }
@@ -1015,7 +1016,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             // Values are staged on the operand stack rather than in a fresh array, the same way
             // Template stages its parts: nodes are shared across threads so they hold no scratch.
             Object[] stack = ev.stack;
@@ -1031,8 +1032,48 @@ abstract sealed class CompiledNode {
             }
 
             ev.stackPosition = base;
+            return expand(ev, this, template, base, values.length);
+        }
 
-            boolean sameNode = ev.templateUriNode == this;
+        /**
+         * The evaluation once the values are staged on the evaluator's stack at {@code base}.
+         * {@code key} identifies the call site for the hot slot.
+         */
+        // Host values are almost always labels and DNS suffixes. Checking those a word at a time lets the
+        // template skip checking them character by character; anything else gets the template's own checks
+        // and error messages.
+        //
+        // The region and DNS suffix are usually the same string instances from one resolution to the next, so
+        // each evaluator remembers the last value that passed at each position and skips rechecking it.
+        private static boolean hostValuesChecked(RulesEvaluator ev, Object[] stack, int base, int hostCount) {
+            Object[] checked = ev.checkedHostValues;
+            for (int i = 0; i < hostCount; i++) {
+                Object value = stack[base + i];
+                if (i < checked.length && checked[i] == value && value != null) {
+                    continue;
+                }
+                if (!(value instanceof String s) || !AsciiBytes.isLowerHostText(s)) {
+                    return false;
+                }
+                if (i < checked.length) {
+                    checked[i] = value;
+                }
+            }
+            return true;
+        }
+
+        private static boolean pathValuesUnreserved(Object[] stack, int from, int pathCount) {
+            for (int i = 0; i < pathCount; i++) {
+                if (!(stack[from + i] instanceof String s) || !AsciiBytes.isUnreservedText(s)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static SmithyUri expand(RulesEvaluator ev, Object key, SmithyUriTemplate template, int base, int count) {
+            Object[] stack = ev.stack;
+            boolean sameNode = ev.templateUriNode == key;
             if (sameNode
                     && ev.templateUriCacheSkip == 0
                     && sameValues(stack, base, ev.templateUriValues)) {
@@ -1040,7 +1081,15 @@ abstract sealed class CompiledNode {
                 return ev.templateUri;
             }
 
-            SmithyUri uri = template.expandInternal(stack, base, ev.templateUriBufferProvider);
+            int hostCount = template.hostPlaceholderCount();
+            SmithyUri uri;
+            if (!hostValuesChecked(ev, stack, base, hostCount)) {
+                uri = template.expandInternal(stack, base, ev.templateUriBufferProvider);
+            } else if (template.isJoinable() && pathValuesUnreserved(stack, base + hostCount, count - hostCount)) {
+                uri = template.expandInternalChecked(stack, base);
+            } else {
+                uri = template.expandInternalWithCheckedHost(stack, base, ev.templateUriBufferProvider);
+            }
             if (sameNode && ev.templateUriCacheSkip > 0) {
                 ev.templateUriCacheSkip--;
                 return uri;
@@ -1056,15 +1105,15 @@ abstract sealed class CompiledNode {
                 ev.templateUriCacheSkip = 0;
             }
 
-            if (ev.templateUriValues == null || ev.templateUriValues.length != values.length) {
-                ev.templateUriValues = new String[values.length];
+            if (ev.templateUriValues == null || ev.templateUriValues.length != count) {
+                ev.templateUriValues = new String[count];
             }
 
-            for (int i = 0; i < values.length; i++) {
+            for (int i = 0; i < count; i++) {
                 ev.templateUriValues[i] = (String) stack[base + i];
             }
 
-            ev.templateUriNode = this;
+            ev.templateUriNode = key;
             ev.templateUri = uri;
             return uri;
         }
@@ -1108,7 +1157,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             Object urlValue = url.eval(ev);
             SmithyUri uri = urlValue instanceof SmithyUri su
                     ? su
@@ -1149,7 +1198,7 @@ abstract sealed class CompiledNode {
         }
 
         @Override
-        Object eval(BytecodeEvaluator ev) {
+        Object eval(RulesEvaluator ev) {
             throw new RulesEvaluationError((String) message.eval(ev), position);
         }
     }
@@ -1243,7 +1292,7 @@ abstract sealed class CompiledNode {
      * <p>The fold only applies when it is exactly equivalent. {@code substringEquals} compares only as
      * many characters of the expected string as the range covers, and unlike {@code getSubstring} it does
      * not reject a non-ASCII range, so the expected value has to be ASCII, non-empty, and exactly as long
-     * as the range. {@code NodeCompilerTest} pins each of those three cases.
+     * as the range. {@code CompiledNodeTest} pins each of those three cases.
      *
      * @param left left operand.
      * @param right right operand.

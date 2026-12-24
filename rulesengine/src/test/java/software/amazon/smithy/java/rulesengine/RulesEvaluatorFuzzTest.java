@@ -10,12 +10,12 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Fuzz tests for {@link BytecodeEvaluator} — evaluating bytecode with random instruction streams.
+ * Fuzz tests for {@link RulesEvaluator} — evaluating bytecode with random instruction streams.
  *
  * <p>Constructs minimal valid Bytecode objects with fuzz-derived instruction bytes,
  * then runs the evaluator to check for crash safety.
  */
-class BytecodeEvaluatorFuzzTest {
+class RulesEvaluatorFuzzTest {
 
     private static final int MAX_FUZZ_INPUT = 512;
 
@@ -40,7 +40,7 @@ class BytecodeEvaluatorFuzzTest {
                 2 // root = node 0
         );
 
-        BytecodeEvaluator evaluator = new BytecodeEvaluator(bytecode,
+        RulesEvaluator evaluator = new RulesEvaluator(bytecode,
                 new RulesExtension[0],
                 RegisterFiller.of(bytecode, Map.of()));
         evaluator.prepareRegisters(null);
@@ -70,7 +70,7 @@ class BytecodeEvaluatorFuzzTest {
                 new int[] {-1, 100_000_000, -1}, // Terminal -> result 0
                 100_000_000);
 
-        BytecodeEvaluator evaluator = new BytecodeEvaluator(bytecode,
+        RulesEvaluator evaluator = new RulesEvaluator(bytecode,
                 new RulesExtension[0],
                 RegisterFiller.of(bytecode, Map.of()));
         evaluator.prepareRegisters(null);

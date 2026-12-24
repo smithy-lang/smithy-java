@@ -5,6 +5,8 @@
 
 package software.amazon.smithy.java.aws.client.rulesengine;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -67,6 +69,8 @@ public class S3EndpointBenchmark {
         private static final Path CACHE_DIR = Path.of(System.getProperty("java.io.tmpdir"));
 
         static final Map<String, EndpointResolver> RESOLVERS = new ConcurrentHashMap<>();
+        static final Map<String, byte[]> BYTES = new ConcurrentHashMap<>();
+
         static final DynamicClient CLIENT;
         static final ApiOperation<?, ?> GET_OBJECT;
         private static ServiceShape SERVICE;
@@ -119,17 +123,52 @@ public class S3EndpointBenchmark {
             GET_OBJECT = CLIENT.getOperation("GetObject");
         }
 
-        static EndpointResolver getResolver(String treeMode) {
-            return RESOLVERS.computeIfAbsent(treeMode, mode -> {
-                var transforms = TRANSFORM_COMBOS.get(mode);
-                var bytecode = compileBytecode(SERVICE, ENGINE, mode, transforms);
+        /**
+         * Loads the S3 rules as precompiled bytecode, the way generated clients do. The bytecode is compiled
+         * once and cached in a temp file, so a fresh JVM only times loading it.
+         */
+        static void prepareBytecode(String treeMode, String engine) {
+            if (!"bytecode-load".equals(engine)) {
+                return;
+            }
+            var trait = TRAITS.computeIfAbsent(treeMode,
+                    mode -> buildTrait(SERVICE, mode, TRANSFORM_COMBOS.get(mode)));
+            BYTES.computeIfAbsent(treeMode, m -> {
+                var file = CACHE_DIR.resolve("s3-precompiled-" + m + ".rbc");
+                try {
+                    if (!Files.exists(file)) {
+                        Files.write(file, ENGINE.compile(trait).getBytecode());
+                    }
+                    return Files.readAllBytes(file);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        }
+
+        static EndpointResolver getResolver(String treeMode, String engine) {
+            return RESOLVERS.computeIfAbsent(treeMode + "/" + engine, key -> {
+                var trait = TRAITS.computeIfAbsent(treeMode,
+                        mode -> buildTrait(SERVICE, mode, TRANSFORM_COMBOS.get(mode)));
+                if ("trait".equals(engine)) {
+                    return ENGINE.createResolver(trait);
+                } else if ("bytecode-load".equals(engine)) {
+                    prepareBytecode(treeMode, engine);
+                    return new BytecodeEndpointResolver(ENGINE.load(BYTES.get(treeMode)), EXTENSIONS, BUILTINS);
+                }
+                var bytecode = ENGINE.compile(trait);
+                System.out.println("[bytecode] " + treeMode
+                        + ": " + bytecode.getBytecode().length + " bytes"
+                        + ", " + bytecode.getConditionCount() + " conditions"
+                        + ", " + bytecode.getResultCount() + " results");
                 return new BytecodeEndpointResolver(bytecode, EXTENSIONS, BUILTINS);
             });
         }
 
-        private static Bytecode compileBytecode(
+        static final Map<String, EndpointBddTrait> TRAITS = new ConcurrentHashMap<>();
+
+        static EndpointBddTrait buildTrait(
                 ServiceShape service,
-                RulesEngineBuilder engine,
                 String label,
                 S3TreeRewriter.Transform[] transforms
         ) {
@@ -144,13 +183,7 @@ public class S3EndpointBenchmark {
             var bddTrait = EndpointBddTrait.from(cfg);
             var siftedTrait = SiftingOptimization.builder().cfg(cfg).build().apply(bddTrait);
             var costOptimizedTrait = CostOptimization.builder().cfg(cfg).build().apply(siftedTrait);
-            var finalTrait = new NodeReversal().apply(costOptimizedTrait);
-            var bytecode = engine.compile(finalTrait);
-            System.out.println("[bytecode] " + label
-                    + ": " + bytecode.getBytecode().length + " bytes"
-                    + ", " + bytecode.getConditionCount() + " conditions"
-                    + ", " + bytecode.getResultCount() + " results");
-            return bytecode;
+            return new NodeReversal().apply(costOptimizedTrait);
         }
 
         // Remove the streaming trait (not supported here). S3Plugin handles bucket-in-path removal.
@@ -170,11 +203,12 @@ public class S3EndpointBenchmark {
 
         @Setup
         public void setup(ParamState params) {
-            var bytecode = ((BytecodeEndpointResolver) params.resolver).getBytecode();
-            conditions = bytecode.getConditionCount();
-            results = bytecode.getResultCount();
-            bddNodes = bytecode.getBddNodeCount();
-            bytecodeBytes = bytecode.getBytecode().length;
+            var bdd = SharedResolver.TRAITS.get(params.treeMode).getBdd();
+            conditions = bdd.getConditionCount();
+            results = bdd.getResultCount();
+            bddNodes = bdd.getNodeCount();
+            bytecodeBytes =
+                    params.resolver instanceof BytecodeEndpointResolver r ? r.getBytecode().getBytecode().length : 0;
         }
     }
 
@@ -202,6 +236,17 @@ public class S3EndpointBenchmark {
         @Param({"none", "az", "express", "az+express"})
         private String treeMode;
 
+        /**
+         * Where the program comes from: {@code bytecode} compiles the BDD trait to bytecode first, and
+         * {@code trait} builds node trees straight from the trait. Both run the same evaluator.
+         *
+         * <p>{@code -p engine=bytecode-load} loads precompiled bytecode instead, as generated clients do. Run
+         * it with {@code -jvmArgsAppend -Dbench.cold=true} so setup creates no resolver, and
+         * {@code createResolverAndResolve} in a fresh JVM measures a generated client's first resolution.
+         */
+        @Param({"bytecode", "trait"})
+        private String engine;
+
         EndpointResolver resolver;
         EndpointResolverParams vanillaVirtualAddressingParams;
         EndpointResolverParams vanillaPathStyleParams;
@@ -215,7 +260,8 @@ public class S3EndpointBenchmark {
 
         @Setup
         public void setup() {
-            resolver = SharedResolver.getResolver(treeMode);
+            SharedResolver.prepareBytecode(treeMode, engine);
+            resolver = Boolean.getBoolean("bench.cold") ? null : SharedResolver.getResolver(treeMode, engine);
             var client = SharedResolver.CLIENT;
             var getObject = SharedResolver.GET_OBJECT;
 
@@ -345,7 +391,10 @@ public class S3EndpointBenchmark {
 
         private void dumpDisassembly(String label) {
             try {
-                var bytecode = ((BytecodeEndpointResolver) resolver).getBytecode();
+                if (!(resolver instanceof BytecodeEndpointResolver r)) {
+                    return;
+                }
+                var bytecode = r.getBytecode();
                 var path = SharedResolver.CACHE_DIR.resolve("s3-bytecode-" + label + ".txt");
                 Files.writeString(path, bytecode.toString());
                 System.out.println("[disasm] Wrote " + path);
@@ -477,6 +526,129 @@ public class S3EndpointBenchmark {
     }
 
     /**
+     * Each case alternates between two inputs that take the same path but differ in the bucket or ARN, so
+     * no single-entry cache (the URI hot slot, the parsed-ARN cache) hits. This is how the AWS SDK for
+     * Java v2 provider has to be measured to defeat its result cache, so the two compare like for like.
+     */
+    @State(Scope.Thread)
+    public static class AlternatingState {
+        EndpointResolverParams[] virtual;
+        EndpointResolverParams[] path;
+        EndpointResolverParams[] express;
+        EndpointResolverParams[] accessPoint;
+        EndpointResolverParams[] outposts;
+        int index;
+
+        @Setup
+        public void setup(ParamState params) {
+            virtual = new EndpointResolverParams[] {
+                    vanilla(params, "bucket-name", false),
+                    vanilla(params, "bucket-namf", false)};
+            path = new EndpointResolverParams[] {
+                    vanilla(params, "bucket-name", true),
+                    vanilla(params, "bucket-namf", true)};
+            express = new EndpointResolverParams[] {
+                    express(params, "mybucket--abcd-ab1--x-s3"),
+                    express(params, "mybuckeu--abcd-ab1--x-s3")};
+            accessPoint = new EndpointResolverParams[] {
+                    vanilla(params, "arn:aws:s3:us-west-2:123456789012:accesspoint:myendpoint", false),
+                    vanilla(params, "arn:aws:s3:us-west-2:123456789013:accesspoint:myendpoint", false)};
+            outposts = new EndpointResolverParams[] {
+                    outposts(params, "123456789012"),
+                    outposts(params, "123456789013")};
+        }
+
+        EndpointResolverParams next(EndpointResolverParams[] pair) {
+            return pair[index++ & 1];
+        }
+
+        private static EndpointResolverParams vanilla(ParamState params, String bucket, boolean pathStyle) {
+            return ParamState.buildParams(SharedResolver.CLIENT,
+                    SharedResolver.GET_OBJECT,
+                    params.paramMode,
+                    Map.of("Bucket", Document.of(bucket), "Key", Document.of("key")),
+                    "us-west-2",
+                    Map.of("Accelerate",
+                            false,
+                            "Bucket",
+                            bucket,
+                            "ForcePathStyle",
+                            pathStyle,
+                            "Region",
+                            "us-west-2",
+                            "UseDualStack",
+                            false,
+                            "UseFIPS",
+                            false));
+        }
+
+        private static EndpointResolverParams express(ParamState params, String bucket) {
+            return ParamState.buildParams(SharedResolver.CLIENT,
+                    SharedResolver.GET_OBJECT,
+                    params.paramMode,
+                    Map.of("Bucket", Document.of(bucket), "Key", Document.of("key")),
+                    "us-east-1",
+                    Map.of("Region",
+                            "us-east-1",
+                            "Bucket",
+                            bucket,
+                            "UseFIPS",
+                            false,
+                            "UseDualStack",
+                            false,
+                            "Accelerate",
+                            false,
+                            "UseS3ExpressControlEndpoint",
+                            false));
+        }
+
+        private static EndpointResolverParams outposts(ParamState params, String account) {
+            String bucket = "arn:aws:s3-outposts:us-west-2:" + account
+                    + ":outpost/op-01234567890123456/accesspoint/reports";
+            return ParamState.buildParams(SharedResolver.CLIENT,
+                    SharedResolver.GET_OBJECT,
+                    params.paramMode,
+                    Map.of("Bucket", Document.of(bucket), "Key", Document.of("key")),
+                    "us-west-2",
+                    Map.of("Region",
+                            "us-west-2",
+                            "UseFIPS",
+                            false,
+                            "UseDualStack",
+                            false,
+                            "Accelerate",
+                            false,
+                            "Bucket",
+                            bucket));
+        }
+    }
+
+    @Benchmark
+    public Object alternatingVirtualAddressing(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.virtual));
+    }
+
+    @Benchmark
+    public Object alternatingPathStyle(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.path));
+    }
+
+    @Benchmark
+    public Object alternatingDataPlaneShortZone(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.express));
+    }
+
+    @Benchmark
+    public Object alternatingAccessPointArn(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.accessPoint));
+    }
+
+    @Benchmark
+    public Object alternatingOutposts(ParamState params, AlternatingState alt) {
+        return params.resolver.resolveEndpoint(alt.next(alt.outposts));
+    }
+
+    /**
      * Cycles through different bucket names on each invocation to defeat the URI cache hot-slot.
      * This measures the cost of URI construction on cache miss.
      */
@@ -519,5 +691,38 @@ public class S3EndpointBenchmark {
     public Object vanillaVirtualAddressingVaryingBucket(ParamState params, VaryingBucketState varying) {
         var p = varying.paramVariants[varying.index++ & (VaryingBucketState.BUCKET_COUNT - 1)];
         return params.resolver.resolveEndpoint(p);
+    }
+
+    /**
+     * Cost of creating a resolver from an already-built BDD trait: compiling it to bytecode and loading
+     * that, or building a trait program. Neither compiles any node trees up front.
+     */
+    @Benchmark
+    public Object createResolver(ParamState params) {
+        return newResolver(params);
+    }
+
+    /**
+     * Creating a resolver and resolving once, which also pays for lazily compiling the conditions and
+     * result on that path: the cold cost a new client pays on its first request.
+     */
+    @Benchmark
+    public Object createResolverAndResolve(ParamState params) {
+        return newResolver(params).resolveEndpoint(params.vanillaVirtualAddressingParams);
+    }
+
+    private static EndpointResolver newResolver(ParamState params) {
+        var trait = SharedResolver.TRAITS.get(params.treeMode);
+        if ("trait".equals(params.engine)) {
+            return SharedResolver.ENGINE.createResolver(trait);
+        } else if ("bytecode-load".equals(params.engine)) {
+            return new BytecodeEndpointResolver(
+                    SharedResolver.ENGINE.load(SharedResolver.BYTES.get(params.treeMode)),
+                    SharedResolver.EXTENSIONS,
+                    SharedResolver.BUILTINS);
+        }
+        return new BytecodeEndpointResolver(SharedResolver.ENGINE.compile(trait),
+                SharedResolver.EXTENSIONS,
+                SharedResolver.BUILTINS);
     }
 }

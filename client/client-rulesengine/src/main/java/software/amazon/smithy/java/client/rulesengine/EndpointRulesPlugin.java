@@ -63,10 +63,10 @@ public final class EndpointRulesPlugin implements AutoClientPlugin {
         } else if (config.service() != null) {
             var bddTrait = config.service().schema().getTrait(RulesEngineTraits.BDD_TRAIT);
             if (bddTrait != null) {
+                // Evaluated straight from the trait: far cheaper to set up than compiling it to bytecode,
+                // and just as fast to resolve.
                 LOGGER.debug("Found endpoint BDD trait on service: {}", config.service());
-                bytecode = e.compile(bddTrait);
-                resolver = new BytecodeEndpointResolver(bytecode, e.getExtensions(), e.getBuiltinProviders());
-                context.put(RulesEngineSettings.BYTECODE, bytecode);
+                resolver = e.createResolver(bddTrait);
             } else {
                 var rs = config.service().schema().getTrait(RulesEngineTraits.ENDPOINT_RULESET_TRAIT);
                 if (rs != null) {

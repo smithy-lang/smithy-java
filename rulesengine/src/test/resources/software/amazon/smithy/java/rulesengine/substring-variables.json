@@ -1,0 +1,83 @@
+{
+    "version": "1.1",
+    "parameters": {
+        "Input": {
+            "type": "string",
+            "required": true,
+            "documentation": "The value to take substrings of"
+        }
+    },
+    "rules": [
+        {
+            "documentation": "A prefix compared with several literals",
+            "conditions": [
+                {"fn": "substring", "argv": [{"ref": "Input"}, 0, 4, false], "assign": "prefix"}
+            ],
+            "rules": [
+                {
+                    "conditions": [{"fn": "stringEquals", "argv": [{"ref": "prefix"}, "arn:"]}],
+                    "endpoint": {"url": "https://arn.example.com"},
+                    "type": "endpoint"
+                },
+                {
+                    "conditions": [{"fn": "stringEquals", "argv": ["aws:", {"ref": "prefix"}]}],
+                    "endpoint": {"url": "https://aws.example.com"},
+                    "type": "endpoint"
+                },
+                {
+                    "conditions": [{"fn": "stringEquals", "argv": [{"ref": "prefix"}, ""]}],
+                    "endpoint": {"url": "https://empty.example.com"},
+                    "type": "endpoint"
+                },
+                {
+                    "conditions": [{"fn": "stringEquals", "argv": [{"ref": "prefix"}, "toolong"]}],
+                    "endpoint": {"url": "https://long.example.com"},
+                    "type": "endpoint"
+                }
+            ],
+            "type": "tree"
+        },
+        {
+            "documentation": "A suffix compared with several literals",
+            "conditions": [
+                {"fn": "substring", "argv": [{"ref": "Input"}, 0, 3, true], "assign": "suffix"}
+            ],
+            "rules": [
+                {
+                    "conditions": [{"fn": "stringEquals", "argv": [{"ref": "suffix"}, "--x"]}],
+                    "endpoint": {"url": "https://x.example.com"},
+                    "type": "endpoint"
+                },
+                {
+                    "conditions": [{"fn": "stringEquals", "argv": [{"ref": "suffix"}, "--y"]}],
+                    "endpoint": {"url": "https://y.example.com"},
+                    "type": "endpoint"
+                }
+            ],
+            "type": "tree"
+        },
+        {
+            "documentation": "A substring whose only use is that it exists",
+            "conditions": [
+                {"fn": "substring", "argv": [{"ref": "Input"}, 1, 6, false], "assign": "middle"},
+                {"fn": "stringEquals", "argv": [{"ref": "Input"}, "present-check"]}
+            ],
+            "endpoint": {"url": "https://present.example.com"},
+            "type": "endpoint"
+        },
+        {
+            "documentation": "A substring read as a value stays in a register",
+            "conditions": [
+                {"fn": "substring", "argv": [{"ref": "Input"}, 0, 2, false], "assign": "label"}
+            ],
+            "endpoint": {"url": "https://{label}.example.com"},
+            "type": "endpoint"
+        },
+        {
+            "documentation": "Fallback",
+            "conditions": [],
+            "endpoint": {"url": "https://default.example.com"},
+            "type": "endpoint"
+        }
+    ]
+}

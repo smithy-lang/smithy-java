@@ -34,17 +34,17 @@ sealed interface ContextProvider {
 
     final class RegisterSink {
         private final Object[] registers;
-        final Map<String, Integer> registerMap;
+        final NameIndex registerMap;
         long filled;
 
-        RegisterSink(Object[] registers, Map<String, Integer> registerMap) {
+        RegisterSink(Object[] registers, NameIndex registerMap) {
             this.registers = registers;
             this.registerMap = registerMap;
         }
 
         void put(String name, Object value) {
-            Integer i = registerMap.get(name);
-            if (i != null) {
+            int i = registerMap.get(name);
+            if (i >= 0) {
                 putIndex(i, value);
             }
         }
@@ -57,8 +57,7 @@ sealed interface ContextProvider {
         }
 
         int resolveIndex(String name) {
-            Integer i = registerMap.get(name);
-            return i != null ? i : -1;
+            return registerMap.get(name);
         }
 
         void putAll(Map<String, Object> map) {

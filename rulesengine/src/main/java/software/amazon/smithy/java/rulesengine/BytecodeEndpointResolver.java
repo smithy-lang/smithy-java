@@ -7,106 +7,38 @@ package software.amazon.smithy.java.rulesengine;
 
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Function;
 import software.amazon.smithy.java.context.Context;
-import software.amazon.smithy.java.endpoints.Endpoint;
-import software.amazon.smithy.java.endpoints.EndpointResolver;
-import software.amazon.smithy.java.endpoints.EndpointResolverParams;
-import software.amazon.smithy.java.logging.InternalLogger;
 
 /**
- * Endpoint resolver that uses a compiled endpoint rules program from a BDD.
+ * Endpoint resolver that evaluates a {@link Bytecode} program, which it also exposes.
  */
-public final class BytecodeEndpointResolver implements EndpointResolver {
-
-    private static final InternalLogger LOGGER = InternalLogger.getLogger(BytecodeEndpointResolver.class);
-
-    private static final int MAX_PROBE = 3;
+public final class BytecodeEndpointResolver extends RulesEndpointResolver {
 
     private final Bytecode bytecode;
-    private final RegisterFiller registerFiller;
-    private final EndpointFactory endpointFactory;
-    private final ContextProvider ctxProvider = new ContextProvider.OrchestratingProvider();
-    private final AtomicReferenceArray<BytecodeEvaluator> pool;
-    private final int poolMask;
 
+    /**
+     * Creates a resolver for bytecode.
+     *
+     * @param bytecode the bytecode to evaluate.
+     * @param extensions extensions that extract endpoint properties.
+     * @param builtinProviders providers of builtin parameter values, by builtin name.
+     */
     public BytecodeEndpointResolver(
             Bytecode bytecode,
             List<RulesExtension> extensions,
             Map<String, Function<Context, Object>> builtinProviders
     ) {
+        super(bytecode, extensions, builtinProviders);
         this.bytecode = bytecode;
-        this.endpointFactory = new EndpointFactory(bytecode, extensions.toArray(new RulesExtension[0]));
-
-        // Create and reuse this register filler across pooled evaluators.
-        this.registerFiller = RegisterFiller.of(bytecode, builtinProviders);
-
-        // Slots = next power of two >= cores*4, matching the JSON serializer pool sizing so a
-        // burst of concurrent resolves rarely overflows to allocation.
-        int raw = Runtime.getRuntime().availableProcessors() * 4;
-        int slots = Integer.highestOneBit(Math.max(raw - 1, 1)) << 1;
-        this.pool = new AtomicReferenceArray<>(slots);
-        this.poolMask = slots - 1;
     }
 
+    /**
+     * Gets the bytecode this resolver evaluates.
+     *
+     * @return the bytecode.
+     */
     public Bytecode getBytecode() {
         return bytecode;
-    }
-
-    @Override
-    public Endpoint resolveEndpoint(EndpointResolverParams params) {
-        var operation = params.operation();
-        var ctx = params.context();
-
-        // Per-thread, contention-free probe base (final-field read), shared by acquire and release.
-        int base = (int) Thread.currentThread().threadId();
-
-        BytecodeEvaluator evaluator = acquire(base);
-        try {
-            // Reset registers before writing parameters so the binding can write directly into the
-            // evaluator rather than staging values in a second array and copying them back.
-            evaluator.prepareRegisters(ctx);
-            var sink = evaluator.registerSink;
-            ContextProvider.createEndpointParams(sink, ctxProvider, ctx, operation, params.inputValue());
-
-            // Fill any builtins not supplied by the operation binding and validate required inputs.
-            evaluator.finishRegisters(ctx);
-
-            LOGGER.debug("Resolving endpoint of {} using VM", operation);
-
-            var traceSink = ctx.get(RulesEngineSettings.BDD_TRACE_SINK);
-            return traceSink != null
-                    ? evaluator.evaluateBddTraced(traceSink)
-                    : evaluator.evaluateBdd();
-        } finally {
-            // Recycle for the next resolve. prepareRegisters fully reinitializes per-resolve state, so a
-            // stale evaluator carries nothing across uses; the Endpoint just returned holds no
-            // reference into it.
-            release(evaluator, base);
-        }
-    }
-
-    private BytecodeEvaluator acquire(int base) {
-        for (int i = 0; i < MAX_PROBE; i++) {
-            int idx = (base + i) & poolMask;
-            BytecodeEvaluator e = pool.getPlain(idx);
-            // Acquire semantics: ensure we see the evaluator's fully-written state from its releaser.
-            if (e != null && pool.compareAndExchangeAcquire(idx, e, null) == e) {
-                return e;
-            }
-        }
-        return new BytecodeEvaluator(bytecode, registerFiller, endpointFactory);
-    }
-
-    private void release(BytecodeEvaluator evaluator, int base) {
-        for (int i = 0; i < MAX_PROBE; i++) {
-            int idx = (base + i) & poolMask;
-            // Release semantics: publish all evaluator state to a thread that later acquires it.
-            if (pool.getPlain(idx) == null && pool.compareAndExchangeRelease(idx, null, evaluator) == null) {
-                return;
-            }
-        }
-        // Pool full — let GC collect this evaluator.
     }
 }

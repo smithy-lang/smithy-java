@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.function.Function;
 import software.amazon.smithy.java.context.Context;
+import software.amazon.smithy.java.endpoints.EndpointResolver;
 import software.amazon.smithy.rulesengine.language.EndpointRuleSet;
 import software.amazon.smithy.rulesengine.logic.bdd.NodeReversal;
 import software.amazon.smithy.rulesengine.logic.bdd.SiftingOptimization;
@@ -111,7 +112,37 @@ public final class RulesEngineBuilder {
      * @return the compiled program.
      */
     public Bytecode compile(EndpointBddTrait bdd) {
-        return new BytecodeCompiler(extensions, bdd, functions, builtinProviders, builtinKeys).compile();
+        return new BytecodeCompiler(bdd, functions, builtinKeys).compile();
+    }
+
+    /**
+     * Creates an endpoint resolver that evaluates BDD rules directly, without compiling them to bytecode.
+     *
+     * <p>This is the cheapest way to run rules that are only available as a trait, such as in a dynamic
+     * client: creating the resolver is linear in the size of the BDD and compiles no expressions, since each
+     * condition and result is compiled the first time a resolution reaches it. It resolves exactly like a
+     * {@link BytecodeEndpointResolver} over {@link #compile(EndpointBddTrait) compiled bytecode}; use
+     * bytecode when the program needs to be serialized or inspected.
+     *
+     * <p>The resolver uses this builder's extensions and builtin providers. Because nothing is compiled up
+     * front, a condition or result that calls a function that is not registered fails with a
+     * {@link RulesEvaluationError} on the first resolution that reaches it.
+     *
+     * @param bdd BDD rules to evaluate.
+     * @return the resolver.
+     */
+    public EndpointResolver createResolver(EndpointBddTrait bdd) {
+        return new RulesEndpointResolver(createProgram(bdd), getExtensions(), getBuiltinProviders());
+    }
+
+    /**
+     * Creates a program that evaluates BDD rules directly, for {@link #createResolver} and tests.
+     *
+     * @param bdd BDD rules to evaluate.
+     * @return the program.
+     */
+    RulesProgram createProgram(EndpointBddTrait bdd) {
+        return BddTraitProgram.of(bdd, functions, builtinKeys);
     }
 
     /**

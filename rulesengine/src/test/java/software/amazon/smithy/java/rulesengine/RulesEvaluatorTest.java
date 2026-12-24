@@ -22,9 +22,9 @@ import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.endpoints.Endpoint;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 
-class BytecodeEvaluatorTest {
+class RulesEvaluatorTest {
 
-    private BytecodeEvaluator evaluator;
+    private RulesEvaluator evaluator;
     private Bytecode bytecode;
     private BytecodeWriter writer;
     private RulesFunction mockFunction;
@@ -768,9 +768,9 @@ class BytecodeEvaluatorTest {
         assertTrue(evaluator.test(0));
     }
 
-    private BytecodeEvaluator createEvaluator(Bytecode bytecode) {
+    private RulesEvaluator createEvaluator(Bytecode bytecode) {
         RegisterFiller filler = RegisterFiller.of(bytecode, Collections.emptyMap());
-        BytecodeEvaluator eval = new BytecodeEvaluator(bytecode, new RulesExtension[0], filler);
+        RulesEvaluator eval = new RulesEvaluator(bytecode, new RulesExtension[0], filler);
         eval.prepareRegisters(Context.empty());
         eval.finishRegisters(Context.empty());
         return eval;

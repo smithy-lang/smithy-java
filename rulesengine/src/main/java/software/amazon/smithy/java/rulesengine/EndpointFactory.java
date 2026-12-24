@@ -32,7 +32,7 @@ final class EndpointFactory {
             new RulesExtension.EndpointPropertyBinding.ResolutionValues() {};
     private static final Set<Context.Key<?>> HEADER_PROPERTIES = Set.of(EndpointContext.HEADERS);
 
-    private final Bytecode bytecode;
+    private final RulesProgram program;
     private final RulesExtension[] extensions;
     private final ResultPlan[] results;
     // Accessed only while holding this instance's monitor. Compilation is a cold, one-time path, and
@@ -41,13 +41,13 @@ final class EndpointFactory {
     private final Set<PropertyPlan> materializedShapes =
             Collections.newSetFromMap(new IdentityHashMap<PropertyPlan, Boolean>());
 
-    EndpointFactory(Bytecode bytecode, RulesExtension[] extensions) {
-        this.bytecode = bytecode;
+    EndpointFactory(RulesProgram program, RulesExtension[] extensions) {
+        this.program = program;
         this.extensions = extensions;
-        this.results = new ResultPlan[bytecode.getResultCount()];
+        this.results = new ResultPlan[program.getResultCount()];
     }
 
-    Endpoint create(int resultIndex, SmithyUri uri, BytecodeEvaluator evaluator) {
+    Endpoint create(int resultIndex, SmithyUri uri, RulesEvaluator evaluator) {
         ResultPlan plan = results[resultIndex];
         return (plan != null ? plan : compile(resultIndex)).create(uri, evaluator);
     }
@@ -61,7 +61,7 @@ final class EndpointFactory {
             return plan;
         }
 
-        CompiledNode node = bytecode.resultNode(resultIndex);
+        CompiledNode node = program.resultNode(resultIndex);
         if (!(node instanceof CompiledNode.ReturnEndpoint endpoint)) {
             throw new IllegalStateException("Result " + resultIndex + " does not return an endpoint");
         }
@@ -246,7 +246,7 @@ final class EndpointFactory {
 
     private sealed interface ResultPlan
             permits Materialized, Projected0, Projected1, Projected2, Projected3, ProjectedN {
-        Endpoint create(SmithyUri uri, BytecodeEvaluator evaluator);
+        Endpoint create(SmithyUri uri, RulesEvaluator evaluator);
     }
 
     private record Materialized(
@@ -255,7 +255,7 @@ final class EndpointFactory {
             RulesExtension[] extensions) implements ResultPlan {
         @Override
         @SuppressWarnings("unchecked")
-        public Endpoint create(SmithyUri uri, BytecodeEvaluator evaluator) {
+        public Endpoint create(SmithyUri uri, RulesEvaluator evaluator) {
             var props = (Map<String, Object>) properties.resolve(evaluator);
             var hdrs = (Map<String, List<String>>) headers.resolve(evaluator);
             var builder = Endpoint.builder().uri(uri);
@@ -271,7 +271,7 @@ final class EndpointFactory {
 
     private record Projected0(ProjectedEndpoint.EndpointShape shape) implements ResultPlan {
         @Override
-        public Endpoint create(SmithyUri uri, BytecodeEvaluator evaluator) {
+        public Endpoint create(SmithyUri uri, RulesEvaluator evaluator) {
             return new ProjectedEndpoint.Endpoint0(uri, shape);
         }
     }
@@ -280,7 +280,7 @@ final class EndpointFactory {
             ProjectedEndpoint.EndpointShape shape,
             CompiledNode dynamic0) implements ResultPlan {
         @Override
-        public Endpoint create(SmithyUri uri, BytecodeEvaluator evaluator) {
+        public Endpoint create(SmithyUri uri, RulesEvaluator evaluator) {
             return new ProjectedEndpoint.Endpoint1(uri, shape, dynamic0.eval(evaluator));
         }
     }
@@ -290,7 +290,7 @@ final class EndpointFactory {
             CompiledNode dynamic0,
             CompiledNode dynamic1) implements ResultPlan {
         @Override
-        public Endpoint create(SmithyUri uri, BytecodeEvaluator evaluator) {
+        public Endpoint create(SmithyUri uri, RulesEvaluator evaluator) {
             Object value0 = dynamic0.eval(evaluator);
             Object value1 = dynamic1.eval(evaluator);
             return new ProjectedEndpoint.Endpoint2(uri, shape, value0, value1);
@@ -303,7 +303,7 @@ final class EndpointFactory {
             CompiledNode dynamic1,
             CompiledNode dynamic2) implements ResultPlan {
         @Override
-        public Endpoint create(SmithyUri uri, BytecodeEvaluator evaluator) {
+        public Endpoint create(SmithyUri uri, RulesEvaluator evaluator) {
             Object value0 = dynamic0.eval(evaluator);
             Object value1 = dynamic1.eval(evaluator);
             Object value2 = dynamic2.eval(evaluator);
@@ -315,7 +315,7 @@ final class EndpointFactory {
             ProjectedEndpoint.EndpointShape shape,
             CompiledNode[] dynamics) implements ResultPlan {
         @Override
-        public Endpoint create(SmithyUri uri, BytecodeEvaluator evaluator) {
+        public Endpoint create(SmithyUri uri, RulesEvaluator evaluator) {
             var values = new Object[dynamics.length];
             for (int i = 0; i < dynamics.length; i++) {
                 values[i] = dynamics[i].eval(evaluator);

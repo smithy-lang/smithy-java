@@ -162,4 +162,20 @@ public class EndpointRulesPluginTest {
         assertThat(builder.endpointResolver(), instanceOf(DecisionTreeEndpointResolver.class));
         assertThat(builder.context().get(RulesEngineSettings.BYTECODE), nullValue());
     }
+
+    @Test
+    public void evaluatesBddTraitWithoutCompilingBytecode() {
+        var contents = IoUtils.readUtf8Resource(getClass(), "example-complex-ruleset.json");
+        EndpointBddTrait bdd = EndpointBddTrait.from(Cfg.from(EndpointRuleSet.fromNode(Node.parse(contents))));
+        var schema = Schema.createService(ShapeId.from("example#BddService"), bdd);
+        ApiService api = () -> schema;
+
+        var plugin = new EndpointRulesPlugin();
+        var builder = ClientConfig.builder().service(api);
+        plugin.configureClient(builder);
+
+        assertThat(builder.endpointResolver(), notNullValue());
+        assertThat(builder.endpointResolver(), not(instanceOf(BytecodeEndpointResolver.class)));
+        assertThat(builder.context().get(RulesEngineSettings.BYTECODE), nullValue());
+    }
 }

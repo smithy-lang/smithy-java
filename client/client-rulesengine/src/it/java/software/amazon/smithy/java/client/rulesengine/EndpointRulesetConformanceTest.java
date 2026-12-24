@@ -13,6 +13,7 @@ import java.net.URL;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Named;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -27,6 +28,7 @@ import software.amazon.smithy.java.core.schema.ShapeBuilder;
 import software.amazon.smithy.java.core.serde.ShapeSerializer;
 import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.endpoints.Endpoint;
+import software.amazon.smithy.java.endpoints.EndpointResolver;
 import software.amazon.smithy.java.endpoints.EndpointResolverParams;
 import software.amazon.smithy.java.rulesengine.Bytecode;
 import software.amazon.smithy.java.rulesengine.BytecodeEndpointResolver;
@@ -52,9 +54,10 @@ import software.amazon.smithy.rulesengine.traits.EndpointTestsTrait;
  * Resolves every endpoint test case declared by every AWS service ruleset on the classpath and asserts the
  * result matches the URL, or the failure, that the model itself declares.
  *
- * <p>This is the correctness gate for {@code NodeCompiler}: a single mis-decoded operand would otherwise
- * silently route traffic to the wrong endpoint. It replaced an earlier test that compared the compiled
- * node trees against the bytecode interpreter, which was a weaker oracle in two ways — it could not
+ * <p>This is the correctness gate for both ways of building a program, from bytecode and from the BDD trait.
+ * Each case is resolved through both, and they must agree exactly; a single mis-decoded operand would
+ * otherwise silently route traffic to the wrong endpoint. It replaced an earlier test that compared the
+ * compiled node trees against the bytecode interpreter, which was a weaker oracle in two ways — it could not
  * outlive the interpreter, and it could not catch a case where both paths agreed and both were wrong. The
  * model's own declared expectations have neither limitation, and switching to them immediately surfaced
  * the two pre-existing defects characterized in {@link #assertKnownPreExistingDefect}.
@@ -114,6 +117,8 @@ class EndpointRulesetConformanceTest {
         var resolver = new BytecodeEndpointResolver(bytecode,
                 builder.getExtensions(),
                 builder.getBuiltinProviders());
+        // The same rules evaluated straight from the trait, with no bytecode in between.
+        var traitResolver = builder.createResolver(trait);
 
         int checked = 0;
         for (EndpointTestCase testCase : testCases) {
@@ -125,13 +130,13 @@ class EndpointRulesetConformanceTest {
                 continue;
             }
 
-            String resolved;
-            try {
-                Endpoint endpoint = resolve(resolver, params);
-                resolved = endpoint == null ? null : endpoint.uri().toString();
-            } catch (RulesEvaluationError e) {
-                resolved = null;
-            }
+            var fromBytecode = describe(resolver, params);
+            var fromTrait = describe(traitResolver, params);
+            assertEquals(fromBytecode,
+                    fromTrait,
+                    "trait evaluation diverged from bytecode for " + service.getId().getName() + " " + params);
+
+            String resolved = fromBytecode.uri;
             checked++;
 
             if (expectedError != null) {
@@ -144,7 +149,7 @@ class EndpointRulesetConformanceTest {
             }
         }
 
-        // An instruction NodeCompiler cannot decode raises a RulesEvaluationError rather than falling
+        // A condition or result that cannot be compiled raises a RulesEvaluationError rather than falling
         // back, so reaching here already proves every condition and result on the exercised paths
         // compiled.
         assertTrue(checked > 0, "no test case of this ruleset carried an expectation to check against");
@@ -188,7 +193,30 @@ class EndpointRulesetConformanceTest {
         fail("endpoint resolution does not match the model's declared expectation:\n" + detail);
     }
 
-    private static Endpoint resolve(BytecodeEndpointResolver resolver, Map<String, Object> params) {
+    /** The URI, every property, and any error a resolution produced, in a comparable form. */
+    private record Outcome(String uri, String properties, String error) {}
+
+    private static Outcome describe(EndpointResolver resolver, Map<String, Object> params) {
+        try {
+            Endpoint endpoint = resolve(resolver, params);
+            if (endpoint == null) {
+                return new Outcome(null, null, null);
+            }
+            var properties = new TreeMap<String, String>();
+            for (var key : endpoint.properties()) {
+                properties.put(String.valueOf(key), String.valueOf(endpoint.property(key)));
+            }
+            return new Outcome(endpoint.uri().toString(), properties.toString(), null);
+        } catch (RulesEvaluationError e) {
+            // Bytecode reports the instruction offset of an error rule; a trait program has none to report.
+            return new Outcome(null, null, e.getMessage().replaceFirst(" \\(position \\d+\\)$", ""));
+        } catch (IllegalArgumentException e) {
+            // URI validation failures escape as-is; both paths must still fail the same way.
+            return new Outcome(null, null, e.toString());
+        }
+    }
+
+    private static Endpoint resolve(EndpointResolver resolver, Map<String, Object> params) {
         var context = Context.create().put(RulesEngineSettings.ADDITIONAL_ENDPOINT_PARAMS, params);
         return resolver.resolveEndpoint(EndpointResolverParams.builder()
                 .operation(new StubOperation())

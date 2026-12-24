@@ -6,7 +6,9 @@
 package software.amazon.smithy.java.io.uri;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Random;
@@ -176,6 +178,68 @@ class SmithyUriTemplateTest {
         assertEquals(
                 "https://bucket.example.com/key",
                 template.expandInternal(values, 0, ignored -> scratch).toString());
+    }
+
+    @Test
+    void checkedExpansionMatchesTheGeneralExpansion() {
+        var builders = List.of(
+                SmithyUriTemplate.builder()
+                        .scheme("https")
+                        .addHostPlaceholder()
+                        .addHostLiteral(".s3.")
+                        .addHostPlaceholder()
+                        .addHostLiteral(".")
+                        .addHostPlaceholder(),
+                SmithyUriTemplate.builder()
+                        .scheme("https")
+                        .addHostLiteral("s3.")
+                        .addHostPlaceholder()
+                        .addHostLiteral(".")
+                        .addHostPlaceholder()
+                        .addPathLiteral("/")
+                        .addPathPlaceholder(),
+                SmithyUriTemplate.builder()
+                        .scheme("http")
+                        .port(8080)
+                        .addHostPlaceholder()
+                        .addHostLiteral("-")
+                        .addHostPlaceholder()
+                        .addHostLiteral(".")
+                        .addHostPlaceholder()
+                        .addHostLiteral(".")
+                        .addHostPlaceholder()
+                        .addHostLiteral(".")
+                        .addHostPlaceholder()
+                        .addHostLiteral(".")
+                        .addHostPlaceholder()
+                        .addPathLiteral("/a/")
+                        .addPathPlaceholder()
+                        .addPathLiteral("/")
+                        .addPathPlaceholder()
+                        .addPathLiteral("/z")
+                        .query("x=1"));
+        for (var builder : builders) {
+            var template = builder.build();
+            assertTrue(template.isJoinable());
+            Object[] values = new Object[template.placeholderCount() + 1];
+            values[0] = "ignored";
+            for (int i = 1; i < values.length; i++) {
+                values[i] = i <= template.hostPlaceholderCount() ? "label-" + i : "Seg_" + i + ".~";
+            }
+            assertEquals(template.expandInternal(values, 1, n -> new char[n]).toString(),
+                    template.expandInternalChecked(values, 1).toString());
+        }
+    }
+
+    @Test
+    void percentLiteralsAreNotJoinable() {
+        var template = SmithyUriTemplate.builder()
+                .scheme("https")
+                .addHostPlaceholder()
+                .addPathLiteral("/%2")
+                .addPathPlaceholder()
+                .build();
+        assertFalse(template.isJoinable());
     }
 
     @Test
