@@ -56,7 +56,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
 abstract class AbstractEpollChannelTest {
 
-    private static final EpollChannel.SocketOptions OPTIONS = new EpollChannel.SocketOptions(null, null, true);
+    static final EpollChannel.SocketOptions OPTIONS = new EpollChannel.SocketOptions(null, null, true);
     private static final byte[] HELLO = "hello".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] WORLD = "world".getBytes(StandardCharsets.US_ASCII);
 
@@ -197,6 +197,31 @@ abstract class AbstractEpollChannelTest {
     void connectToAClosedPortFails() throws IOException {
         var remote = refusingRemote();
         assertThrows(ConnectException.class, () -> EpollChannel.connect(runtime(), remote, 2_000, OPTIONS, timer));
+    }
+
+    @Test
+    void aSocketHasNoPeerUntilItsHandshakeCompletes() throws Exception {
+        // What the connect relies on to tell a completed handshake from one in progress.
+        try (Stalled stalled = stalledRemote()) {
+            EpollKernel.Sock pending = kernel().newSocket();
+            try {
+                assertFalse(pending.connect(stalled.remote()));
+                assertTrue(pending.finishConnect(), "no pending error during the handshake");
+                assertFalse(pending.isConnected());
+            } finally {
+                pending.close();
+            }
+        }
+        serve(socket -> null);
+        EpollChannel ch = connect(null);
+        EpollKernel.Sock connected = kernel().newSocket();
+        try {
+            connected.connect(remote());
+            awaitCondition(connected::isConnected, "the handshake completes");
+        } finally {
+            connected.close();
+        }
+        ch.close();
     }
 
     @Test
@@ -1240,11 +1265,11 @@ abstract class AbstractEpollChannelTest {
         return null;
     }
 
-    private EpollChannel connect(Timer readTimer) throws IOException {
+    EpollChannel connect(Timer readTimer) throws IOException {
         return connect(readTimer, EpollChannel.DEFAULT_FAST_WAIT_NANOS);
     }
 
-    private EpollChannel connect(Timer readTimer, long fastWaitNanos) throws IOException {
+    EpollChannel connect(Timer readTimer, long fastWaitNanos) throws IOException {
         EpollChannel ch = EpollChannel.connect(runtime(), remote(), 5_000, OPTIONS, readTimer, fastWaitNanos);
         synchronized (channels) {
             channels.add(ch);
@@ -1252,7 +1277,7 @@ abstract class AbstractEpollChannelTest {
         return ch;
     }
 
-    private Future<?> serve(PeerHandler handler) {
+    Future<?> serve(PeerHandler handler) {
         return serverPool.submit(() -> {
             try (Socket socket = accept()) {
                 socket.setTcpNoDelay(true);
@@ -1354,7 +1379,7 @@ abstract class AbstractEpollChannelTest {
         }
     }
 
-    private interface PeerHandler {
+    interface PeerHandler {
         Object handle(Socket socket) throws Exception;
     }
 
@@ -1403,7 +1428,7 @@ abstract class AbstractEpollChannelTest {
         }
     }
 
-    private static int read1(EpollChannel ch, int timeoutMs) throws IOException {
+    static int read1(EpollChannel ch, int timeoutMs) throws IOException {
         ByteBuffer buf = ByteBuffer.allocateDirect(1);
         try {
             return ch.readAddress(address(buf), 0, 1, timeoutMs);
@@ -1412,7 +1437,7 @@ abstract class AbstractEpollChannelTest {
         }
     }
 
-    private static void awaitCondition(BooleanSupplier condition, String what) throws InterruptedException {
+    static void awaitCondition(BooleanSupplier condition, String what) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (!condition.getAsBoolean()) {
             if (System.nanoTime() > deadline) {

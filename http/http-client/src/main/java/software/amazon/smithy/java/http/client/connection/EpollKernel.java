@@ -93,12 +93,16 @@ interface EpollKernel {
         boolean connect(SocketAddress remote) throws IOException;
 
         /**
-         * Call only after this socket reports readiness. Its {@code SO_ERROR} can be zero during the handshake.
+         * Read the pending error of the socket ({@code SO_ERROR}). It is zero during the handshake too, so a
+         * true result does not show that the connect is complete. See {@link #isConnected}.
          *
          * @return true if the socket has no pending error
          * @throws IOException if the connect failed
          */
         boolean finishConnect() throws IOException;
+
+        /** @return true if the socket has a peer ({@code getpeername} succeeds), false during the handshake */
+        boolean isConnected();
 
         /** @return bytes read, 0 for {@code EAGAIN}, -1 at end of stream */
         int recvAddress(long base, int pos, int limit) throws IOException;

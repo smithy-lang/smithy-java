@@ -134,9 +134,10 @@ TStep ==
   \/ /\ tpc = "bFin"
      /\ Del(fdB) /\ tpc' = "bFinish"
      /\ UNCHANGED <<fdt, refs, held, ready, kick, hsDone, closeA, slotA, rd, wr, tKind, tEv, cpc, cSaw, fdB, connected, staleUse>>
-  \/ /\ tpc = "bFinish"    \* SO_ERROR can be zero during the handshake.
+  \/ /\ tpc = "bFinish"    \* SO_ERROR can be zero during the handshake. getpeername succeeds only after it.
      /\ staleUse' = (staleUse \/ fdt[fdB] # "fB")
-     /\ connected' = TRUE /\ tpc' = "done"
+     /\ IF hsDone THEN connected' = TRUE /\ tpc' = "done"
+                  ELSE connected' = connected /\ tpc' = "bAdd"
      /\ UNCHANGED <<fdt, refs, held, ready, items, kick, hsDone, closeA, slotA, rd, wr, tKind, tEv, cpc, cSaw, fdB>>
 
 \* ---- thread C: EpollChannel.close() of A ----

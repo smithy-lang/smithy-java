@@ -145,6 +145,11 @@ final class EpollRuntime implements AutoCloseable {
         reactorFor(fd).checkRegistrable(fd);
     }
 
+    /** The channel registered for {@code fd}, or null; exposed for tests. */
+    EpollChannel channelAt(int fd) {
+        return reactorFor(fd).channelAt(fd);
+    }
+
     void ctlMod(int fd, int flags) throws IOException {
         reactorFor(fd).ctlMod(fd, flags);
     }

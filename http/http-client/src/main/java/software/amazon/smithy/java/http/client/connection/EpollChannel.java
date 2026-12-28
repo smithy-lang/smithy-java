@@ -257,9 +257,9 @@ final class EpollChannel {
         }
         try {
             for (;;) {
-                // Either wait returns true only for an event on this socket or a close of this channel. A
-                // stale kick must not reach finishConnect(): SO_ERROR is still zero while the handshake is
-                // in flight, so the connect would be reported complete too early.
+                // A stale kick does not end either wait. A wake can still come from an event that is not
+                // of this socket: the reactor can hold an event of a closed channel whose descriptor number
+                // this socket took over.
                 boolean ready = virtual
                         ? awaitWritable(timed, deadline)
                         : kernelAwait(EpollKernel.EPOLLOUT, timed, deadline, false);
@@ -274,10 +274,11 @@ final class EpollChannel {
                 if (timed && deadline - System.nanoTime() <= 0L) {
                     throw new SocketTimeoutException("Connect timed out");
                 }
-                if (socket.finishConnect()) {
+                // SO_ERROR is zero during the handshake too, so only a socket with a peer is connected.
+                if (socket.finishConnect() && socket.isConnected()) {
                     return;
                 }
-                // Spurious wakeup before completion, so loop until finished or error thrown.
+                // The handshake is still in progress. Wait again until it ends or the deadline passes.
             }
         } finally {
             if (virtual) {

@@ -231,6 +231,11 @@ final class NativeEpollKernel implements EpollKernel {
         }
 
         @Override
+        public boolean isConnected() {
+            return socket.remoteAddress() != null; // Netty returns null when getpeername fails
+        }
+
+        @Override
         public int recvAddress(long base, int pos, int limit) throws IOException {
             return socket.recvAddress(base, pos, limit);
         }

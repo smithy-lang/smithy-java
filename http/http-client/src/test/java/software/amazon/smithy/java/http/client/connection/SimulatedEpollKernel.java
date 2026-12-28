@@ -24,14 +24,14 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
 
 /**
  * Applies Netty's socket and eventfd conventions to {@link LinuxModel} for transport tests.
  * A bounded wait arms a timerfd. If another event ends the wait early, the timer stays armed.
  * Timers use the real clock.
  *
- * <p>{@link #violations()} records socket calls on stale descriptors, events reported under stale numbers,
- * and calls to {@code finishConnect} during a pending handshake.
+ * <p>{@link #violations()} records socket calls on stale descriptors and events reported under stale numbers.
  * It also records eventfd operations on a descriptor of the wrong type or on a closed descriptor.
  *
  * <p>The simulator cannot identify the caller's intended socket from the arguments to {@code epoll_ctl}.
@@ -53,6 +53,9 @@ final class SimulatedEpollKernel implements EpollKernel {
     private boolean holdHandshakes;
     private final ArrayDeque<SimulatedSock> connections = new ArrayDeque<>();
 
+    private Predicate<Thread> heldReturns; // a wait of a matching thread does not return its events yet
+    private int waitsHeld;
+
     /** Netty's limit on the buffers of one gathering write ({@code IOV_MAX}). */
     private static final int IOV_MAX = 1024;
 
@@ -72,6 +75,47 @@ final class SimulatedEpollKernel implements EpollKernel {
         enter();
         try {
             holdHandshakes = value;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Stop matching threads between the kernel and their caller: a wait that has its events does not return
+     * until {@link #releaseReturns()}. The real kernel fixes the events of a wait when the call returns, and
+     * the caller handles them later. A test uses this to act in between.
+     */
+    void holdReturns(Predicate<Thread> threads) {
+        enter();
+        try {
+            heldReturns = threads;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Wait until a thread is held with the events of its wait. */
+    void awaitHeldReturn(long timeoutMs) throws InterruptedException {
+        enter();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            while (waitsHeld == 0) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) {
+                    throw new AssertionError("no wait returned events to a held thread");
+                }
+                changed.awaitNanos(remaining);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    void releaseReturns() {
+        enter();
+        try {
+            heldReturns = null;
+            changed.signalAll();
         } finally {
             lock.unlock();
         }
@@ -456,6 +500,15 @@ final class SimulatedEpollKernel implements EpollKernel {
                                     + describe(model.fileAt(item.fd)) + " now");
                         }
                     }
+                    if (n > 0) {
+                        // The events of this wait are fixed now. See holdReturns().
+                        while (heldReturns != null && heldReturns.test(Thread.currentThread())) {
+                            waitsHeld++;
+                            changed.signalAll();
+                            changed.awaitUninterruptibly();
+                            waitsHeld--;
+                        }
+                    }
                     if (n > 0 || timeoutNanos == 0L) {
                         return n;
                     }
@@ -744,11 +797,18 @@ final class SimulatedEpollKernel implements EpollKernel {
                 if (error != 0) {
                     throw new ConnectException("finishConnect: " + errno(error));
                 }
-                if (file.state == LinuxModel.TcpState.SYN_SENT && model.fileAt(fd) == file) {
-                    // SO_ERROR can be zero before the handshake completes.
-                    violations.add("finishConnect on fd " + fd + " before its handshake completed");
-                }
-                return true;
+                return true; // SO_ERROR is zero during the handshake too
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        @Override
+        public boolean isConnected() {
+            enter();
+            try {
+                checkStale("getpeername");
+                return model.fileAt(fd) instanceof LinuxModel.Tcp tcp && tcp.state == LinuxModel.TcpState.OPEN;
             } finally {
                 lock.unlock();
             }

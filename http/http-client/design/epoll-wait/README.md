@@ -30,7 +30,7 @@ It can also hold a reference to A's socket, as a child process can between `fork
 | `kWait`, `kPost` | `EpollKernelWaiter.await` and the checks after it |
 | `kFin` | `kernelAwait` calls `EpollKernelWaiter.remove` and clears `readerWaiter` |
 | `kUnpub` | `kernelAwait` clears `readerWaiter` when close prevents registration |
-| `bOpen` to `bFinish` | `EpollChannel.connect` and `doConnect` wait for writability before calling `finishConnect` |
+| `bOpen` to `bFinish` | `EpollChannel.connect` and `doConnect` wait for writability. They then call `finishConnect` and check that the socket has a peer. |
 | `c0` to `c2` | `EpollChannel.close(int)` sets the close state and kicks the waiter if it sees one |
 | `c3` to `c5` | `EpollChannel.close(int)` closes the socket under the descriptor write lock |
 
@@ -81,7 +81,7 @@ done
   Java threads can interleave between operations that the model groups into one step.
 - A model wait consumes all ready entries and any pending kick in one step. A Java platform waiter reports at most
   two events per wait.
-- `SimulatedEpollKernel` checks the Java code for stale socket calls, stale events, and premature `finishConnect`.
+- `SimulatedEpollKernel` checks the Java code for stale socket calls and stale events.
   An `EPOLL_CTL_ADD` call supplies only a descriptor number, so the simulator cannot identify the intended socket.
 - The model omits descriptor and memory exhaustion, virtual threads, the reactor, and pooled waiters.
 - The model has no clock. Slice timeouts can occur, but the model does not check elapsed time, deadlines,
