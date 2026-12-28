@@ -21,6 +21,7 @@ picocli = "4.7.7"
 graalvm-native = "1.1.21"
 shadow = "9.6.1"
 jazzer = "0.30.0"
+lincheck = "4.0"
 pitest-junit5 = "1.2.3"
 pitest-gradle = "1.19.0"
 json-schema-validator = "3.0.0"
@@ -81,6 +82,7 @@ hamcrest = { module = "org.hamcrest:hamcrest", version.ref = "hamcrest" }
 assertj-core = { module = "org.assertj:assertj-core", version.ref = "assertj"}
 jazzer-junit = { module = "com.code-intelligence:jazzer-junit", version.ref = "jazzer" }
 jazzer-api = { module = "com.code-intelligence:jazzer-api", version.ref = "jazzer" }
+lincheck = { module = "org.jetbrains.lincheck:lincheck", version.ref = "lincheck" }
 json-schema-validator = { module = "com.networknt:json-schema-validator", version.ref = "json-schema-validator"}
 jspecify = { module = "org.jspecify:jspecify", version.ref = "jspecify" }
 commonmark = { module = "org.commonmark:commonmark", version.ref = "commonmark" }
