@@ -14,21 +14,35 @@ final class EpollRuntime implements AutoCloseable {
 
     private static final InternalLogger LOGGER = InternalLogger.getLogger(EpollRuntime.class);
 
-    /** EPOLLHUP is a fixed Linux constant not exported by Netty's Native; peer hangup. */
-    static final int EPOLLHUP = EpollReactor.EPOLLHUP;
-
     private static final int MAX_FDS = 1 << 16;
     private static final int EVENT_ARRAY_LEN = 256;
 
+    private final EpollKernel kernel;
+    private final EpollKernelWaiter.SharedWaiters sharedWaiters;
     private final EpollReactor[] reactors;
 
-    private EpollRuntime(int shards, int maxFds, int eventArrayLen) throws IOException {
+    EpollRuntime(EpollKernel kernel, int shards, int maxFds, int eventArrayLen) throws IOException {
         if (shards < 1) {
             throw new IllegalArgumentException("shards must be >= 1");
         }
+        this.kernel = kernel;
+        this.sharedWaiters = new EpollKernelWaiter.SharedWaiters(kernel);
         this.reactors = new EpollReactor[shards];
-        for (int i = 0; i < shards; i++) {
-            reactors[i] = new EpollReactor("smithy-epoll-rt-" + i, maxFds, eventArrayLen);
+        boolean built = false;
+        try {
+            for (int i = 0; i < shards; i++) {
+                reactors[i] = new EpollReactor(kernel, "smithy-epoll-rt-" + i, maxFds, eventArrayLen);
+            }
+            built = true;
+        } finally {
+            if (!built) {
+                // Construction starts no poller threads, so cleanup can close the descriptors immediately.
+                for (EpollReactor r : reactors) {
+                    if (r != null) {
+                        r.close();
+                    }
+                }
+            }
         }
     }
 
@@ -63,7 +77,7 @@ final class EpollRuntime implements AutoCloseable {
         private static EpollRuntime create() {
             int shards = shardCount();
             try {
-                EpollRuntime runtime = new EpollRuntime(shards, MAX_FDS, EVENT_ARRAY_LEN);
+                EpollRuntime runtime = new EpollRuntime(NativeEpollKernel.INSTANCE, shards, MAX_FDS, EVENT_ARRAY_LEN);
                 runtime.start();
                 LOGGER.info("Started epoll transport runtime with {} poller thread(s)", shards);
                 return runtime;
@@ -100,7 +114,15 @@ final class EpollRuntime implements AutoCloseable {
         return v;
     }
 
-    private void start() {
+    EpollKernel kernel() {
+        return kernel;
+    }
+
+    EpollKernelWaiter.SharedWaiters sharedWaiters() {
+        return sharedWaiters;
+    }
+
+    void start() {
         for (EpollReactor r : reactors) {
             r.start();
         }

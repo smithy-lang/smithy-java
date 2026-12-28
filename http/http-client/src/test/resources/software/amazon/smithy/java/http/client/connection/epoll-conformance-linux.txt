@@ -1,0 +1,3684 @@
+# Linux 6.18.65-135.196.amzn2023.aarch64 aarch64
+seed 1
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 19 -> -1
+mod p0 s1 IN|RDHUP|ET -> IOE
+recv s1 35 -> -1
+del p0 s1 -> IOE
+recv s1 31 -> -1
+recv s1 40 -> -1
+recv s1 38 -> -1
+recv s1 15 -> -1
+evnew e2 -> ok
+poll p0 -> 0 []
+recv s1 21 -> -1
+recv s1 16 -> -1
+add p0 s1 IN|OUT|RDHUP -> ok
+recv s1 9 -> -1
+tnew t3 -> ok
+recv s1 14 -> -1
+add p0 e2 IN|ET -> ok
+hold s1 -> ok
+poll p0 -> 1 [s1:IN|OUT|HUP|RDHUP]
+del p0 s1 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+add p0 e2 IN|ET -> IOE
+poll p0 -> 0 []
+recv s4 2 -> 0
+recv s1 3 -> -1
+poll p0 -> 0 []
+poll p0 -> 0 []
+evwrite e2 -> ok
+preset s4 -> ok
+settle -> ok
+add p0 t3 IN|ET -> ok
+recv s4 2 -> IOE
+sclose s1 -> ok
+unhold s1 -> ok
+evwrite e2 -> ok
+mod p0 e2 IN -> ok
+recv s4 21 -> -1
+recv s4 18 -> -1
+poll p0 -> 1 [e2:IN]
+recv s4 10 -> -1
+sclose s4 -> ok
+poll p0 -> 1 [e2:IN]
+poll p0 -> 1 [e2:IN]
+add p0 e2 IN -> IOE
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+reopen s5 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+seed 2
+pnew p0 3 -> ok
+pnew p1 4 -> ok
+pclose p0 -> ok
+poll p1 -> 0 []
+poll p1 -> 0 []
+poll p1 -> 0 []
+poll p1 -> 0 []
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+recv s2 40 -> -1
+poll p1 -> 0 []
+recv s2 40 -> -1
+send s2 15 -> IOE
+settle -> ok
+send s2 34 -> IOE
+settle -> ok
+send s2 27 -> IOE
+settle -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+hold s3 -> ok
+poll p1 -> 0 []
+psend s3 29 -> ok
+settle -> ok
+evnew e4 -> ok
+reopen s3 s5 -> connect=false reuse
+settle -> ok
+finish s5 -> true
+add p1 e4 IN -> ok
+psend s5 8 -> ok
+settle -> ok
+poll p1 -> 0 []
+sclose s5 -> ok
+unhold s3 -> ok
+recv s2 31 -> -1
+reopen s2 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+add p1 s6 IN|RDHUP|ET -> ok
+evread e4 -> RTE
+evclose e4 -> ok
+del p1 s6 -> ok
+poll p1 -> 0 []
+mod p1 s6 IN|RDHUP -> IOE
+poll p1 -> 0 []
+pnew p7 3 -> ok
+reopen s6 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+pfin s8 -> ok
+settle -> ok
+recv s8 16 -> -1
+recv s8 4 -> -1
+sock s9 -> connect=false
+settle -> ok
+finish s9 -> true
+reopen s9 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+seed 3
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+poll p0 -> 0 []
+recv s1 20 -> -1
+evnew e2 -> ok
+hold s1 -> ok
+recv s1 22 -> -1
+poll p0 -> 0 []
+evwrite e2 -> ok
+del p0 s1 -> IOE
+recv s1 20 -> -1
+mod p0 e2 IN -> IOE
+poll p0 -> 0 []
+del p0 s1 -> IOE
+del p0 e2 -> IOE
+del p0 s1 -> IOE
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+evclose e2 -> ok
+add p0 s3 OUT -> ok
+reopen s1 s4 -> connect=false reuse
+settle -> ok
+finish s4 -> true
+mod p0 s3 IN|RDHUP -> ok
+send s3 36 -> 36
+settle -> ok
+mod p0 s3 IN|OUT|RDHUP -> ok
+poll p0 -> 1 [s3:OUT]
+del p0 s3 -> ok
+recv s3 27 -> 0
+send s3 21 -> 21
+settle -> ok
+reopen s4 s5 -> connect=false reuse
+settle -> ok
+finish s5 -> true
+add p0 s3 OUT -> ok
+evnew e6 -> ok
+poll p0 -> 1 [s3:OUT]
+sclose s3 -> ok
+evwrite e6 -> ok
+add p0 s5 IN|OUT|RDHUP|ET -> ok
+send s5 5 -> 5
+settle -> ok
+unhold s1 -> ok
+evwrite e6 -> ok
+tnew t7 -> ok
+evnew e8 -> ok
+poll p0 -> 1 [s5:OUT]
+sock s9 -> connect=false
+settle -> ok
+finish s9 -> true
+pnew p10 2 -> ok
+poll p10 -> 0 []
+sock s11 -> connect=false
+settle -> ok
+finish s11 -> true
+seed 4
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+hold s1 -> ok
+poll p0 -> 0 []
+recv s1 29 -> -1
+del p0 s1 -> IOE
+reopen s1 s2 -> connect=false reuse
+settle -> ok
+finish s2 -> true
+add p0 s2 IN|RDHUP -> ok
+add p0 s2 IN|OUT|RDHUP|ET -> IOE
+del p0 s2 -> ok
+add p0 s2 IN|OUT|RDHUP|ET -> ok
+unhold s1 -> ok
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+add p0 s2 IN|OUT|RDHUP|ET -> IOE
+reopen s3 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+poll p0 -> 1 [s2:OUT]
+add p0 s2 OUT -> IOE
+psend s4 25 -> ok
+settle -> ok
+del p0 s2 -> ok
+psend s4 10 -> ok
+settle -> ok
+reopen s4 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+poll p0 -> 0 []
+sock s6 -> connect=false
+settle -> ok
+finish s6 -> true
+tnew t7 -> ok
+reopen s2 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+fill s5 -> full
+settle -> ok
+sendq s5 -> would block
+poll p0 -> 0 []
+pnew p9 3 -> ok
+mod p9 t7 IN|ET -> IOE
+psend s6 12 -> ok
+settle -> ok
+psend s8 6 -> ok
+settle -> ok
+evnew e10 -> ok
+psend s8 17 -> ok
+settle -> ok
+add p9 s8 IN|OUT|RDHUP|ET -> ok
+add p0 e10 IN|ET -> ok
+poll p9 -> 1 [s8:IN|OUT]
+evnew e11 -> ok
+evnew e12 -> ok
+seed 5
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+evnew e2 -> ok
+evclose e2 -> ok
+evnew e3 -> ok
+recv s1 24 -> -1
+recv s1 29 -> -1
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+add p0 s1 IN|OUT|RDHUP -> ok
+hold s1 -> ok
+poll p0 -> 1 [s1:IN|OUT|HUP|RDHUP]
+evnew e5 -> ok
+send s1 8 -> IOE
+settle -> ok
+recv s4 10 -> 0
+sclose s4 -> ok
+poll p0 -> 1 [s1:IN|OUT|HUP|RDHUP]
+reopen s1 s6 -> connect=false reuse
+settle -> ok
+finish s6 -> true
+psend s6 34 -> ok
+settle -> ok
+send s6 31 -> 31
+settle -> ok
+fill s6 -> full
+settle -> ok
+sendq s6 -> would block
+poll p0 -> 1 [s6:IN|OUT|HUP|RDHUP]
+recv s6 6 -> 6
+unhold s1 -> ok
+recv s6 33 -> 28
+evwrite e5 -> ok
+psend s6 12 -> ok
+settle -> ok
+mod p0 e3 IN -> IOE
+sclose s6 -> ok
+evclose e5 -> ok
+evclose e3 -> ok
+poll p0 -> 0 []
+sockref s7 -> connect=false
+settle -> ok
+finish s7 -> IOE
+poll p0 -> 0 []
+sclose s7 -> ok
+poll p0 -> 0 []
+evnew e8 -> ok
+poll p0 -> 0 []
+evclose e8 -> ok
+sockref s9 -> connect=false
+settle -> ok
+finish s9 -> IOE
+poll p0 -> 0 []
+evnew e10 -> ok
+add p0 e10 IN|ET -> ok
+recv s9 21 -> -1
+seed 6
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+add p0 s1 IN|RDHUP -> ok
+mod p0 s1 IN|OUT|RDHUP -> ok
+hold s1 -> ok
+poll p0 -> 1 [s1:IN|OUT|HUP|RDHUP]
+del p0 s1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+add p0 s1 IN|RDHUP|ET -> ok
+add p0 s2 IN|OUT|RDHUP -> ok
+recv s1 34 -> -1
+poll p0 -> 2 [s1:IN|HUP|RDHUP, s2:IN|OUT|HUP|RDHUP]
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+recv s3 35 -> -1
+del p0 s2 -> ok
+evnew e4 -> ok
+evclose e4 -> ok
+sclose s2 -> ok
+poll p0 -> 0 []
+recv s1 34 -> -1
+reopen s1 s5 -> connect=false reuse
+settle -> ok
+finish s5 -> true
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+recv s5 21 -> 0
+pnew p7 1 -> ok
+recv s6 36 -> -1
+psend s5 30 -> ok
+settle -> ok
+add p7 s3 IN|RDHUP|ET -> ok
+send s6 39 -> IOE
+settle -> ok
+evnew e8 -> ok
+add p7 e8 IN|ET -> ok
+recv s6 15 -> -1
+unhold s1 -> ok
+tnew t9 -> ok
+add p0 s6 OUT -> ok
+poll p0 -> 1 [s6:OUT|HUP]
+poll p7 -> 1 [s3:IN|HUP|RDHUP]
+reopen s3 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+fill s10 -> full
+settle -> ok
+sendq s10 -> would block
+recv s6 12 -> -1
+evread e8 -> RTE
+pfin s10 -> ok
+settle -> ok
+seed 7
+pnew p0 3 -> ok
+poll p0 -> 0 []
+evnew e1 -> ok
+tnew t2 -> ok
+evclose e1 -> ok
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+sclose s3 -> ok
+evnew e4 -> ok
+evclose e4 -> ok
+del p0 t2 -> IOE
+sockref s5 -> connect=false
+settle -> ok
+finish s5 -> IOE
+add p0 t2 IN|ET -> ok
+send s5 4 -> IOE
+settle -> ok
+sclose s5 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sock s6 -> connect=false
+settle -> ok
+finish s6 -> true
+evnew e7 -> ok
+del p0 s6 -> IOE
+sclose s6 -> ok
+evclose e7 -> ok
+sockref s8 -> connect=false
+settle -> ok
+finish s8 -> IOE
+evnew e9 -> ok
+recv s8 8 -> -1
+pnew p10 3 -> ok
+reopen s8 s11 -> connect=false
+settle -> ok
+finish s11 -> true
+recv s11 13 -> 0
+poll p0 -> 0 []
+poll p10 -> 0 []
+poll p0 -> 0 []
+poll p0 -> 0 []
+fill s11 -> full
+settle -> ok
+sendq s11 -> would block
+poll p0 -> 0 []
+hold s11 -> ok
+waitn p0 t2 500 -> 1 [t2:IN]
+settle -> ok
+add p10 t2 IN|ET -> ok
+waitn p0 t2 500 -> 1 [t2:IN]
+settle -> ok
+evclose e9 -> ok
+recv s11 21 -> 0
+psend s11 39 -> ok
+settle -> ok
+add p10 t2 IN|ET -> IOE
+waitn p0 t2 500 -> 1 [t2:IN]
+settle -> ok
+poll p0 -> 0 []
+seed 8
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+sock s2 -> connect=false
+settle -> ok
+finish s2 -> true
+psend s2 39 -> ok
+settle -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+reopen s1 s3 -> connect=false
+settle -> ok
+finish s3 -> true
+psend s3 29 -> ok
+settle -> ok
+hold s2 -> ok
+reopen s3 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+add p0 s2 OUT -> ok
+tnew t5 -> ok
+psend s2 36 -> ok
+settle -> ok
+poll p0 -> 1 [s2:OUT]
+psend s2 2 -> ok
+settle -> ok
+del p0 t5 -> IOE
+pnew p6 1 -> ok
+recv s4 33 -> 0
+add p6 s2 IN|RDHUP|ET -> ok
+poll p6 -> 1 [s2:IN]
+sock s7 -> connect=false
+settle -> ok
+finish s7 -> true
+psend s7 27 -> ok
+settle -> ok
+add p6 s4 IN|OUT|RDHUP|ET -> ok
+psend s7 20 -> ok
+settle -> ok
+add p0 s2 IN|OUT|RDHUP -> IOE
+psend s7 18 -> ok
+settle -> ok
+poll p0 -> 1 [s2:OUT]
+add p6 s4 IN|RDHUP -> IOE
+poll p0 -> 1 [s2:OUT]
+del p6 s2 -> ok
+sclose s2 -> ok
+psend s7 23 -> ok
+settle -> ok
+poll p6 -> 1 [s4:OUT]
+send s7 40 -> 40
+settle -> ok
+reopen s4 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+sock s9 -> connect=false
+settle -> ok
+finish s9 -> true
+mod p0 s8 IN|RDHUP -> IOE
+seed 9
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+mod p0 s1 IN|OUT|RDHUP|ET -> IOE
+reopen s1 s2 -> connect=false
+settle -> ok
+finish s2 -> true
+recv s2 7 -> 0
+poll p0 -> 0 []
+psend s2 19 -> ok
+settle -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+send s3 7 -> 7
+settle -> ok
+mod p0 s3 OUT -> IOE
+tnew t5 -> ok
+psend s2 18 -> ok
+settle -> ok
+pnew p6 3 -> ok
+psend s3 11 -> ok
+settle -> ok
+mod p0 s2 IN|RDHUP -> IOE
+psend s3 3 -> ok
+settle -> ok
+del p6 s2 -> IOE
+poll p6 -> 0 []
+evnew e7 -> ok
+recv s3 29 -> 14
+hold s3 -> ok
+recv s2 1 -> 1
+sclose s4 -> ok
+sockref s8 -> connect=false
+settle -> ok
+finish s8 -> IOE
+add p6 s8 OUT -> ok
+psend s2 33 -> ok
+settle -> ok
+del p6 t5 -> IOE
+psend s2 36 -> ok
+settle -> ok
+evread e7 -> RTE
+reopen s2 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+poll p0 -> 0 []
+recv s9 20 -> 0
+mod p6 s9 OUT -> IOE
+pclose p0 -> ok
+pfin s3 -> ok
+settle -> ok
+mod p6 s8 IN|RDHUP|ET -> ok
+reopen s9 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+seed 10
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+sclose s1 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+poll p0 -> 0 []
+poll p0 -> 0 []
+poll p0 -> 0 []
+evnew e2 -> ok
+poll p0 -> 0 []
+pnew p3 1 -> ok
+poll p3 -> 0 []
+evclose e2 -> ok
+pclose p3 -> ok
+poll p0 -> 0 []
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+hold s4 -> ok
+recv s4 37 -> -1
+poll p0 -> 0 []
+recv s4 36 -> -1
+recv s4 18 -> -1
+del p0 s4 -> IOE
+recv s4 2 -> -1
+poll p0 -> 0 []
+tnew t5 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sock s6 -> connect=false
+settle -> ok
+finish s6 -> true
+recv s6 9 -> 0
+recv s6 17 -> 0
+recv s4 5 -> -1
+psend s6 20 -> ok
+settle -> ok
+sock s7 -> connect=false
+settle -> ok
+finish s7 -> true
+send s6 9 -> 9
+settle -> ok
+add p0 s7 IN|RDHUP|ET -> ok
+add p0 s4 IN|OUT|RDHUP|ET -> ok
+add p0 s4 IN|OUT|RDHUP -> IOE
+poll p0 -> 1 [s4:IN|OUT|HUP|RDHUP]
+reopen s6 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+poll p0 -> 0 []
+mod p0 t5 IN|ET -> IOE
+poll p0 -> 0 []
+preset s8 -> ok
+settle -> ok
+del p0 t5 -> IOE
+poll p0 -> 0 []
+recv s8 37 -> IOE
+pnew p9 1 -> ok
+seed 11
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+reopen s1 s2 -> connect=false
+settle -> ok
+finish s2 -> true
+del p0 s2 -> IOE
+del p0 s2 -> IOE
+mod p0 s2 IN|OUT|RDHUP -> IOE
+recv s2 9 -> 0
+psend s2 6 -> ok
+settle -> ok
+tnew t3 -> ok
+mod p0 s2 IN|RDHUP|ET -> IOE
+add p0 t3 IN|ET -> ok
+pfin s2 -> ok
+settle -> ok
+recv s2 9 -> 6
+poll p0 -> 0 []
+sclose s2 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+poll p0 -> 0 []
+waitn p0 t3 500 -> 1 [t3:IN]
+settle -> ok
+poll p0 -> 0 []
+add p0 t3 IN|ET -> IOE
+waitn p0 t3 500 -> 1 [t3:IN]
+settle -> ok
+poll p0 -> 0 []
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+poll p0 -> 0 []
+mod p0 s4 IN|OUT|RDHUP -> IOE
+recv s4 35 -> -1
+poll p0 -> 0 []
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+psend s5 13 -> ok
+settle -> ok
+pnew p6 3 -> ok
+poll p6 -> 0 []
+sock s7 -> connect=false
+settle -> ok
+finish s7 -> true
+poll p0 -> 0 []
+poll p0 -> 0 []
+waitn p0 t3 500 -> 1 [t3:IN]
+settle -> ok
+waitn p0 t3 500 -> 1 [t3:IN]
+settle -> ok
+mod p0 s5 IN|OUT|RDHUP|ET -> IOE
+poll p6 -> 0 []
+del p0 s4 -> IOE
+del p0 s7 -> IOE
+send s5 11 -> 11
+settle -> ok
+seed 12
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 25 -> -1
+sclose s1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+recv s2 33 -> -1
+tnew t3 -> ok
+recv s2 5 -> -1
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+recv s4 4 -> -1
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+poll p0 -> 0 []
+poll p0 -> 0 []
+recv s2 38 -> -1
+recv s5 39 -> 0
+psend s5 25 -> ok
+settle -> ok
+psend s5 1 -> ok
+settle -> ok
+send s2 6 -> IOE
+settle -> ok
+mod p0 s4 IN|RDHUP -> IOE
+recv s5 13 -> 13
+poll p0 -> 0 []
+psend s5 36 -> ok
+settle -> ok
+poll p0 -> 0 []
+psend s5 14 -> ok
+settle -> ok
+recv s4 21 -> -1
+poll p0 -> 0 []
+reopen s2 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+psend s5 1 -> ok
+settle -> ok
+sclose s4 -> ok
+recv s5 29 -> 29
+recv s6 1 -> 0
+psend s5 16 -> ok
+settle -> ok
+recv s5 10 -> 10
+send s6 6 -> 6
+settle -> ok
+pnew p7 4 -> ok
+psend s5 37 -> ok
+settle -> ok
+poll p0 -> 0 []
+send s6 36 -> 36
+settle -> ok
+sock s8 -> connect=false
+settle -> ok
+finish s8 -> true
+seed 13
+pnew p0 3 -> ok
+tnew t1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+poll p0 -> 0 []
+pnew p3 1 -> ok
+add p0 t1 IN|ET -> ok
+poll p3 -> 0 []
+reopen s2 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+recv s4 10 -> 0
+waitn p0 t1 500 -> 1 [t1:IN]
+settle -> ok
+waitn p0 t1 500 -> 1 [t1:IN]
+settle -> ok
+send s4 13 -> 13
+settle -> ok
+hold s4 -> ok
+add p3 s4 IN|OUT|RDHUP -> ok
+reopen s4 s5 -> connect=false reuse
+settle -> ok
+finish s5 -> true
+pfin s4 -> ok
+settle -> ok
+poll p0 -> 0 []
+psend s5 30 -> ok
+settle -> ok
+recv s5 34 -> 30
+del p0 t1 -> ok
+pclose p0 -> ok
+pnew p6 4 -> ok
+psend s5 21 -> ok
+settle -> ok
+reopen s5 s7 -> connect=false reuse
+settle -> ok
+finish s7 -> true
+evnew e8 -> ok
+poll p6 -> 0 []
+sclose s7 -> ok
+evclose e8 -> ok
+add p3 t1 IN|ET -> ok
+mod p6 t1 IN|ET -> IOE
+sockref s9 -> connect=false reuse
+settle -> ok
+finish s9 -> IOE
+unhold s4 -> ok
+recv s9 40 -> -1
+evnew e10 -> ok
+reopen s9 s11 -> connect=false
+settle -> ok
+finish s11 -> true
+evwrite e10 -> ok
+psend s11 1 -> ok
+settle -> ok
+sclose s11 -> ok
+evclose e10 -> ok
+add p3 t1 IN|ET -> IOE
+sock s12 -> connect=false
+settle -> ok
+finish s12 -> true
+seed 14
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+poll p0 -> 0 []
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+recv s1 14 -> -1
+send s1 18 -> IOE
+settle -> ok
+poll p0 -> 0 []
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+reopen s2 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+hold s3 -> ok
+poll p0 -> 0 []
+add p0 s1 OUT -> ok
+add p0 s4 IN|RDHUP -> ok
+reopen s1 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+add p0 s4 IN|OUT|RDHUP -> IOE
+poll p0 -> 0 []
+send s4 34 -> 34
+settle -> ok
+psend s4 33 -> ok
+settle -> ok
+psend s4 34 -> ok
+settle -> ok
+poll p0 -> 1 [s4:IN]
+evnew e6 -> ok
+poll p0 -> 1 [s4:IN]
+pfin s4 -> ok
+settle -> ok
+psend s5 28 -> ok
+settle -> ok
+add p0 e6 IN -> ok
+recv s4 17 -> 17
+reopen s5 s7 -> connect=false
+settle -> ok
+finish s7 -> true
+recv s3 32 -> -1
+sclose s3 -> ok
+add p0 s4 OUT -> IOE
+sock s8 -> connect=false reuse
+settle -> ok
+finish s8 -> true
+mod p0 s7 IN|RDHUP|ET -> IOE
+tnew t9 -> ok
+recv s7 29 -> 0
+pfin s7 -> ok
+settle -> ok
+reopen s8 s10 -> connect=false reuse
+settle -> ok
+finish s10 -> true
+seed 15
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 6 -> -1
+recv s1 11 -> -1
+hold s1 -> ok
+poll p0 -> 0 []
+recv s1 29 -> -1
+send s1 13 -> IOE
+settle -> ok
+reopen s1 s2 -> connect=false reuse
+settle -> ok
+finish s2 -> true
+psend s2 40 -> ok
+settle -> ok
+recv s2 12 -> 12
+send s2 13 -> 13
+settle -> ok
+poll p0 -> 0 []
+del p0 s2 -> IOE
+poll p0 -> 0 []
+recv s2 40 -> 28
+psend s2 36 -> ok
+settle -> ok
+recv s2 15 -> 15
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+psend s2 17 -> ok
+settle -> ok
+psend s2 28 -> ok
+settle -> ok
+poll p0 -> 0 []
+del p0 s2 -> IOE
+poll p0 -> 0 []
+psend s2 28 -> ok
+settle -> ok
+poll p0 -> 0 []
+recv s3 6 -> -1
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+del p0 s2 -> IOE
+sclose s3 -> ok
+add p0 s2 IN|RDHUP -> ok
+poll p0 -> 1 [s2:IN]
+psend s2 19 -> ok
+settle -> ok
+psend s4 32 -> ok
+settle -> ok
+add p0 s2 IN|RDHUP|ET -> IOE
+del p0 s4 -> IOE
+recv s2 22 -> 22
+mod p0 s2 IN|OUT|RDHUP|ET -> ok
+poll p0 -> 1 [s2:IN|OUT]
+poll p0 -> 0 []
+pfin s4 -> ok
+settle -> ok
+poll p0 -> 0 []
+seed 16
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sock s1 -> connect=false
+settle -> ok
+finish s1 -> true
+recv s1 14 -> 0
+hold s1 -> ok
+poll p0 -> 0 []
+add p0 s1 OUT -> ok
+mod p0 s1 IN|RDHUP -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+poll p0 -> 0 []
+pnew p3 3 -> ok
+poll p0 -> 0 []
+pclose p0 -> ok
+psend s1 8 -> ok
+settle -> ok
+add p3 s1 IN|RDHUP|ET -> ok
+poll p3 -> 1 [s1:IN]
+add p3 s2 IN|RDHUP -> ok
+sclose s1 -> ok
+psend s1 6 -> ok
+settle -> ok
+psend s1 15 -> ok
+settle -> ok
+unhold s1 -> ok
+recv s2 24 -> -1
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+evnew e5 -> ok
+evwrite e5 -> ok
+mod p3 e5 IN|ET -> IOE
+sclose s2 -> ok
+poll p3 -> 0 []
+reopen s4 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+recv s6 29 -> 0
+add p3 s6 IN|RDHUP -> ok
+poll p3 -> 0 []
+psend s6 2 -> ok
+settle -> ok
+reopen s6 s7 -> connect=false
+settle -> ok
+finish s7 -> true
+poll p3 -> 0 []
+add p3 s7 IN|OUT|RDHUP -> ok
+del p3 s7 -> ok
+fill s7 -> full
+settle -> ok
+sendq s7 -> would block
+evnew e8 -> ok
+psend s7 7 -> ok
+settle -> ok
+poll p3 -> 0 []
+poll p3 -> 0 []
+evnew e9 -> ok
+seed 17
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+poll p0 -> 0 []
+evnew e3 -> ok
+recv s1 9 -> -1
+hold s2 -> ok
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+recv s1 19 -> -1
+psend s4 24 -> ok
+settle -> ok
+poll p0 -> 0 []
+evread e3 -> RTE
+mod p0 s2 IN|RDHUP -> IOE
+evwrite e3 -> ok
+reopen s4 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+poll p0 -> 0 []
+poll p0 -> 0 []
+mod p0 s1 IN|RDHUP -> IOE
+evwrite e3 -> ok
+del p0 s5 -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+evnew e6 -> ok
+mod p0 s2 IN|RDHUP -> IOE
+pnew p7 2 -> ok
+psend s5 9 -> ok
+settle -> ok
+evnew e8 -> ok
+poll p0 -> 0 []
+tnew t9 -> ok
+sclose s5 -> ok
+del p7 e3 -> IOE
+del p7 e3 -> IOE
+poll p0 -> 0 []
+poll p7 -> 0 []
+poll p7 -> 0 []
+sclose s2 -> ok
+send s1 38 -> IOE
+settle -> ok
+sclose s1 -> ok
+evclose e8 -> ok
+evclose e3 -> ok
+del p7 e6 -> IOE
+evwrite e6 -> ok
+evwrite e6 -> ok
+evclose e6 -> ok
+poll p7 -> 0 []
+add p0 t9 IN|ET -> ok
+pclose p7 -> ok
+sockref s10 -> connect=false
+settle -> ok
+finish s10 -> IOE
+seed 18
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+evnew e3 -> ok
+evread e3 -> RTE
+recv s2 1 -> -1
+tnew t4 -> ok
+sclose s1 -> ok
+sclose s2 -> ok
+evwrite e3 -> ok
+evclose e3 -> ok
+evnew e5 -> ok
+evclose e5 -> ok
+poll p0 -> 0 []
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+add p0 t4 IN|ET -> ok
+add p0 s6 OUT -> ok
+poll p0 -> 1 [s6:OUT|HUP]
+del p0 s6 -> ok
+recv s6 8 -> -1
+reopen s6 s7 -> connect=false
+settle -> ok
+finish s7 -> true
+psend s7 17 -> ok
+settle -> ok
+mod p0 s7 OUT -> IOE
+add p0 s7 IN|RDHUP -> ok
+recv s7 2 -> 2
+poll p0 -> 1 [s7:IN]
+psend s7 34 -> ok
+settle -> ok
+send s7 23 -> 23
+settle -> ok
+add p0 t4 IN|ET -> IOE
+pfin s7 -> ok
+settle -> ok
+waitn p0 t4 500 -> 1 [s7:IN|ERR|HUP|RDHUP]
+settle -> ok
+recv s7 13 -> 13
+del p0 t4 -> ok
+poll p0 -> 1 [s7:IN|ERR|HUP|RDHUP]
+recv s7 13 -> 13
+sock s8 -> connect=false
+settle -> ok
+finish s8 -> true
+send s7 16 -> IOE
+settle -> ok
+send s8 25 -> 25
+settle -> ok
+sock s9 -> connect=false
+settle -> ok
+finish s9 -> true
+seed 19
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+hold s1 -> ok
+reopen s1 s2 -> connect=false reuse
+settle -> ok
+finish s2 -> true
+poll p0 -> 0 []
+poll p0 -> 0 []
+poll p0 -> 0 []
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+fill s2 -> full
+settle -> ok
+sendq s2 -> would block
+poll p0 -> 0 []
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+unhold s1 -> ok
+psend s3 12 -> ok
+settle -> ok
+reopen s3 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+send s4 29 -> IOE
+settle -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+mod p0 s5 IN|RDHUP|ET -> IOE
+psend s2 6 -> ok
+settle -> ok
+poll p0 -> 0 []
+add p0 s4 IN|OUT|RDHUP|ET -> ok
+psend s2 16 -> ok
+settle -> ok
+del p0 s4 -> ok
+poll p0 -> 0 []
+recv s4 37 -> -1
+recv s5 32 -> 0
+psend s5 33 -> ok
+settle -> ok
+add p0 s4 IN|RDHUP|ET -> ok
+recv s2 9 -> 9
+preset s2 -> ok
+settle -> ok
+psend s5 32 -> ok
+settle -> ok
+psend s5 14 -> ok
+settle -> ok
+reopen s5 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+pfin s6 -> ok
+settle -> ok
+reopen s4 s7 -> connect=false
+settle -> ok
+finish s7 -> true
+seed 20
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+add p0 s1 IN|RDHUP -> ok
+recv s1 34 -> -1
+sclose s1 -> ok
+evnew e2 -> ok
+evnew e3 -> ok
+evclose e3 -> ok
+mod p0 e2 IN|ET -> IOE
+evclose e2 -> ok
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+send s4 18 -> IOE
+settle -> ok
+del p0 s4 -> IOE
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+hold s4 -> ok
+recv s5 34 -> 0
+mod p0 s4 IN|RDHUP|ET -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+psend s5 7 -> ok
+settle -> ok
+reopen s5 s7 -> connect=false
+settle -> ok
+finish s7 -> true
+del p0 s7 -> IOE
+tnew t8 -> ok
+mod p0 s7 IN|RDHUP -> IOE
+poll p0 -> 0 []
+recv s7 27 -> 0
+recv s4 25 -> -1
+evnew e9 -> ok
+add p0 t8 IN|ET -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+add p0 t8 IN|ET -> IOE
+pnew p10 2 -> ok
+evnew e11 -> ok
+add p10 s6 IN|OUT|RDHUP -> ok
+waitn p0 t8 500 -> 1 [t8:IN]
+settle -> ok
+fill s7 -> full
+settle -> ok
+sendq s7 -> would block
+poll p10 -> 1 [s6:IN|OUT|HUP|RDHUP]
+evclose e9 -> ok
+poll p0 -> 0 []
+reopen s4 s12 -> connect=false reuse
+settle -> ok
+finish s12 -> true
+mod p10 s6 OUT -> ok
+seed 21
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+poll p0 -> 0 []
+hold s1 -> ok
+mod p0 s1 IN|RDHUP|ET -> IOE
+evnew e2 -> ok
+poll p0 -> 0 []
+recv s1 13 -> -1
+reopen s1 s3 -> connect=false reuse
+settle -> ok
+finish s3 -> true
+recv s3 19 -> 0
+add p0 s3 IN|OUT|RDHUP -> ok
+poll p0 -> 1 [s3:OUT]
+pnew p4 1 -> ok
+psend s3 19 -> ok
+settle -> ok
+poll p4 -> 0 []
+recv s3 33 -> 19
+poll p0 -> 1 [s3:OUT]
+send s3 3 -> 3
+settle -> ok
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+evwrite e2 -> ok
+sclose s5 -> ok
+recv s3 16 -> 0
+send s3 32 -> 32
+settle -> ok
+send s3 32 -> 32
+settle -> ok
+pfin s3 -> ok
+settle -> ok
+unhold s1 -> ok
+evnew e6 -> ok
+recv s3 39 -> -1
+tnew t7 -> ok
+recv s3 12 -> -1
+del p0 t7 -> IOE
+recv s3 5 -> -1
+recv s3 37 -> -1
+recv s3 4 -> -1
+recv s3 8 -> -1
+recv s3 8 -> -1
+recv s3 34 -> -1
+send s3 35 -> IOE
+settle -> ok
+add p0 e6 IN -> ok
+evwrite e2 -> ok
+poll p0 -> 1 [s3:IN|OUT|HUP|RDHUP]
+evwrite e2 -> ok
+sockref s8 -> connect=false
+settle -> ok
+finish s8 -> IOE
+poll p0 -> 1 [s3:IN|OUT|HUP|RDHUP]
+add p0 s8 OUT -> ok
+sclose s8 -> ok
+seed 22
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+reopen s1 s2 -> connect=false
+settle -> ok
+finish s2 -> true
+poll p0 -> 0 []
+psend s2 2 -> ok
+settle -> ok
+psend s2 12 -> ok
+settle -> ok
+poll p0 -> 0 []
+reopen s2 s3 -> connect=false
+settle -> ok
+finish s3 -> true
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+poll p0 -> 0 []
+fill s3 -> full
+settle -> ok
+sendq s3 -> would block
+tnew t5 -> ok
+psend s3 3 -> ok
+settle -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+pnew p6 2 -> ok
+add p6 s4 IN|OUT|RDHUP|ET -> ok
+psend s3 23 -> ok
+settle -> ok
+psend s3 23 -> ok
+settle -> ok
+poll p6 -> 1 [s4:IN|OUT|HUP|RDHUP]
+del p6 t5 -> IOE
+sockref s7 -> connect=false
+settle -> ok
+finish s7 -> IOE
+del p0 s4 -> IOE
+psend s3 31 -> ok
+settle -> ok
+recv s7 21 -> -1
+hold s7 -> ok
+add p0 s4 IN|RDHUP|ET -> ok
+recv s7 29 -> -1
+reopen s3 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+add p0 s8 IN|RDHUP|ET -> ok
+psend s8 17 -> ok
+settle -> ok
+poll p6 -> 0 []
+evnew e9 -> ok
+add p0 s7 OUT -> ok
+psend s8 31 -> ok
+settle -> ok
+evread e9 -> RTE
+reopen s8 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+seed 23
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+evnew e2 -> ok
+send s1 4 -> IOE
+settle -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+hold s3 -> ok
+recv s3 8 -> 0
+pfin s3 -> ok
+settle -> ok
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+evnew e5 -> ok
+psend s4 18 -> ok
+settle -> ok
+pnew p6 2 -> ok
+send s1 25 -> IOE
+settle -> ok
+evwrite e5 -> ok
+del p0 s4 -> IOE
+evwrite e5 -> ok
+psend s4 27 -> ok
+settle -> ok
+psend s4 37 -> ok
+settle -> ok
+poll p0 -> 0 []
+poll p6 -> 0 []
+del p0 s3 -> IOE
+add p0 e2 IN -> ok
+poll p6 -> 0 []
+recv s3 30 -> -1
+add p6 e5 IN|ET -> ok
+mod p6 s1 OUT -> IOE
+reopen s4 s7 -> connect=false
+settle -> ok
+finish s7 -> true
+evread e5 -> ok
+pfin s7 -> ok
+settle -> ok
+add p0 s7 OUT -> ok
+reopen s3 s8 -> connect=false reuse
+settle -> ok
+finish s8 -> true
+poll p0 -> 1 [s7:OUT]
+add p0 s7 IN|OUT|RDHUP|ET -> IOE
+recv s1 28 -> -1
+unhold s3 -> ok
+add p0 s8 IN|OUT|RDHUP -> ok
+poll p0 -> 2 [s7:OUT, s8:OUT]
+evclose e2 -> ok
+tnew t9 -> ok
+poll p6 -> 0 []
+pclose p0 -> ok
+sclose s8 -> ok
+poll p6 -> 0 []
+seed 24
+pnew p0 3 -> ok
+tnew t1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+mod p0 s2 IN|OUT|RDHUP -> IOE
+poll p0 -> 0 []
+add p0 t1 IN|ET -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+add p0 t1 IN|ET -> IOE
+del p0 s2 -> IOE
+reopen s2 s3 -> connect=false
+settle -> ok
+finish s3 -> true
+poll p0 -> 0 []
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+waitn p0 t1 500 -> 1 [t1:IN]
+settle -> ok
+reopen s4 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+sock s6 -> connect=false
+settle -> ok
+finish s6 -> true
+pnew p7 4 -> ok
+poll p0 -> 0 []
+sclose s5 -> ok
+psend s3 34 -> ok
+settle -> ok
+poll p7 -> 0 []
+psend s3 10 -> ok
+settle -> ok
+send s3 27 -> 27
+settle -> ok
+add p7 t1 IN|ET -> ok
+sock s8 -> connect=false
+settle -> ok
+finish s8 -> true
+waitn p0 t1 500 -> 1 [t1:IN]
+settle -> ok
+poll p7 -> 1 [t1:IN]
+mod p7 s3 IN|RDHUP -> IOE
+fill s6 -> full
+settle -> ok
+sendq s6 -> would block
+sclose s8 -> ok
+pfin s3 -> ok
+settle -> ok
+poll p7 -> 0 []
+poll p7 -> 0 []
+add p7 s3 IN|RDHUP|ET -> ok
+psend s6 1 -> ok
+settle -> ok
+sock s9 -> connect=false
+settle -> ok
+finish s9 -> true
+mod p7 s3 IN|RDHUP -> ok
+seed 25
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+add p0 s1 IN|OUT|RDHUP|ET -> ok
+tnew t2 -> ok
+sclose s1 -> ok
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+recv s3 2 -> -1
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+reopen s4 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+psend s5 39 -> ok
+settle -> ok
+pfin s5 -> ok
+settle -> ok
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+poll p0 -> 0 []
+evnew e7 -> ok
+evnew e8 -> ok
+evwrite e7 -> ok
+recv s3 39 -> -1
+poll p0 -> 0 []
+recv s5 36 -> 36
+recv s5 35 -> 3
+poll p0 -> 0 []
+add p0 e7 IN|ET -> ok
+mod p0 s5 IN|OUT|RDHUP|ET -> IOE
+send s5 5 -> 5
+settle -> ok
+pnew p9 1 -> ok
+recv s3 28 -> -1
+recv s3 3 -> -1
+add p9 e8 IN -> ok
+recv s5 32 -> -1
+sclose s3 -> ok
+evnew e10 -> ok
+recv s6 9 -> -1
+del p0 e7 -> ok
+poll p0 -> 0 []
+sock s11 -> connect=false
+settle -> ok
+finish s11 -> true
+recv s5 1 -> -1
+pfin s11 -> ok
+settle -> ok
+add p0 e7 IN -> ok
+poll p0 -> 1 [e7:IN]
+del p9 s6 -> IOE
+poll p9 -> 0 []
+seed 26
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 13 -> -1
+poll p0 -> 0 []
+reopen s1 s2 -> connect=false
+settle -> ok
+finish s2 -> true
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+reopen s3 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+psend s2 25 -> ok
+settle -> ok
+recv s2 9 -> 9
+add p0 s2 IN|OUT|RDHUP|ET -> ok
+preset s4 -> ok
+settle -> ok
+poll p0 -> 1 [s2:IN|OUT]
+evnew e5 -> ok
+poll p0 -> 0 []
+psend s2 24 -> ok
+settle -> ok
+hold s4 -> ok
+poll p0 -> 1 [s2:IN|OUT]
+psend s2 27 -> ok
+settle -> ok
+pnew p6 2 -> ok
+mod p6 s2 OUT -> IOE
+evnew e7 -> ok
+tnew t8 -> ok
+poll p6 -> 0 []
+reopen s4 s9 -> connect=false reuse
+settle -> ok
+finish s9 -> true
+pclose p0 -> ok
+sock s10 -> connect=false
+settle -> ok
+finish s10 -> true
+poll p6 -> 0 []
+del p6 e5 -> IOE
+evnew e11 -> ok
+reopen s10 s12 -> connect=false
+settle -> ok
+finish s12 -> true
+del p6 e7 -> IOE
+recv s12 26 -> 0
+psend s9 37 -> ok
+settle -> ok
+send s9 11 -> 11
+settle -> ok
+poll p6 -> 0 []
+pnew p13 1 -> ok
+add p13 s12 IN|OUT|RDHUP|ET -> ok
+reopen s12 s14 -> connect=false
+settle -> ok
+finish s14 -> true
+seed 27
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 32 -> -1
+recv s1 35 -> -1
+evnew e2 -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+psend s3 1 -> ok
+settle -> ok
+hold s1 -> ok
+tnew t4 -> ok
+reopen s1 s5 -> connect=false reuse
+settle -> ok
+finish s5 -> true
+send s3 17 -> 17
+settle -> ok
+evwrite e2 -> ok
+del p0 s5 -> IOE
+unhold s1 -> ok
+recv s5 1 -> 0
+pfin s3 -> ok
+settle -> ok
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+pnew p7 3 -> ok
+sclose s5 -> ok
+poll p7 -> 0 []
+poll p7 -> 0 []
+recv s3 24 -> 1
+poll p0 -> 0 []
+add p7 e2 IN|ET -> ok
+reopen s3 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+add p7 e2 IN|ET -> IOE
+poll p0 -> 0 []
+reopen s8 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+pfin s9 -> ok
+settle -> ok
+send s6 9 -> IOE
+settle -> ok
+sock s10 -> connect=false
+settle -> ok
+finish s10 -> true
+poll p7 -> 1 [e2:IN]
+mod p7 s9 IN|RDHUP|ET -> IOE
+evclose e2 -> ok
+del p7 t4 -> IOE
+mod p7 s10 IN|OUT|RDHUP|ET -> IOE
+psend s10 21 -> ok
+settle -> ok
+mod p0 s10 IN|RDHUP -> IOE
+poll p0 -> 0 []
+reopen s10 s11 -> connect=false
+settle -> ok
+finish s11 -> true
+seed 28
+pnew p0 3 -> ok
+evnew e1 -> ok
+poll p0 -> 0 []
+tnew t2 -> ok
+evnew e3 -> ok
+evnew e4 -> ok
+evclose e4 -> ok
+evclose e3 -> ok
+evclose e1 -> ok
+sockref s5 -> connect=false
+settle -> ok
+finish s5 -> IOE
+recv s5 3 -> -1
+recv s5 21 -> -1
+add p0 s5 IN|RDHUP -> ok
+sock s6 -> connect=false
+settle -> ok
+finish s6 -> true
+hold s5 -> ok
+pnew p7 3 -> ok
+sock s8 -> connect=false
+settle -> ok
+finish s8 -> true
+poll p0 -> 1 [s5:IN|HUP|RDHUP]
+add p7 s6 IN|RDHUP|ET -> ok
+send s8 5 -> 5
+settle -> ok
+psend s6 30 -> ok
+settle -> ok
+pclose p0 -> ok
+poll p7 -> 1 [s6:IN]
+del p7 s5 -> IOE
+psend s6 33 -> ok
+settle -> ok
+send s6 27 -> 27
+settle -> ok
+mod p7 t2 IN|ET -> IOE
+add p7 t2 IN|ET -> ok
+reopen s8 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+psend s9 40 -> ok
+settle -> ok
+pnew p10 4 -> ok
+evnew e11 -> ok
+add p7 s5 OUT -> ok
+poll p10 -> 0 []
+poll p7 -> 2 [s5:OUT|HUP, s6:IN]
+poll p10 -> 0 []
+poll p10 -> 0 []
+reopen s5 s12 -> connect=false reuse
+settle -> ok
+finish s12 -> true
+psend s12 10 -> ok
+settle -> ok
+evnew e13 -> ok
+recv s6 11 -> 11
+psend s6 12 -> ok
+settle -> ok
+unhold s5 -> ok
+seed 29
+pnew p0 3 -> ok
+evnew e1 -> ok
+evread e1 -> RTE
+sock s2 -> connect=false
+settle -> ok
+finish s2 -> true
+evwrite e1 -> ok
+evclose e1 -> ok
+pfin s2 -> ok
+settle -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+psend s3 22 -> ok
+settle -> ok
+psend s3 14 -> ok
+settle -> ok
+poll p0 -> 0 []
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+poll p0 -> 0 []
+tnew t5 -> ok
+pnew p6 4 -> ok
+poll p6 -> 0 []
+pclose p0 -> ok
+poll p6 -> 0 []
+poll p6 -> 0 []
+poll p6 -> 0 []
+psend s4 30 -> ok
+settle -> ok
+poll p6 -> 0 []
+psend s3 20 -> ok
+settle -> ok
+recv s2 31 -> -1
+send s3 12 -> 12
+settle -> ok
+add p6 s3 IN|OUT|RDHUP|ET -> ok
+poll p6 -> 1 [s3:IN|OUT]
+psend s4 26 -> ok
+settle -> ok
+add p6 s2 IN|RDHUP|ET -> ok
+psend s3 5 -> ok
+settle -> ok
+poll p6 -> 2 [s2:IN|RDHUP, s3:IN|OUT]
+send s3 23 -> 23
+settle -> ok
+recv s3 31 -> 31
+evnew e7 -> ok
+send s4 15 -> 15
+settle -> ok
+send s2 5 -> 5
+settle -> ok
+sclose s2 -> ok
+del p6 s4 -> IOE
+poll p6 -> 0 []
+evwrite e7 -> ok
+sclose s4 -> ok
+psend s3 19 -> ok
+settle -> ok
+seed 30
+pnew p0 3 -> ok
+evnew e1 -> ok
+evnew e2 -> ok
+add p0 e2 IN|ET -> ok
+evwrite e1 -> ok
+evnew e3 -> ok
+poll p0 -> 0 []
+evclose e3 -> ok
+evclose e1 -> ok
+poll p0 -> 0 []
+add p0 e2 IN -> IOE
+evnew e4 -> ok
+evclose e2 -> ok
+evclose e4 -> ok
+sockref s5 -> connect=false
+settle -> ok
+finish s5 -> IOE
+sclose s5 -> ok
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+sock s7 -> connect=false
+settle -> ok
+finish s7 -> true
+add p0 s6 OUT -> ok
+sockref s8 -> connect=false
+settle -> ok
+finish s8 -> IOE
+evnew e9 -> ok
+poll p0 -> 1 [s6:OUT|HUP]
+recv s8 31 -> -1
+poll p0 -> 1 [s6:OUT|HUP]
+poll p0 -> 1 [s6:OUT|HUP]
+add p0 s8 IN|OUT|RDHUP -> ok
+evread e9 -> RTE
+psend s7 8 -> ok
+settle -> ok
+evnew e10 -> ok
+reopen s6 s11 -> connect=false
+settle -> ok
+finish s11 -> true
+recv s7 33 -> 8
+psend s7 37 -> ok
+settle -> ok
+evnew e12 -> ok
+psend s11 37 -> ok
+settle -> ok
+hold s8 -> ok
+poll p0 -> 1 [s8:IN|OUT|HUP|RDHUP]
+tnew t13 -> ok
+pfin s7 -> ok
+settle -> ok
+evread e9 -> RTE
+reopen s7 s14 -> connect=false
+settle -> ok
+finish s14 -> true
+send s8 24 -> IOE
+settle -> ok
+recv s14 38 -> 0
+reopen s11 s15 -> connect=false
+settle -> ok
+finish s15 -> true
+seed 31
+pnew p0 3 -> ok
+poll p0 -> 0 []
+evnew e1 -> ok
+poll p0 -> 0 []
+evclose e1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+poll p0 -> 0 []
+reopen s2 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+tnew t5 -> ok
+psend s4 28 -> ok
+settle -> ok
+sclose s3 -> ok
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+psend s4 36 -> ok
+settle -> ok
+send s6 16 -> IOE
+settle -> ok
+send s4 6 -> 6
+settle -> ok
+poll p0 -> 0 []
+add p0 t5 IN|ET -> ok
+psend s4 30 -> ok
+settle -> ok
+sockref s7 -> connect=false
+settle -> ok
+finish s7 -> IOE
+poll p0 -> 0 []
+send s7 17 -> IOE
+settle -> ok
+psend s4 17 -> ok
+settle -> ok
+psend s4 2 -> ok
+settle -> ok
+psend s4 33 -> ok
+settle -> ok
+pnew p8 3 -> ok
+waitn p0 t5 500 -> 1 [t5:IN]
+settle -> ok
+psend s4 15 -> ok
+settle -> ok
+add p8 s4 IN|RDHUP -> ok
+pfin s4 -> ok
+settle -> ok
+recv s7 30 -> -1
+waitn p0 t5 500 -> 1 [t5:IN]
+settle -> ok
+reopen s7 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+add p0 s4 IN|OUT|RDHUP|ET -> ok
+recv s4 34 -> 34
+seed 32
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 40 -> -1
+evnew e2 -> ok
+poll p0 -> 0 []
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+evclose e2 -> ok
+recv s3 27 -> -1
+recv s1 7 -> -1
+sclose s3 -> ok
+poll p0 -> 0 []
+hold s1 -> ok
+recv s1 33 -> -1
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+del p0 s4 -> IOE
+tnew t5 -> ok
+evnew e6 -> ok
+evnew e7 -> ok
+reopen s1 s8 -> connect=false reuse
+settle -> ok
+finish s8 -> true
+evnew e9 -> ok
+evread e7 -> RTE
+evclose e7 -> ok
+add p0 e9 IN|ET -> ok
+unhold s1 -> ok
+reopen s4 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+preset s8 -> ok
+settle -> ok
+reopen s10 s11 -> connect=false
+settle -> ok
+finish s11 -> true
+poll p0 -> 0 []
+sclose s11 -> ok
+add p0 s8 IN|OUT|RDHUP|ET -> ok
+evread e9 -> RTE
+evwrite e6 -> ok
+poll p0 -> 1 [s8:IN|OUT|ERR|HUP|RDHUP]
+evread e9 -> RTE
+mod p0 e9 IN -> ok
+reopen s8 s12 -> connect=false
+settle -> ok
+finish s12 -> true
+evclose e6 -> ok
+add p0 s12 IN|OUT|RDHUP|ET -> ok
+evread e9 -> RTE
+poll p0 -> 1 [s12:OUT]
+sclose s12 -> ok
+add p0 t5 IN|ET -> ok
+waitn p0 t5 500 -> 1 [t5:IN]
+settle -> ok
+del p0 e9 -> ok
+seed 33
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+send s1 19 -> IOE
+settle -> ok
+pnew p2 2 -> ok
+hold s1 -> ok
+send s1 35 -> IOE
+settle -> ok
+add p0 s1 IN|RDHUP -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+reopen s1 s4 -> connect=false reuse
+settle -> ok
+finish s4 -> true
+mod p0 s3 IN|OUT|RDHUP|ET -> IOE
+pfin s4 -> ok
+settle -> ok
+evnew e5 -> ok
+recv s4 30 -> -1
+poll p0 -> 1 [s4:IN|HUP|RDHUP]
+psend s3 32 -> ok
+settle -> ok
+evnew e6 -> ok
+recv s4 9 -> -1
+psend s3 30 -> ok
+settle -> ok
+psend s3 30 -> ok
+settle -> ok
+del p2 e6 -> IOE
+recv s3 6 -> 6
+add p0 s3 IN|RDHUP|ET -> ok
+evwrite e5 -> ok
+poll p2 -> 0 []
+poll p0 -> 2 [s3:IN, s4:IN|HUP|RDHUP]
+mod p0 s3 IN|RDHUP|ET -> ok
+sockref s7 -> connect=false
+settle -> ok
+finish s7 -> IOE
+add p0 e6 IN|ET -> ok
+unhold s1 -> ok
+add p2 e5 IN -> ok
+psend s3 15 -> ok
+settle -> ok
+recv s7 5 -> -1
+add p2 e5 IN|ET -> IOE
+reopen s7 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+sclose s4 -> ok
+reopen s3 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+recv s9 2 -> 0
+tnew t10 -> ok
+reopen s8 s11 -> connect=false
+settle -> ok
+finish s11 -> true
+seed 34
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+mod p0 s1 IN|RDHUP|ET -> IOE
+mod p0 s1 IN|RDHUP -> IOE
+mod p0 s1 IN|OUT|RDHUP -> IOE
+recv s1 39 -> -1
+recv s1 35 -> -1
+hold s1 -> ok
+recv s1 37 -> -1
+mod p0 s1 IN|RDHUP|ET -> IOE
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+recv s1 6 -> -1
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+poll p0 -> 0 []
+psend s3 14 -> ok
+settle -> ok
+recv s2 4 -> -1
+add p0 s2 IN|RDHUP|ET -> ok
+add p0 s3 IN|OUT|RDHUP -> ok
+add p0 s2 IN|OUT|RDHUP -> IOE
+tnew t4 -> ok
+del p0 s2 -> ok
+recv s2 29 -> -1
+psend s3 13 -> ok
+settle -> ok
+poll p0 -> 1 [s3:IN|OUT]
+evnew e5 -> ok
+evread e5 -> RTE
+evnew e6 -> ok
+evwrite e6 -> ok
+recv s2 12 -> -1
+evnew e7 -> ok
+send s1 7 -> IOE
+settle -> ok
+recv s1 38 -> -1
+recv s3 35 -> 27
+psend s3 40 -> ok
+settle -> ok
+poll p0 -> 1 [s3:IN|OUT]
+add p0 s2 IN|OUT|RDHUP|ET -> ok
+reopen s3 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+psend s8 5 -> ok
+settle -> ok
+pnew p9 2 -> ok
+add p9 t4 IN|ET -> ok
+mod p0 t4 IN|ET -> IOE
+reopen s2 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+recv s10 24 -> 0
+mod p9 s8 OUT -> IOE
+add p9 s10 IN|RDHUP -> ok
+seed 35
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+poll p0 -> 0 []
+sclose s1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+recv s2 1 -> -1
+send s2 26 -> IOE
+settle -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+recv s3 35 -> 0
+add p0 s3 IN|RDHUP -> ok
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+evnew e5 -> ok
+tnew t6 -> ok
+poll p0 -> 0 []
+pnew p7 1 -> ok
+add p0 s4 IN|RDHUP -> ok
+psend s3 22 -> ok
+settle -> ok
+add p0 t6 IN|ET -> ok
+send s4 9 -> IOE
+settle -> ok
+add p7 t6 IN|ET -> ok
+mod p7 t6 IN|ET -> ok
+evnew e8 -> ok
+add p0 e5 IN -> ok
+waitn p0 t6 500 -> 2 [s3:IN, s4:IN|HUP|RDHUP]
+settle -> ok
+del p0 s3 -> ok
+fill s3 -> full
+settle -> ok
+sendq s3 -> would block
+sclose s2 -> ok
+waitn p0 t6 500 -> 1 [s4:IN|HUP|RDHUP]
+settle -> ok
+poll p7 -> 1 [t6:IN]
+del p7 e5 -> IOE
+recv s4 37 -> -1
+sock s9 -> connect=false
+settle -> ok
+finish s9 -> true
+add p0 s4 IN|RDHUP -> IOE
+poll p0 -> 2 [s4:IN|HUP|RDHUP, t6:IN]
+recv s3 25 -> 22
+mod p0 e5 IN -> ok
+send s4 10 -> IOE
+settle -> ok
+add p7 s9 IN|OUT|RDHUP|ET -> ok
+poll p0 -> 1 [s4:IN|HUP|RDHUP]
+add p0 s4 IN|RDHUP -> IOE
+send s9 34 -> 34
+settle -> ok
+seed 36
+pnew p0 3 -> ok
+sock s1 -> connect=false
+settle -> ok
+finish s1 -> true
+recv s1 16 -> 0
+psend s1 8 -> ok
+settle -> ok
+mod p0 s1 OUT -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+poll p0 -> 0 []
+psend s1 32 -> ok
+settle -> ok
+tnew t2 -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+poll p0 -> 0 []
+evnew e4 -> ok
+pfin s1 -> ok
+settle -> ok
+sockref s5 -> connect=false
+settle -> ok
+finish s5 -> IOE
+del p0 s3 -> IOE
+send s1 31 -> 31
+settle -> ok
+send s5 6 -> IOE
+settle -> ok
+mod p0 t2 IN|ET -> IOE
+pnew p6 1 -> ok
+add p6 s1 IN|RDHUP|ET -> ok
+add p0 e4 IN -> ok
+evwrite e4 -> ok
+poll p0 -> 1 [e4:IN]
+poll p0 -> 1 [e4:IN]
+add p6 e4 IN -> ok
+pclose p0 -> ok
+pnew p7 2 -> ok
+poll p7 -> 0 []
+add p6 e4 IN|ET -> IOE
+evnew e8 -> ok
+evnew e9 -> ok
+add p6 e4 IN -> IOE
+psend s3 7 -> ok
+settle -> ok
+poll p7 -> 0 []
+poll p7 -> 0 []
+poll p6 -> 1 [s1:IN|ERR|HUP|RDHUP]
+recv s5 6 -> -1
+add p6 e8 IN -> ok
+add p6 s1 IN|OUT|RDHUP|ET -> IOE
+reopen s1 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+hold s5 -> ok
+psend s3 27 -> ok
+settle -> ok
+sclose s10 -> ok
+send s3 32 -> 32
+settle -> ok
+seed 37
+pnew p0 3 -> ok
+evnew e1 -> ok
+del p0 e1 -> IOE
+evnew e2 -> ok
+evclose e1 -> ok
+poll p0 -> 0 []
+evclose e2 -> ok
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+poll p0 -> 0 []
+recv s3 29 -> -1
+add p0 s3 IN|OUT|RDHUP -> ok
+recv s3 15 -> -1
+send s3 2 -> IOE
+settle -> ok
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+reopen s3 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+recv s4 8 -> -1
+poll p0 -> 0 []
+add p0 s4 IN|RDHUP -> ok
+psend s5 10 -> ok
+settle -> ok
+send s4 22 -> IOE
+settle -> ok
+psend s5 36 -> ok
+settle -> ok
+sclose s4 -> ok
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+psend s5 34 -> ok
+settle -> ok
+evnew e7 -> ok
+evwrite e7 -> ok
+send s6 12 -> IOE
+settle -> ok
+add p0 e7 IN|ET -> ok
+send s6 11 -> IOE
+settle -> ok
+poll p0 -> 1 [e7:IN]
+tnew t8 -> ok
+evnew e9 -> ok
+evread e7 -> ok
+reopen s5 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+hold s6 -> ok
+send s6 24 -> IOE
+settle -> ok
+recv s10 40 -> 0
+sclose s6 -> ok
+unhold s6 -> ok
+del p0 e9 -> IOE
+psend s10 7 -> ok
+settle -> ok
+seed 38
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+tnew t2 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+evnew e4 -> ok
+poll p0 -> 0 []
+recv s1 17 -> -1
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+evnew e6 -> ok
+psend s3 32 -> ok
+settle -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+hold s5 -> ok
+fill s3 -> full
+settle -> ok
+sendq s3 -> would block
+poll p0 -> 0 []
+del p0 s1 -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+pfin s5 -> ok
+settle -> ok
+send s1 1 -> IOE
+settle -> ok
+evread e6 -> RTE
+del p0 e6 -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+recv s5 13 -> -1
+del p0 e4 -> IOE
+mod p0 s5 IN|RDHUP|ET -> IOE
+del p0 t2 -> IOE
+evnew e7 -> ok
+pnew p8 1 -> ok
+add p8 s1 IN|RDHUP -> ok
+psend s3 3 -> ok
+settle -> ok
+reopen s3 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+send s1 24 -> IOE
+settle -> ok
+evwrite e6 -> ok
+poll p8 -> 1 [s1:IN|HUP|RDHUP]
+pfin s9 -> ok
+settle -> ok
+add p8 t2 IN|ET -> ok
+poll p0 -> 0 []
+add p8 t2 IN|ET -> IOE
+evread e6 -> ok
+reopen s9 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+seed 39
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+mod p0 s1 OUT -> IOE
+mod p0 s1 IN|OUT|RDHUP|ET -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+sock s2 -> connect=false
+settle -> ok
+finish s2 -> true
+mod p0 s2 IN|RDHUP|ET -> IOE
+hold s2 -> ok
+poll p0 -> 0 []
+add p0 s2 IN|RDHUP -> ok
+mod p0 s1 IN|RDHUP|ET -> IOE
+psend s2 26 -> ok
+settle -> ok
+evnew e3 -> ok
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+evnew e5 -> ok
+send s1 40 -> IOE
+settle -> ok
+mod p0 s4 IN|OUT|RDHUP|ET -> IOE
+poll p0 -> 1 [s2:IN]
+recv s1 22 -> -1
+del p0 e5 -> IOE
+evclose e5 -> ok
+add p0 s1 OUT -> ok
+recv s1 23 -> -1
+evclose e3 -> ok
+tnew t6 -> ok
+poll p0 -> 2 [s1:OUT|HUP, s2:IN]
+recv s1 2 -> -1
+pnew p7 3 -> ok
+recv s2 22 -> 22
+preset s4 -> ok
+settle -> ok
+recv s4 27 -> IOE
+recv s2 11 -> 4
+reopen s2 s8 -> connect=false reuse
+settle -> ok
+finish s8 -> true
+poll p0 -> 1 [s1:OUT|HUP]
+poll p7 -> 0 []
+psend s8 40 -> ok
+settle -> ok
+poll p0 -> 1 [s1:OUT|HUP]
+send s4 28 -> IOE
+settle -> ok
+recv s1 8 -> -1
+add p0 s1 OUT -> IOE
+poll p7 -> 0 []
+poll p0 -> 1 [s1:OUT|HUP]
+poll p0 -> 1 [s1:OUT|HUP]
+evnew e9 -> ok
+evnew e10 -> ok
+poll p0 -> 1 [s1:OUT|HUP]
+seed 40
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 8 -> -1
+sock s2 -> connect=false
+settle -> ok
+finish s2 -> true
+poll p0 -> 0 []
+tnew t3 -> ok
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+add p0 s4 OUT -> ok
+psend s4 19 -> ok
+settle -> ok
+poll p0 -> 1 [s4:OUT]
+poll p0 -> 1 [s4:OUT]
+poll p0 -> 1 [s4:OUT]
+poll p0 -> 1 [s4:OUT]
+psend s4 29 -> ok
+settle -> ok
+psend s2 20 -> ok
+settle -> ok
+reopen s1 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+pnew p6 1 -> ok
+add p6 s4 IN|OUT|RDHUP -> ok
+psend s5 23 -> ok
+settle -> ok
+poll p6 -> 1 [s4:IN|OUT]
+poll p6 -> 1 [s4:IN|OUT]
+hold s5 -> ok
+send s4 23 -> 23
+settle -> ok
+recv s5 26 -> 23
+send s4 1 -> 1
+settle -> ok
+add p0 t3 IN|ET -> ok
+del p0 t3 -> ok
+poll p0 -> 1 [s4:OUT]
+sclose s2 -> ok
+reopen s5 s7 -> connect=false reuse
+settle -> ok
+finish s7 -> true
+psend s5 16 -> ok
+settle -> ok
+sock s8 -> connect=false
+settle -> ok
+finish s8 -> true
+poll p6 -> 1 [s4:IN|OUT]
+psend s7 29 -> ok
+settle -> ok
+preset s7 -> ok
+settle -> ok
+add p6 t3 IN|ET -> ok
+psend s4 33 -> ok
+settle -> ok
+seed 41
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sock s1 -> connect=false
+settle -> ok
+finish s1 -> true
+poll p0 -> 0 []
+add p0 s1 IN|RDHUP -> ok
+hold s1 -> ok
+del p0 s1 -> ok
+psend s1 10 -> ok
+settle -> ok
+poll p0 -> 0 []
+reopen s1 s2 -> connect=false reuse
+settle -> ok
+finish s2 -> true
+add p0 s2 IN|RDHUP -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+poll p0 -> 0 []
+psend s3 33 -> ok
+settle -> ok
+psend s1 39 -> ok
+settle -> ok
+mod p0 s3 OUT -> IOE
+reopen s3 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+add p0 s2 IN|RDHUP -> IOE
+send s2 11 -> 11
+settle -> ok
+recv s2 17 -> 0
+sockref s5 -> connect=false
+settle -> ok
+finish s5 -> IOE
+evnew e6 -> ok
+fill s4 -> full
+settle -> ok
+sendq s4 -> would block
+mod p0 s2 IN|RDHUP -> ok
+add p0 s5 IN|OUT|RDHUP -> ok
+pdrain s4 -> ok
+settle -> ok
+sendq s4 -> accepted
+send s4 27 -> 27
+settle -> ok
+evnew e7 -> ok
+psend s1 26 -> ok
+settle -> ok
+send s4 29 -> 29
+settle -> ok
+psend s1 3 -> ok
+settle -> ok
+del p0 s2 -> ok
+psend s1 19 -> ok
+settle -> ok
+poll p0 -> 1 [s5:IN|OUT|HUP|RDHUP]
+send s2 20 -> 20
+settle -> ok
+poll p0 -> 1 [s5:IN|OUT|HUP|RDHUP]
+seed 42
+pnew p0 3 -> ok
+evnew e1 -> ok
+poll p0 -> 0 []
+evclose e1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+recv s2 13 -> -1
+del p0 s2 -> IOE
+sclose s2 -> ok
+poll p0 -> 0 []
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+recv s3 19 -> -1
+recv s3 11 -> -1
+poll p0 -> 0 []
+evnew e4 -> ok
+add p0 e4 IN -> ok
+recv s3 20 -> -1
+mod p0 s3 IN|OUT|RDHUP -> IOE
+evwrite e4 -> ok
+poll p0 -> 1 [e4:IN]
+recv s3 39 -> -1
+recv s3 11 -> -1
+recv s3 22 -> -1
+evnew e5 -> ok
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+evwrite e4 -> ok
+add p0 s3 IN|RDHUP|ET -> ok
+add p0 e5 IN -> ok
+pnew p7 2 -> ok
+add p7 s3 OUT -> ok
+recv s6 1 -> -1
+poll p7 -> 1 [s3:OUT|HUP]
+recv s3 34 -> -1
+recv s6 39 -> -1
+recv s3 17 -> -1
+evnew e8 -> ok
+add p7 s6 IN|RDHUP|ET -> ok
+pclose p0 -> ok
+sclose s3 -> ok
+tnew t9 -> ok
+pnew p10 4 -> ok
+add p7 e5 IN -> ok
+reopen s6 s11 -> connect=false
+settle -> ok
+finish s11 -> true
+send s11 38 -> 38
+settle -> ok
+sclose s11 -> ok
+del p7 e8 -> IOE
+poll p10 -> 0 []
+poll p7 -> 0 []
+evclose e4 -> ok
+evclose e5 -> ok
+seed 43
+pnew p0 3 -> ok
+sock s1 -> connect=false
+settle -> ok
+finish s1 -> true
+psend s1 38 -> ok
+settle -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+fill s1 -> full
+settle -> ok
+sendq s1 -> would block
+psend s3 18 -> ok
+settle -> ok
+recv s1 23 -> 23
+add p0 s3 IN|RDHUP|ET -> ok
+del p0 s2 -> IOE
+hold s3 -> ok
+tnew t4 -> ok
+psend s3 21 -> ok
+settle -> ok
+poll p0 -> 1 [s3:IN]
+pnew p5 4 -> ok
+psend s1 21 -> ok
+settle -> ok
+pclose p5 -> ok
+send s2 31 -> IOE
+settle -> ok
+mod p0 s3 IN|OUT|RDHUP -> ok
+del p0 s3 -> ok
+psend s1 18 -> ok
+settle -> ok
+sclose s1 -> ok
+add p0 t4 IN|ET -> ok
+psend s3 31 -> ok
+settle -> ok
+psend s3 34 -> ok
+settle -> ok
+send s2 15 -> IOE
+settle -> ok
+recv s2 30 -> -1
+reopen s3 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+poll p0 -> 0 []
+pfin s3 -> ok
+settle -> ok
+pfin s6 -> ok
+settle -> ok
+recv s6 8 -> -1
+recv s2 32 -> -1
+add p0 t4 IN|ET -> IOE
+poll p0 -> 0 []
+evnew e7 -> ok reuse
+del p0 t4 -> ok
+recv s2 36 -> -1
+recv s2 9 -> -1
+seed 44
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+hold s1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+poll p0 -> 0 []
+add p0 s2 IN|RDHUP|ET -> ok
+poll p0 -> 1 [s2:IN|HUP|RDHUP]
+reopen s2 s3 -> connect=false
+settle -> ok
+finish s3 -> true
+recv s3 7 -> 0
+del p0 s3 -> IOE
+send s3 14 -> 14
+settle -> ok
+send s3 14 -> 14
+settle -> ok
+pnew p4 2 -> ok
+reopen s3 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+poll p0 -> 0 []
+poll p4 -> 0 []
+pfin s5 -> ok
+settle -> ok
+recv s1 28 -> -1
+sock s6 -> connect=false
+settle -> ok
+finish s6 -> true
+psend s6 34 -> ok
+settle -> ok
+pclose p0 -> ok
+psend s6 34 -> ok
+settle -> ok
+poll p4 -> 0 []
+send s1 34 -> IOE
+settle -> ok
+add p4 s1 IN|RDHUP -> ok
+psend s6 22 -> ok
+settle -> ok
+del p4 s6 -> IOE
+del p4 s1 -> ok
+psend s6 5 -> ok
+settle -> ok
+reopen s6 s7 -> connect=false
+settle -> ok
+finish s7 -> true
+add p4 s5 OUT -> ok
+add p4 s1 IN|OUT|RDHUP -> ok
+add p4 s7 IN|RDHUP -> ok
+evnew e8 -> ok
+evnew e9 -> ok
+poll p4 -> 2 [s1:IN|OUT|HUP|RDHUP, s5:OUT]
+reopen s7 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+seed 45
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+send s1 2 -> IOE
+settle -> ok
+evnew e2 -> ok
+recv s1 1 -> -1
+poll p0 -> 0 []
+recv s1 27 -> -1
+evread e2 -> RTE
+recv s1 22 -> -1
+send s1 29 -> IOE
+settle -> ok
+hold s1 -> ok
+reopen s1 s3 -> connect=false reuse
+settle -> ok
+finish s3 -> true
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+del p0 e2 -> IOE
+add p0 s4 IN|OUT|RDHUP|ET -> ok
+unhold s1 -> ok
+pfin s4 -> ok
+settle -> ok
+add p0 s4 IN|RDHUP|ET -> IOE
+recv s4 3 -> -1
+psend s3 1 -> ok
+settle -> ok
+sclose s3 -> ok
+poll p0 -> 1 [s4:IN|OUT|RDHUP]
+poll p0 -> 0 []
+evwrite e2 -> ok
+recv s4 15 -> -1
+poll p0 -> 0 []
+reopen s4 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+mod p0 s5 IN|OUT|RDHUP -> IOE
+reopen s5 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+recv s6 8 -> 0
+sock s7 -> connect=false
+settle -> ok
+finish s7 -> true
+poll p0 -> 0 []
+evclose e2 -> ok
+psend s7 10 -> ok
+settle -> ok
+recv s7 34 -> 10
+psend s6 5 -> ok
+settle -> ok
+del p0 s7 -> IOE
+recv s6 30 -> 5
+poll p0 -> 0 []
+psend s6 12 -> ok
+settle -> ok
+seed 46
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+evnew e2 -> ok
+add p0 s1 IN|OUT|RDHUP -> ok
+recv s1 23 -> -1
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+pfin s3 -> ok
+settle -> ok
+hold s1 -> ok
+mod p0 s1 IN|RDHUP -> ok
+poll p0 -> 1 [s1:IN|HUP|RDHUP]
+del p0 e2 -> IOE
+poll p0 -> 1 [s1:IN|HUP|RDHUP]
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+evnew e5 -> ok
+send s3 26 -> 26
+settle -> ok
+poll p0 -> 1 [s1:IN|HUP|RDHUP]
+pfin s4 -> ok
+settle -> ok
+poll p0 -> 1 [s1:IN|HUP|RDHUP]
+mod p0 s4 IN|RDHUP -> IOE
+poll p0 -> 1 [s1:IN|HUP|RDHUP]
+reopen s4 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+add p0 e2 IN -> ok
+add p0 e5 IN|ET -> ok
+psend s6 5 -> ok
+settle -> ok
+psend s6 25 -> ok
+settle -> ok
+psend s6 11 -> ok
+settle -> ok
+tnew t7 -> ok
+add p0 s1 IN|OUT|RDHUP -> IOE
+evnew e8 -> ok
+poll p0 -> 1 [s1:IN|HUP|RDHUP]
+add p0 e5 IN -> IOE
+psend s6 16 -> ok
+settle -> ok
+reopen s3 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+add p0 s6 IN|RDHUP|ET -> ok
+reopen s6 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+add p0 t7 IN|ET -> ok
+evread e2 -> RTE
+pnew p11 2 -> ok
+waitn p0 t7 500 -> 1 [s1:IN|HUP|RDHUP]
+settle -> ok
+seed 47
+pnew p0 3 -> ok
+poll p0 -> 0 []
+tnew t1 -> ok
+evnew e2 -> ok
+del p0 e2 -> IOE
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+poll p0 -> 0 []
+reopen s3 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+pfin s4 -> ok
+settle -> ok
+evwrite e2 -> ok
+recv s4 32 -> -1
+poll p0 -> 0 []
+recv s4 16 -> -1
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+psend s5 5 -> ok
+settle -> ok
+psend s5 3 -> ok
+settle -> ok
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+recv s4 25 -> -1
+pfin s5 -> ok
+settle -> ok
+add p0 s5 OUT -> ok
+mod p0 s5 OUT -> ok
+send s5 15 -> 15
+settle -> ok
+poll p0 -> 1 [s5:OUT|ERR|HUP]
+recv s4 23 -> -1
+pnew p7 3 -> ok
+recv s4 38 -> -1
+mod p7 s5 IN|RDHUP -> IOE
+evnew e8 -> ok
+add p7 t1 IN|ET -> ok
+recv s4 10 -> -1
+evwrite e2 -> ok
+reopen s6 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+add p7 e2 IN|ET -> ok
+poll p0 -> 1 [s5:OUT|ERR|HUP]
+poll p0 -> 1 [s5:OUT|ERR|HUP]
+poll p0 -> 1 [s5:OUT|ERR|HUP]
+waitn p7 t1 500 -> 1 [e2:IN]
+settle -> ok
+add p7 e2 IN|ET -> IOE
+add p7 t1 IN|ET -> IOE
+evread e8 -> RTE
+poll p0 -> 1 [s5:OUT|ERR|HUP]
+evwrite e2 -> ok
+add p0 s5 IN|RDHUP|ET -> IOE
+poll p0 -> 1 [s5:OUT|ERR|HUP]
+seed 48
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 24 -> -1
+add p0 s1 IN|OUT|RDHUP|ET -> ok
+poll p0 -> 1 [s1:IN|OUT|HUP|RDHUP]
+mod p0 s1 IN|OUT|RDHUP -> ok
+send s1 7 -> IOE
+settle -> ok
+mod p0 s1 IN|OUT|RDHUP|ET -> ok
+recv s1 37 -> -1
+hold s1 -> ok
+poll p0 -> 1 [s1:IN|OUT|HUP|RDHUP]
+recv s1 18 -> -1
+recv s1 19 -> -1
+del p0 s1 -> ok
+reopen s1 s2 -> connect=false reuse
+settle -> ok
+finish s2 -> true
+poll p0 -> 0 []
+send s2 11 -> 11
+settle -> ok
+fill s2 -> full
+settle -> ok
+sendq s2 -> would block
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+psend s2 21 -> ok
+settle -> ok
+poll p0 -> 0 []
+sclose s2 -> ok
+unhold s1 -> ok
+poll p0 -> 0 []
+recv s3 40 -> -1
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+sockref s5 -> connect=false
+settle -> ok
+finish s5 -> IOE
+recv s4 18 -> 0
+evnew e6 -> ok
+recv s3 18 -> -1
+send s4 18 -> 18
+settle -> ok
+evclose e6 -> ok
+pfin s4 -> ok
+settle -> ok
+recv s4 8 -> -1
+pnew p7 3 -> ok
+add p0 s5 IN|OUT|RDHUP -> ok
+reopen s5 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+poll p7 -> 0 []
+evnew e9 -> ok
+seed 49
+pnew p0 3 -> ok
+evnew e1 -> ok
+poll p0 -> 0 []
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+poll p0 -> 0 []
+add p0 s2 IN|OUT|RDHUP -> ok
+add p0 e1 IN|ET -> ok
+poll p0 -> 1 [s2:IN|OUT|HUP|RDHUP]
+poll p0 -> 1 [s2:IN|OUT|HUP|RDHUP]
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+hold s3 -> ok
+pnew p5 4 -> ok
+mod p0 s3 IN|RDHUP -> IOE
+evwrite e1 -> ok
+evwrite e1 -> ok
+poll p0 -> 2 [e1:IN, s2:IN|OUT|HUP|RDHUP]
+send s3 17 -> 17
+settle -> ok
+reopen s4 s6 -> connect=false
+settle -> ok
+finish s6 -> true
+poll p0 -> 1 [s2:IN|OUT|HUP|RDHUP]
+psend s3 39 -> ok
+settle -> ok
+poll p5 -> 0 []
+psend s3 30 -> ok
+settle -> ok
+add p5 s6 OUT -> ok
+send s6 26 -> 26
+settle -> ok
+add p0 s2 IN|RDHUP|ET -> IOE
+evnew e7 -> ok
+sclose s2 -> ok
+psend s6 18 -> ok
+settle -> ok
+sock s8 -> connect=false
+settle -> ok
+finish s8 -> true
+poll p0 -> 0 []
+poll p5 -> 1 [s6:OUT]
+reopen s3 s9 -> connect=false reuse
+settle -> ok
+finish s9 -> true
+add p5 s8 IN|RDHUP -> ok
+poll p0 -> 0 []
+pfin s6 -> ok
+settle -> ok
+add p5 s8 IN|OUT|RDHUP|ET -> IOE
+unhold s3 -> ok
+poll p5 -> 1 [s6:OUT|ERR|HUP]
+poll p0 -> 0 []
+add p0 e7 IN -> ok
+poll p5 -> 1 [s6:OUT|ERR|HUP]
+seed 50
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+add p0 s1 IN|RDHUP|ET -> ok
+del p0 s1 -> ok
+recv s1 28 -> -1
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+poll p0 -> 0 []
+evnew e3 -> ok
+del p0 s1 -> IOE
+evwrite e3 -> ok
+mod p0 s2 IN|OUT|RDHUP -> IOE
+reopen s1 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+recv s4 7 -> 0
+add p0 e3 IN|ET -> ok
+del p0 s4 -> IOE
+psend s4 35 -> ok
+settle -> ok
+poll p0 -> 1 [e3:IN]
+poll p0 -> 0 []
+pfin s4 -> ok
+settle -> ok
+poll p0 -> 0 []
+mod p0 s4 IN|RDHUP|ET -> IOE
+add p0 s2 IN|OUT|RDHUP -> ok
+evnew e5 -> ok
+send s2 30 -> IOE
+settle -> ok
+add p0 e3 IN|ET -> IOE
+sclose s2 -> ok
+poll p0 -> 0 []
+add p0 e3 IN -> IOE
+send s4 31 -> 31
+settle -> ok
+poll p0 -> 0 []
+recv s4 33 -> 33
+evnew e6 -> ok
+sclose s4 -> ok
+sockref s7 -> connect=false
+settle -> ok
+finish s7 -> IOE
+recv s7 24 -> -1
+sock s8 -> connect=false
+settle -> ok
+finish s8 -> true
+sock s9 -> connect=false
+settle -> ok
+finish s9 -> true
+poll p0 -> 0 []
+reopen s8 s10 -> connect=false
+settle -> ok
+finish s10 -> true
+mod p0 e6 IN -> IOE
+send s9 28 -> 28
+settle -> ok
+seed 51
+pnew p0 3 -> ok
+pnew p1 3 -> ok
+sock s2 -> connect=false
+settle -> ok
+finish s2 -> true
+add p0 s2 IN|RDHUP -> ok
+tnew t3 -> ok
+poll p1 -> 0 []
+pclose p1 -> ok
+add p0 t3 IN|ET -> ok
+evnew e4 -> ok
+sclose s2 -> ok
+waitn p0 t3 500 -> 1 [t3:IN]
+settle -> ok
+poll p0 -> 0 []
+pnew p5 2 -> ok
+evclose e4 -> ok
+sockref s6 -> connect=false
+settle -> ok
+finish s6 -> IOE
+recv s6 10 -> -1
+mod p5 s6 IN|RDHUP|ET -> IOE
+recv s6 6 -> -1
+del p5 t3 -> IOE
+poll p0 -> 0 []
+add p0 t3 IN|ET -> IOE
+sclose s6 -> ok
+pclose p0 -> ok
+sock s7 -> connect=false
+settle -> ok
+finish s7 -> true
+reopen s7 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+del p5 s8 -> IOE
+psend s8 20 -> ok
+settle -> ok
+pfin s8 -> ok
+settle -> ok
+send s8 19 -> 19
+settle -> ok
+recv s8 39 -> 20
+recv s8 13 -> -1
+recv s8 11 -> -1
+mod p5 s8 OUT -> IOE
+del p5 s8 -> IOE
+reopen s8 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+evnew e10 -> ok
+poll p5 -> 0 []
+fill s9 -> full
+settle -> ok
+sendq s9 -> would block
+recv s9 14 -> 0
+recv s9 22 -> 0
+evwrite e10 -> ok
+add p5 t3 IN|ET -> ok
+preset s9 -> ok
+settle -> ok
+seed 52
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+tnew t2 -> ok
+mod p0 s1 IN|OUT|RDHUP -> IOE
+evnew e3 -> ok
+evwrite e3 -> ok
+mod p0 t2 IN|ET -> IOE
+recv s1 26 -> -1
+recv s1 26 -> -1
+poll p0 -> 0 []
+sclose s1 -> ok
+pnew p4 1 -> ok
+del p4 t2 -> IOE
+pclose p0 -> ok
+evclose e3 -> ok
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+del p4 t2 -> IOE
+add p4 t2 IN|ET -> ok
+evnew e6 -> ok
+hold s5 -> ok
+add p4 s5 IN|RDHUP|ET -> ok
+add p4 e6 IN|ET -> ok
+recv s5 32 -> 0
+evwrite e6 -> ok
+psend s5 19 -> ok
+settle -> ok
+recv s5 6 -> 6
+recv s5 22 -> 13
+psend s5 17 -> ok
+settle -> ok
+send s5 34 -> 34
+settle -> ok
+poll p4 -> 1 [e6:IN]
+mod p4 s5 IN|OUT|RDHUP -> ok
+sockref s7 -> connect=false
+settle -> ok
+finish s7 -> IOE
+mod p4 s7 IN|RDHUP -> IOE
+evnew e8 -> ok
+add p4 e8 IN|ET -> ok
+del p4 t2 -> ok
+poll p4 -> 1 [s5:IN|OUT]
+add p4 e6 IN -> IOE
+sock s9 -> connect=false
+settle -> ok
+finish s9 -> true
+evread e8 -> RTE
+poll p4 -> 1 [s5:IN|OUT]
+add p4 e6 IN|ET -> IOE
+evnew e10 -> ok
+pnew p11 3 -> ok
+pclose p4 -> ok
+del p11 e10 -> IOE
+send s7 12 -> IOE
+settle -> ok
+seed 53
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+poll p0 -> 0 []
+del p0 s1 -> IOE
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+tnew t3 -> ok
+recv s2 24 -> -1
+evnew e4 -> ok
+recv s2 18 -> -1
+poll p0 -> 0 []
+poll p0 -> 0 []
+hold s1 -> ok
+add p0 e4 IN|ET -> ok
+evwrite e4 -> ok
+pnew p5 3 -> ok
+poll p5 -> 0 []
+send s2 26 -> IOE
+settle -> ok
+reopen s1 s6 -> connect=false reuse
+settle -> ok
+finish s6 -> true
+add p5 e4 IN -> ok
+pfin s6 -> ok
+settle -> ok
+recv s2 33 -> -1
+del p0 e4 -> ok
+recv s6 40 -> -1
+poll p5 -> 1 [e4:IN]
+recv s2 27 -> -1
+sock s7 -> connect=false
+settle -> ok
+finish s7 -> true
+poll p0 -> 0 []
+recv s6 23 -> -1
+reopen s6 s8 -> connect=false reuse
+settle -> ok
+finish s8 -> true
+recv s7 19 -> 0
+recv s8 4 -> 0
+unhold s1 -> ok
+send s8 40 -> 40
+settle -> ok
+recv s2 19 -> -1
+mod p5 s8 IN|OUT|RDHUP|ET -> IOE
+preset s7 -> ok
+settle -> ok
+poll p5 -> 1 [e4:IN]
+poll p5 -> 1 [e4:IN]
+reopen s8 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+send s9 28 -> 28
+settle -> ok
+poll p5 -> 1 [e4:IN]
+seed 54
+pnew p0 3 -> ok
+sock s1 -> connect=false
+settle -> ok
+finish s1 -> true
+psend s1 4 -> ok
+settle -> ok
+psend s1 24 -> ok
+settle -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+add p0 s1 IN|OUT|RDHUP|ET -> ok
+sclose s1 -> ok
+poll p0 -> 0 []
+recv s2 1 -> -1
+recv s2 10 -> -1
+hold s2 -> ok
+add p0 s2 IN|OUT|RDHUP|ET -> ok
+recv s2 16 -> -1
+sockref s3 -> connect=false
+settle -> ok
+finish s3 -> IOE
+reopen s3 s4 -> connect=false
+settle -> ok
+finish s4 -> true
+sockref s5 -> connect=false
+settle -> ok
+finish s5 -> IOE
+tnew t6 -> ok
+recv s4 31 -> 0
+mod p0 s4 IN|RDHUP|ET -> IOE
+psend s4 27 -> ok
+settle -> ok
+poll p0 -> 1 [s2:IN|OUT|HUP|RDHUP]
+psend s4 25 -> ok
+settle -> ok
+psend s4 33 -> ok
+settle -> ok
+psend s4 3 -> ok
+settle -> ok
+mod p0 s2 IN|OUT|RDHUP|ET -> ok
+psend s4 29 -> ok
+settle -> ok
+psend s4 20 -> ok
+settle -> ok
+poll p0 -> 1 [s2:IN|OUT|HUP|RDHUP]
+poll p0 -> 0 []
+mod p0 s4 OUT -> IOE
+reopen s5 s7 -> connect=false
+settle -> ok
+finish s7 -> true
+reopen s7 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+send s2 20 -> IOE
+settle -> ok
+recv s8 2 -> 0
+psend s4 37 -> ok
+settle -> ok
+mod p0 t6 IN|ET -> IOE
+seed 55
+pnew p0 3 -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+poll p0 -> 0 []
+poll p0 -> 0 []
+sock s2 -> connect=false
+settle -> ok
+finish s2 -> true
+add p0 s2 OUT -> ok
+poll p0 -> 1 [s2:OUT]
+recv s1 33 -> -1
+recv s1 31 -> -1
+sclose s1 -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+psend s2 35 -> ok
+settle -> ok
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+mod p0 s4 OUT -> IOE
+reopen s2 s5 -> connect=false
+settle -> ok
+finish s5 -> true
+tnew t6 -> ok
+evnew e7 -> ok
+recv s3 37 -> 0
+del p0 s5 -> IOE
+recv s3 16 -> 0
+pnew p8 3 -> ok
+poll p8 -> 0 []
+poll p0 -> 0 []
+add p0 s3 IN|RDHUP|ET -> ok
+poll p0 -> 0 []
+mod p0 t6 IN|ET -> IOE
+poll p0 -> 0 []
+psend s3 30 -> ok
+settle -> ok
+send s5 16 -> 16
+settle -> ok
+mod p0 t6 IN|ET -> IOE
+send s4 21 -> IOE
+settle -> ok
+evclose e7 -> ok
+send s3 17 -> 17
+settle -> ok
+del p0 s5 -> IOE
+reopen s4 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+evnew e10 -> ok
+poll p8 -> 0 []
+evclose e10 -> ok
+add p8 s5 IN|RDHUP|ET -> ok
+add p0 s5 IN|OUT|RDHUP|ET -> ok
+add p8 s5 IN|RDHUP|ET -> IOE
+seed 56
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+add p0 s1 IN|OUT|RDHUP -> ok
+tnew t2 -> ok
+recv s1 10 -> -1
+add p0 t2 IN|ET -> ok
+recv s1 38 -> -1
+mod p0 t2 IN|ET -> ok
+recv s1 18 -> -1
+send s1 23 -> IOE
+settle -> ok
+sock s3 -> connect=false
+settle -> ok
+finish s3 -> true
+recv s1 11 -> -1
+add p0 s3 IN|OUT|RDHUP|ET -> ok
+del p0 s3 -> ok
+fill s3 -> full
+settle -> ok
+sendq s3 -> would block
+add p0 t2 IN|ET -> IOE
+add p0 t2 IN|ET -> IOE
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+psend s3 27 -> ok
+settle -> ok
+add p0 s1 IN|RDHUP|ET -> IOE
+mod p0 s1 OUT -> ok
+psend s3 39 -> ok
+settle -> ok
+evnew e5 -> ok
+poll p0 -> 1 [s1:OUT|HUP]
+poll p0 -> 1 [s1:OUT|HUP]
+pnew p6 2 -> ok
+poll p6 -> 0 []
+evwrite e5 -> ok
+pfin s3 -> ok
+settle -> ok
+waitn p0 t2 500 -> 1 [s1:OUT|HUP]
+settle -> ok
+poll p6 -> 0 []
+waitn p0 t2 500 -> 1 [s1:OUT|HUP]
+settle -> ok
+recv s3 29 -> 29
+del p0 s3 -> IOE
+recv s1 9 -> -1
+del p6 e5 -> IOE
+recv s1 20 -> -1
+send s3 8 -> IOE
+settle -> ok
+add p0 s4 IN|OUT|RDHUP -> ok
+evread e5 -> ok
+mod p0 t2 IN|ET -> ok
+evnew e7 -> ok
+evwrite e7 -> ok
+mod p0 e5 IN -> IOE
+seed 57
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+recv s1 25 -> -1
+recv s1 34 -> -1
+del p0 s1 -> IOE
+sclose s1 -> ok
+sockref s2 -> connect=false
+settle -> ok
+finish s2 -> IOE
+recv s2 27 -> -1
+tnew t3 -> ok
+recv s2 32 -> -1
+sockref s4 -> connect=false
+settle -> ok
+finish s4 -> IOE
+poll p0 -> 0 []
+sockref s5 -> connect=false
+settle -> ok
+finish s5 -> IOE
+poll p0 -> 0 []
+recv s2 25 -> -1
+poll p0 -> 0 []
+add p0 s5 IN|OUT|RDHUP -> ok
+mod p0 s4 IN|OUT|RDHUP -> IOE
+evnew e6 -> ok
+recv s4 3 -> -1
+mod p0 s4 IN|RDHUP -> IOE
+send s5 34 -> IOE
+settle -> ok
+recv s5 6 -> -1
+evwrite e6 -> ok
+del p0 t3 -> IOE
+recv s4 7 -> -1
+evclose e6 -> ok
+poll p0 -> 1 [s5:IN|OUT|HUP|RDHUP]
+pnew p7 4 -> ok
+evnew e8 -> ok
+reopen s4 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+recv s2 26 -> -1
+poll p7 -> 0 []
+send s9 35 -> 35
+settle -> ok
+add p0 s5 IN|OUT|RDHUP|ET -> IOE
+preset s9 -> ok
+settle -> ok
+add p0 s5 IN|RDHUP -> IOE
+sclose s2 -> ok
+sclose s5 -> ok
+poll p7 -> 0 []
+add p7 t3 IN|ET -> ok
+recv s9 36 -> IOE
+waitn p7 t3 500 -> 1 [t3:IN]
+settle -> ok
+sclose s9 -> ok
+sock s10 -> connect=false
+settle -> ok
+finish s10 -> true
+seed 58
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sock s1 -> connect=false
+settle -> ok
+finish s1 -> true
+sock s2 -> connect=false
+settle -> ok
+finish s2 -> true
+hold s2 -> ok
+psend s2 34 -> ok
+settle -> ok
+reopen s1 s3 -> connect=false
+settle -> ok
+finish s3 -> true
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+del p0 s2 -> IOE
+add p0 s3 IN|OUT|RDHUP|ET -> ok
+recv s3 16 -> 0
+del p0 s3 -> ok
+evnew e5 -> ok
+psend s2 6 -> ok
+settle -> ok
+sclose s2 -> ok
+send s4 26 -> 26
+settle -> ok
+tnew t6 -> ok reuse
+recv s4 20 -> 0
+evread e5 -> RTE
+evnew e7 -> ok
+evread e7 -> RTE
+sockref s8 -> connect=false
+settle -> ok
+finish s8 -> IOE
+poll p0 -> 0 []
+sclose s3 -> ok
+send s4 11 -> 11
+settle -> ok
+poll p0 -> 0 []
+add p0 e5 IN|ET -> ok
+poll p0 -> 0 []
+add p0 t6 IN|ET -> ok
+sclose s8 -> ok
+recv s4 36 -> 0
+evnew e9 -> ok
+sockref s10 -> connect=false
+settle -> ok
+finish s10 -> IOE
+mod p0 t6 IN|ET -> ok
+poll p0 -> 0 []
+poll p0 -> 0 []
+sock s11 -> connect=false
+settle -> ok
+finish s11 -> true
+send s4 2 -> 2
+settle -> ok
+pnew p12 2 -> ok
+add p0 t6 IN|ET -> IOE
+poll p0 -> 0 []
+seed 59
+pnew p0 3 -> ok
+poll p0 -> 0 []
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+mod p0 s1 IN|OUT|RDHUP -> IOE
+evnew e2 -> ok
+poll p0 -> 0 []
+recv s1 40 -> -1
+poll p0 -> 0 []
+poll p0 -> 0 []
+reopen s1 s3 -> connect=false
+settle -> ok
+finish s3 -> true
+sock s4 -> connect=false
+settle -> ok
+finish s4 -> true
+sock s5 -> connect=false
+settle -> ok
+finish s5 -> true
+pfin s4 -> ok
+settle -> ok
+sclose s4 -> ok
+add p0 s5 IN|OUT|RDHUP|ET -> ok
+del p0 e2 -> IOE
+send s3 28 -> 28
+settle -> ok
+del p0 e2 -> IOE
+recv s5 8 -> 0
+add p0 s3 OUT -> ok
+hold s5 -> ok
+evread e2 -> RTE
+mod p0 s3 IN|RDHUP -> ok
+sock s6 -> connect=false
+settle -> ok
+finish s6 -> true
+del p0 s5 -> ok
+poll p0 -> 0 []
+tnew t7 -> ok
+reopen s6 s8 -> connect=false
+settle -> ok
+finish s8 -> true
+mod p0 s8 IN|OUT|RDHUP -> IOE
+evwrite e2 -> ok
+add p0 s3 IN|OUT|RDHUP|ET -> IOE
+recv s3 39 -> 0
+recv s5 31 -> 0
+poll p0 -> 0 []
+recv s8 14 -> 0
+reopen s5 s9 -> connect=false reuse
+settle -> ok
+finish s9 -> true
+poll p0 -> 0 []
+evread e2 -> ok
+unhold s5 -> ok
+add p0 s3 IN|OUT|RDHUP|ET -> IOE
+evwrite e2 -> ok
+mod p0 t7 IN|ET -> IOE
+psend s8 17 -> ok
+settle -> ok
+seed 60
+pnew p0 3 -> ok
+sockref s1 -> connect=false
+settle -> ok
+finish s1 -> IOE
+poll p0 -> 0 []
+recv s1 27 -> -1
+del p0 s1 -> IOE
+sock s2 -> connect=false
+settle -> ok
+finish s2 -> true
+psend s2 21 -> ok
+settle -> ok
+psend s2 31 -> ok
+settle -> ok
+mod p0 s2 IN|OUT|RDHUP|ET -> IOE
+add p0 s1 IN|RDHUP -> ok
+poll p0 -> 1 [s1:IN|HUP|RDHUP]
+del p0 s2 -> IOE
+evnew e3 -> ok
+recv s1 32 -> -1
+pfin s2 -> ok
+settle -> ok
+hold s1 -> ok
+recv s2 34 -> 34
+sclose s1 -> ok
+poll p0 -> 1 [fd?:IN|HUP|RDHUP]
+evwrite e3 -> ok
+evwrite e3 -> ok
+pnew p4 4 -> ok
+tnew t5 -> ok
+evnew e6 -> ok
+evwrite e6 -> ok
+sockref s7 -> connect=false
+settle -> ok
+finish s7 -> IOE
+del p0 s2 -> IOE
+evwrite e3 -> ok
+recv s2 20 -> 18
+sclose s2 -> ok
+unhold s1 -> ok
+poll p4 -> 0 []
+recv s7 36 -> -1
+poll p4 -> 0 []
+recv s7 21 -> -1
+add p0 e6 IN -> ok
+recv s7 28 -> -1
+poll p0 -> 1 [e6:IN]
+sclose s7 -> ok
+evclose e6 -> ok
+poll p4 -> 0 []
+evclose e3 -> ok
+sock s8 -> connect=false
+settle -> ok
+finish s8 -> true
+reopen s8 s9 -> connect=false
+settle -> ok
+finish s9 -> true
+preset s9 -> ok
+settle -> ok
+sclose s9 -> ok

@@ -5,8 +5,6 @@
 
 package software.amazon.smithy.java.http.client.connection;
 
-import io.netty.channel.epoll.EpollAccess;
-import io.netty.channel.unix.Socket;
 import io.netty.util.Timeout;
 import io.netty.util.Timer;
 import java.io.IOException;
@@ -53,7 +51,8 @@ final class EpollChannel {
     private static final int CLOSED = -2;
 
     private final EpollRuntime runtime;
-    private final Socket socket;
+    private final EpollKernel kernel;
+    private final EpollKernel.Sock socket;
     private final int fd;
     private final int baseFlags; // EPOLLIN | EPOLLET | EPOLLRDHUP
     // Shared wheel-timer watchdog for read deadlines (the SAME one the NIO SSLEngineTransport path
@@ -164,13 +163,14 @@ final class EpollChannel {
     // concurrently and close() never waits on a parked thread.
     private final ReentrantReadWriteLock fdLock = new ReentrantReadWriteLock();
 
-    private EpollChannel(EpollRuntime runtime, Socket socket, Timer readTimer, long fastWaitNanos) {
+    private EpollChannel(EpollRuntime runtime, EpollKernel.Sock socket, Timer readTimer, long fastWaitNanos) {
         this.runtime = runtime;
+        this.kernel = runtime.kernel();
         this.socket = socket;
         this.readTimer = readTimer;
         this.fastWaitNanos = Math.min(MAX_FAST_WAIT_NANOS, Math.max(0L, fastWaitNanos));
         this.fd = socket.intValue();
-        this.baseFlags = EpollAccess.EPOLLIN | EpollAccess.EPOLLET | EpollAccess.EPOLLRDHUP;
+        this.baseFlags = EpollKernel.EPOLLIN | EpollKernel.EPOLLET | EpollKernel.EPOLLRDHUP;
     }
 
     // ---------------------------------------------------------------------
@@ -217,7 +217,7 @@ final class EpollChannel {
         // The deadline starts on entry, so socket set-up counts against it.
         boolean timed = connectTimeoutMs > 0;
         long deadline = timed ? System.nanoTime() + (long) connectTimeoutMs * 1_000_000L : 0L;
-        Socket socket = Socket.newSocketStream();
+        EpollKernel.Sock socket = runtime.kernel().newSocket();
         EpollChannel ch = null;
         boolean ok = false;
         try {
@@ -262,7 +262,7 @@ final class EpollChannel {
                 // in flight, so the connect would be reported complete too early.
                 boolean ready = virtual
                         ? awaitWritable(timed, deadline)
-                        : kernelAwait(EpollAccess.EPOLLOUT, timed, deadline, false);
+                        : kernelAwait(EpollKernel.EPOLLOUT, timed, deadline, false);
                 if (!ready) {
                     throw new SocketTimeoutException("Connect timed out");
                 }
@@ -376,7 +376,7 @@ final class EpollChannel {
 
                 // No data yet. Platform threads wait in the kernel.
                 if (!virtual) {
-                    if (!kernelAwait(EpollAccess.EPOLLIN | EpollAccess.EPOLLRDHUP, timed, deadline, true)
+                    if (!kernelAwait(EpollKernel.EPOLLIN | EpollKernel.EPOLLRDHUP, timed, deadline, true)
                             || (timed && deadline - System.nanoTime() <= 0L)) {
                         // The deadline passed, in the wait or by the time it returned: the slice timeout is
                         // rounded up to a millisecond, so a socket event can arrive just after the deadline.
@@ -499,7 +499,7 @@ final class EpollChannel {
      *     two the caller checks for a close and then parks
      */
     private int kernelAwaitBounded(long nanos) {
-        EpollKernelWaiter waiter = EpollKernelWaiter.acquireShared();
+        EpollKernelWaiter waiter = runtime.sharedWaiters().acquire();
         if (waiter == null) {
             return EpollKernelWaiter.TIMEOUT; // every pooled waiter is in use
         }
@@ -514,7 +514,7 @@ final class EpollChannel {
                 if (closeState != OPEN) {
                     return EpollKernelWaiter.KICKED;
                 }
-                waiter.add(fd, EpollAccess.EPOLLIN | EpollAccess.EPOLLRDHUP);
+                waiter.add(fd, EpollKernel.EPOLLIN | EpollKernel.EPOLLRDHUP);
             } catch (IOException e) {
                 // Out of epoll watches, for example. This wait is only an optimization, and the reactor
                 // can still serve the read, so park instead of failing it.
@@ -556,7 +556,7 @@ final class EpollChannel {
      */
     private boolean kernelAwait(int interest, boolean timed, long deadline, boolean read) throws IOException {
         checkInterrupted();
-        EpollKernelWaiter waiter = EpollKernelWaiter.current();
+        EpollKernelWaiter waiter = EpollKernelWaiter.current(kernel);
         // Publish (volatile store) BEFORE re-checking the close state: close() sets the state and then
         // reads the slot, so either this thread sees the close below or close() sees the waiter and kicks it.
         if (read) {
@@ -721,7 +721,7 @@ final class EpollChannel {
                 }
                 if (!Thread.currentThread().isVirtual()) {
                     // Untimed, woken by the kernel directly. Checks for an interrupt itself.
-                    kernelAwait(EpollAccess.EPOLLOUT, false, 0L, false);
+                    kernelAwait(EpollKernel.EPOLLOUT, false, 0L, false);
                     continue;
                 }
                 if (!armed) {
@@ -777,7 +777,7 @@ final class EpollChannel {
                 }
                 if (!Thread.currentThread().isVirtual()) {
                     // Untimed, woken by the kernel directly. Checks for an interrupt itself.
-                    kernelAwait(EpollAccess.EPOLLOUT, false, 0L, false);
+                    kernelAwait(EpollKernel.EPOLLOUT, false, 0L, false);
                     continue;
                 }
                 if (!armed) {
@@ -979,17 +979,17 @@ final class EpollChannel {
 
     /** Called by the reactor's poller when this fd has events. Sets ready flags then unparks. */
     void onReady(int ev) {
-        boolean errOrHup = (ev & (EpollAccess.EPOLLERR | EpollRuntime.EPOLLHUP)) != 0;
+        boolean errOrHup = (ev & (EpollKernel.EPOLLERR | EpollKernel.EPOLLHUP)) != 0;
         if (errOrHup) {
             // Surface to both directions; the parked recv/send will return EOF/throw.
             wakeRead();
             wakeWrite();
             return;
         }
-        if ((ev & (EpollAccess.EPOLLIN | EpollAccess.EPOLLRDHUP)) != 0) {
+        if ((ev & (EpollKernel.EPOLLIN | EpollKernel.EPOLLRDHUP)) != 0) {
             wakeRead();
         }
-        if ((ev & EpollAccess.EPOLLOUT) != 0) {
+        if ((ev & EpollKernel.EPOLLOUT) != 0) {
             wakeWrite();
         }
     }
@@ -1022,9 +1022,9 @@ final class EpollChannel {
                     throw new IOException("channel closed");
                 }
                 if (registered) {
-                    runtime.ctlMod(fd, baseFlags | EpollAccess.EPOLLOUT);
+                    runtime.ctlMod(fd, baseFlags | EpollKernel.EPOLLOUT);
                 } else {
-                    runtime.register(fd, this, baseFlags | EpollAccess.EPOLLOUT);
+                    runtime.register(fd, this, baseFlags | EpollKernel.EPOLLOUT);
                     registered = true;
                 }
                 epollOutArmed = true; // inside the lock: releaseReactorRegistration must never see armed-but-unregistered
@@ -1187,7 +1187,7 @@ final class EpollChannel {
      * leave the kernel default (autotuned).
      */
     record SocketOptions(Integer receiveBufferSize, Integer sendBufferSize, boolean keepAlive) {
-        void applyTo(Socket socket) throws IOException {
+        void applyTo(EpollKernel.Sock socket) throws IOException {
             socket.setTcpNoDelay(true);
             socket.setKeepAlive(keepAlive);
             if (receiveBufferSize != null) {

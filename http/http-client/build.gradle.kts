@@ -239,6 +239,32 @@ tasks.named("jmh") {
     // yourself on that host — the local start/stop hooks are skipped here.
 }
 
+// The kernel simulator uses Java 22's foreign memory API to access socket buffers.
+tasks.named<JavaCompile>("compileTestJava") {
+    options.release.set(22)
+}
+
 tasks.test {
     maxHeapSize = "2g"
+    // The simulator uses MemorySegment.reinterpret to access native socket buffers.
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+    System.getProperties().stringPropertyNames().filter { it.startsWith("epoll.conformance.") }.forEach {
+        systemProperty(it, System.getProperty(it))
+    }
+}
+
+pitest {
+    jvmArgs.add("--enable-native-access=ALL-UNNAMED")
+    // Run the epoll mutation tests with ./gradlew :http:http-client:pitest -PepollMutation.
+    if (providers.gradleProperty("epollMutation").isPresent) {
+        targetClasses.set(
+            setOf(
+                "software.amazon.smithy.java.http.client.connection.EpollChannel*",
+                "software.amazon.smithy.java.http.client.connection.EpollKernelWaiter*",
+                "software.amazon.smithy.java.http.client.connection.EpollReactor*",
+            ),
+        )
+        targetTests.set(setOf("software.amazon.smithy.java.http.client.connection.EpollChannelSimulatedTest"))
+        timeoutConstInMillis.set(20000)
+    }
 }
