@@ -353,6 +353,45 @@ class EpollChannelSimulatedTest extends AbstractEpollChannelTest {
         return SimulatedEpollKernel.REFUSING;
     }
 
+    @Test
+    void aWaiterThatCannotReplaceItsSetTriesAgain() throws Exception {
+        EpollKernelWaiter waiter = runtime.sharedWaiters().acquire();
+        Runnable release = strand(waiter);
+        try {
+            serve(socket -> {
+                Thread.sleep(5_000);
+                return null;
+            });
+            EpollChannel b = connect(null);
+            // Use a limit that still blocks allocation after the waiter closes the old set.
+            int open = kernel.openDescriptors();
+            kernel.limitDescriptors(open - 1);
+            for (int attempt = 0; attempt < 3; attempt++) {
+                assertThrows(IOException.class, () -> waiter.add(b.fd(), EpollKernel.EPOLLIN));
+                assertEquals(open - 1, kernel.openDescriptors(), "descriptors after a failed attempt");
+            }
+            waiter.kick();
+            kernel.limitDescriptors(Integer.MAX_VALUE);
+            waiter.add(b.fd(), EpollKernel.EPOLLIN);
+            try {
+                assertEquals(open, kernel.openDescriptors());
+                assertEquals(EpollKernelWaiter.KICKED, waiter.await(1_000), "the new set sees the kick");
+                assertEquals(EpollKernelWaiter.TIMEOUT, waiter.awaitNanos(TimeUnit.MILLISECONDS.toNanos(5)));
+            } finally {
+                waiter.remove(b.fd());
+            }
+        } finally {
+            kernel.limitDescriptors(Integer.MAX_VALUE);
+            release.run();
+            waiter.releaseShared();
+        }
+    }
+
+    @Override
+    Runnable holdOpen(EpollChannel channel) {
+        return kernel.hold(channel.fd());
+    }
+
     @Override
     Stalled stalledRemote() {
         return new Stalled() {

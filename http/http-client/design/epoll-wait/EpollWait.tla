@@ -9,7 +9,8 @@ CONSTANTS
   AllowHold,           \* environment may hold fA open past its descriptor
   UseFdLock,           \* FALSE omits the descriptor read/write lock
   PublishFirst,        \* FALSE publishes the waiter after the close check
-  SliceTimeout         \* TRUE permits a timeout when no event is ready
+  SliceTimeout,        \* TRUE permits a timeout when no event is ready
+  RebuildOnFailedDel   \* FALSE keeps the socket entries if EPOLL_CTL_DEL fails
 
 Files == {"fA", "fB"}
 FDs   == {1, 2}
@@ -52,12 +53,13 @@ DropRef(f) ==
             /\ ready' = [ready EXCEPT ![f] = FALSE]
        ELSE UNCHANGED <<items, ready>>
 
-\* EpollKernelWaiter.remove ignores a failed EPOLL_CTL_DEL.
+\* After EPOLL_CTL_DEL fails, the next EpollKernelWaiter.add replaces the set.
+\* No wait occurs before that call, so Del can model the replacement here.
 Del(n) ==
   LET f == fdt[n] IN
   IF f # None /\ <<f, n>> \in items
     THEN items' = items \ {<<f, n>>}
-    ELSE items' = items
+    ELSE IF RebuildOnFailedDel THEN items' = {} ELSE items' = items
 
 \* epoll_wait + EpollKernelWaiter.drain
 Wait(next) ==

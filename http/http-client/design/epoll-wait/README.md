@@ -45,22 +45,27 @@ It can also hold a reference to A's socket, as a child process can between `fork
 
 ## Configurations
 
-The two design configurations give A's socket one reference. Each mutant removes one safeguard.
+All configurations let the environment hold a second reference to A's socket.
+Each mutant removes one safeguard.
 TLC must reject each mutant. A mutant that passes shows that the model cannot detect that mistake.
 
 | Configuration | Change | Expected result |
 |---|---|---|
-| `design.cfg` | none | No error, 596 distinct states |
-| `design-slice.cfg` | Allow a wait to time out | No error, 834 distinct states |
+| `design.cfg` | none | No error, 1,336 distinct states |
+| `design-slice.cfg` | Allow a wait to time out | No error, 1,886 distinct states |
 | `mutant-no-descriptor-lock.cfg` | Omit the descriptor lock | `NoStaleDescriptorUse` fails |
 | `mutant-late-publish.cfg` | Publish the waiter after the close check | `CloseEndsRead` fails |
-| `known-defect-held-socket.cfg` | Allow a second reference to A's socket | `NoForeignEvent` fails |
+| `mutant-ignored-removal.cfg` | Ignore a failed `EPOLL_CTL_DEL` | `NoForeignEvent` fails |
 
 The late-publish mutant disables slice timeouts. If close misses the waiter, the thread can sleep indefinitely.
 In the Java code, the default 100 ms slice lets the waiter check for close again.
 
-In the held-socket configuration, closing A's descriptor can leave its epoll entry alive.
-`EpollKernelWaiter.remove` ignores a failed `EPOLL_CTL_DEL`. An event from A can then end the wait for B.
+A second reference keeps A's epoll entry alive after A closes its descriptor.
+`EPOLL_CTL_DEL` cannot remove that entry with A's old number.
+In the ignored-removal mutant, an event from A can then end the wait for B.
+
+With `RebuildOnFailedDel` set to `TRUE`, the model clears the socket entries when removal fails.
+The next call to `EpollKernelWaiter.add` replaces the set. No wait occurs between removal and that call.
 
 ## How to run it
 
@@ -68,7 +73,7 @@ Get `tla2tools.jar` from the releases of <https://github.com/tlaplus/tlaplus>. I
 
 ```sh
 cd http/http-client/design/epoll-wait
-for c in design design-slice mutant-no-descriptor-lock mutant-late-publish known-defect-held-socket; do
+for c in design design-slice mutant-no-descriptor-lock mutant-late-publish mutant-ignored-removal; do
     java -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -config $c.cfg -metadir /tmp/tlc-$c EpollWait.tla
 done
 ```
@@ -84,5 +89,6 @@ done
 - `SimulatedEpollKernel` checks the Java code for stale socket calls and stale events.
   An `EPOLL_CTL_ADD` call supplies only a descriptor number, so the simulator cannot identify the intended socket.
 - The model omits descriptor and memory exhaustion, virtual threads, the reactor, and pooled waiters.
+  The model assumes that epoll set replacement succeeds.
 - The model has no clock. Slice timeouts can occur, but the model does not check elapsed time, deadlines,
   watchdogs, or interrupts.

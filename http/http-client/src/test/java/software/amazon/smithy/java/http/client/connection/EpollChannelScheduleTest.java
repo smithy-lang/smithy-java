@@ -59,6 +59,32 @@ class EpollChannelScheduleTest {
     }
 
     @FrayTest(iterations = ITERATIONS)
+    void aSocketThatOutlivesItsDescriptorIsNeverTakenForTheNextSocket() throws Exception {
+        EpollChannel a = connect();
+        SimulatedEpollKernel.SimulatedSock peerA = kernel.accept(1_000);
+        EpollChannel b = connect();
+        SimulatedEpollKernel.SimulatedSock peerB = kernel.accept(1_000);
+        Runnable copy = kernel.hold(a.fd()); // a copy of the descriptor elsewhere: the socket outlives its close
+        AtomicInteger fromA = new AtomicInteger(NOT_RUN);
+        AtomicInteger fromB = new AtomicInteger(NOT_RUN);
+        // a has no bytes yet, so its reader waits in the kernel unless the close comes first.
+        Thread owner = start(() -> {
+            fromA.set(read1(a));
+            fromB.set(read1(b)); // the waiter of this thread goes from a to b
+        });
+        Thread closer = start(a::close);
+        closer.join();
+        peerA.peerSend(1); // nobody reads it: the socket of a is readable from here on
+        peerB.peerSend(1);
+        owner.join();
+        assertTrue(fromA.get() == 1 || fromA.get() == -1, "a byte, or the close: " + fromA.get());
+        assertEquals(1, fromB.get(), "the read on b returns the byte of b");
+        assertEquals(List.of(), kernel.violations());
+        b.close();
+        copy.run();
+    }
+
+    @FrayTest(iterations = ITERATIONS)
     void aCloseIsNotLostWhenItsReaderCameFromAnotherChannel() throws Exception {
         EpollChannel a = connect();
         SimulatedEpollKernel.SimulatedSock peerA = kernel.accept(1_000);
