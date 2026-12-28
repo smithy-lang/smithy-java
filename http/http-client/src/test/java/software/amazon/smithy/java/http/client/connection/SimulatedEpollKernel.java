@@ -725,6 +725,17 @@ final class SimulatedEpollKernel implements EpollKernel {
             }
         }
 
+        /** The peer takes at most {@code bytes} unread bytes. With 0, every write of the client blocks. */
+        void peerReceiveBuffer(long bytes) {
+            enter();
+            try {
+                requirePeer().capacity = bytes;
+                changed.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
         private LinuxModel.Tcp requirePeer() {
             if (peer == null) {
                 peer = file.other;

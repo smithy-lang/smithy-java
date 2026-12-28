@@ -315,9 +315,10 @@ final class LinuxModel {
         if (setFile == file || !(setFile instanceof Epoll set)) {
             return -EINVAL;
         }
-        if (file instanceof Epoll) {
+        if (file instanceof Epoll && op == EPOLL_CTL_ADD) {
             throw new Unmodelled("an epoll set inside an epoll set");
         }
+        // A removal or a change of an epoll set that is not in this set finds no entry, like any other file.
         Item item = null;
         for (Item candidate : set.items) {
             if (candidate.file == file && candidate.fd == fd) {

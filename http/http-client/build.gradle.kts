@@ -4,6 +4,8 @@ import java.util.Properties
 plugins {
     id("smithy-java.module-conventions")
     id("smithy-java.jmh-conventions")
+    // Runs EpollChannelScheduleTest under many thread schedules: ./gradlew :http:http-client:frayTest
+    id("org.pastalab.fray.gradle") version "0.9.3"
 }
 
 description = "Smithy's generic blocking HTTP client with bidirectional streaming"
