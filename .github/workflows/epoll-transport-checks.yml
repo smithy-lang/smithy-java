@@ -1,0 +1,135 @@
+name: Epoll transport checks
+
+# The checks of the epoll transport in http/http-client that are too slow for the ordinary build, or that
+# need a JDK or an agent of their own. The ordinary build already runs the channel tests on the simulator
+# and on the Linux kernel, and compares the simulator with the kernel on 300 scripts.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'http/http-client/**'
+      - 'gradle/libs.versions.toml'
+      - '.github/workflows/epoll-transport-checks.yml'
+
+  # Run daily at 3 AM UTC
+  schedule:
+    - cron: '0 3 * * *'
+
+  # Allow manual trigger
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: epoll-transport-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  schedules:
+    runs-on: ubuntu-latest
+    name: Thread schedules (Fray, Lincheck)
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          java-version: 25
+          distribution: 'corretto'
+
+      - name: Cache compiled buildscripts
+        uses: actions/cache@v6
+        with:
+          key: ${{ runner.os }}-gradle-${{ hashFiles('buildSrc/**/*.kts') }}
+          path: |
+            ./buildSrc/build
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          gradle-home-cache-includes: |
+            caches
+
+      # The Fray plugin does not support the configuration cache.
+      - name: Fray schedule tests
+        run: ./gradlew :http:http-client:frayTest --no-configuration-cache --stacktrace
+
+      - name: Lincheck scenarios
+        run: ./gradlew :http:http-client:lincheckTest --stacktrace
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: epoll-schedule-reports
+          path: |
+            http/http-client/build/reports/tests
+            build/fray/fray-report
+
+  conformance:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    name: Simulator against the Linux kernel, 2000 scripts
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          java-version: 25
+          distribution: 'corretto'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          gradle-home-cache-includes: |
+            caches
+
+      - name: Conformance scripts
+        env:
+          CI: "1"
+        run: >
+          ./gradlew :http:http-client:test --tests '*EpollKernelConformanceTest'
+          -Depoll.conformance.scripts=2000 --stacktrace
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: epoll-conformance-report
+          path: http/http-client/build/epoll-conformance-report.txt
+
+  mutation:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    name: Mutation tests of the epoll transport
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          java-version: 25
+          distribution: 'corretto'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          gradle-home-cache-includes: |
+            caches
+
+      - name: Mutation tests
+        run: ./gradlew :http:http-client:pitest -PepollMutation --stacktrace
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: epoll-mutation-report
+          path: http/http-client/build/reports/pitest

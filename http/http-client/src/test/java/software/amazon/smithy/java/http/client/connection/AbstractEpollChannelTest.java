@@ -278,6 +278,83 @@ abstract class AbstractEpollChannelTest {
         assertEquals(total, drained.get());
     }
 
+    @Test
+    void writeBackPressureOnAVirtualThreadBlocksUntilThePeerDrains() throws Exception {
+        // A virtual thread waits for room through the reactor, which has to watch the socket for it.
+        int total = 32 * 1024 * 1024;
+        AtomicLong drained = new AtomicLong();
+        Future<?> peer = serve(socket -> {
+            Thread.sleep(300); // let the client fill the socket buffers and hit EAGAIN
+            InputStream in = socket.getInputStream();
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while (drained.get() < total && (n = in.read(buf)) >= 0) {
+                drained.addAndGet(n);
+            }
+            return null;
+        });
+        EpollChannel ch = connect(timer);
+        int half = total / 2;
+        long written = onVirtualThread(() -> {
+            // The gathering write goes first, so that it is the one that finds the socket full.
+            ByteBuffer[] first = {ByteBuffer.allocateDirect(half / 2), ByteBuffer.allocateDirect(half - half / 2)};
+            long n = ch.writev(first, 0, first.length);
+            write(ch, new byte[half]);
+            return n;
+        });
+        assertEquals(half, written);
+        peer.get(30, TimeUnit.SECONDS);
+        assertEquals(total, drained.get());
+    }
+
+    @Test
+    void aGatheringWriteSkipsEmptyBuffersAndGoesOnAfterAPartialWrite() throws Exception {
+        // Three large buffers do not fit into the socket at once, so the write goes on from inside a
+        // buffer. The empty buffers in between have nothing to send.
+        int each = 8 * 1024 * 1024;
+        byte[] expected = new byte[3 * each];
+        for (int i = 0; i < expected.length; i++) {
+            expected[i] = (byte) (i * 31 + (i >>> 13));
+        }
+        ByteBuffer[] vector = new ByteBuffer[7];
+        for (int i = 0; i < vector.length; i++) {
+            if (i % 2 == 0) {
+                vector[i] = ByteBuffer.allocateDirect(0);
+            } else {
+                vector[i] = ByteBuffer.allocateDirect(each);
+                vector[i].put(expected, (i / 2) * each, each).flip();
+            }
+        }
+        Future<?> peer = serve(socket -> {
+            Thread.sleep(200); // let the client fill the socket buffers first
+            assertArrayEquals(expected, readExactly(socket.getInputStream(), expected.length));
+            return null;
+        });
+        EpollChannel ch = connect(timer);
+        assertEquals(expected.length, ch.writev(vector, 0, vector.length));
+        peer.get(30, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void aPeerResetEndsAVirtualWriteThatWaitsOnBackPressure() throws Exception {
+        Future<?> peer = serve(socket -> {
+            Thread.sleep(300); // let the client fill the socket buffers and park
+            socket.setSoLinger(true, 0); // A zero linger time makes close send RST.
+            return null;
+        });
+        EpollChannel ch = connect(timer);
+        Throwable thrown = onVirtualThread(() -> {
+            try {
+                write(ch, new byte[32 * 1024 * 1024]);
+                return null;
+            } catch (Throwable t) {
+                return t;
+            }
+        });
+        assertTrue(thrown instanceof IOException, "the reset must end the write, got " + thrown);
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
     // ---------------------------------------------------------------------
     // Close
     // ---------------------------------------------------------------------
@@ -294,6 +371,67 @@ abstract class AbstractEpollChannelTest {
             Thread.sleep(200); // let the reader block
             ch.close();
             assertEquals(-1, result.get(5, TimeUnit.SECONDS), "a closed channel reads as EOF");
+        }
+    }
+
+    @Test
+    void oneCloseEndsAReaderAndAWriterThatBothWaitInTheKernel() throws Exception {
+        serve(socket -> {
+            Thread.sleep(5_000); // never reads, never writes
+            return null;
+        });
+        EpollChannel ch = connect(null);
+        ch.kernelWaitSliceMs(30_000); // so that only the kick of the close can end either wait in time
+        CompletableFuture<Integer> read = startRead1(ch, 0, false);
+        CompletableFuture<Throwable> write = new CompletableFuture<>();
+        Thread.ofPlatform().daemon().start(() -> {
+            try {
+                write(ch, new byte[32 * 1024 * 1024]);
+                write.complete(null);
+            } catch (Throwable t) {
+                write.complete(t);
+            }
+        });
+        awaitCondition(() -> ch.readKernelWaits() > 0 && ch.writeKernelWaits() > 0, "both threads wait in the kernel");
+        ch.close();
+        assertEquals(-1, read.get(5, TimeUnit.SECONDS));
+        assertTrue(write.get(5, TimeUnit.SECONDS) instanceof IOException, "close must end the blocked write");
+    }
+
+    @Test
+    void aClosedChannelIsGoneFromTheReactorAndStaysUsableFromOtherThreads() throws Exception {
+        serve(socket -> {
+            Thread.sleep(5_000);
+            return null;
+        });
+        EpollChannel ch = connect(null, 0L); // no bounded wait: the read parks and registers
+        int fd = ch.fd();
+        CompletableFuture<Integer> parked = startRead1(ch, 0, true);
+        awaitCondition(ch::isRegistered, "the reader registers with the reactor");
+        assertEquals(ch, runtime().channelAt(fd));
+        Thread closer = Thread.ofPlatform().start(ch::close);
+        closer.join(5_000);
+        assertEquals(-1, parked.get(5, TimeUnit.SECONDS));
+        assertTrue(runtime().channelAt(fd) != ch, "the closed channel is still in the table of the reactor");
+        // The closing thread is gone. Calls from other threads must not wait for anything it held.
+        for (boolean virtual : new boolean[] {false, true}) {
+            assertEquals(-1, startRead1(ch, 0, virtual).get(5, TimeUnit.SECONDS));
+            Callable<Throwable> write = () -> {
+                try {
+                    write(ch, HELLO);
+                    return null;
+                } catch (Throwable t) {
+                    return t;
+                }
+            };
+            Throwable thrown = virtual ? onVirtualThread(write) : CompletableFuture.supplyAsync(() -> {
+                try {
+                    return write.call();
+                } catch (Exception e) {
+                    return e;
+                }
+            }).get(5, TimeUnit.SECONDS);
+            assertTrue(thrown instanceof IOException, "a write on a closed channel must fail, got " + thrown);
         }
     }
 
@@ -1237,8 +1375,31 @@ abstract class AbstractEpollChannelTest {
     }
 
     @Test
+    void removingADescriptorThatIsNotInTheSetFails() throws Exception {
+        // After a close, the number of a channel can go to any new descriptor, also to the epoll set of
+        // another thread. The removal after a wait then names that descriptor, and must fail.
+        EpollKernel.Poller set = kernel().newPoller(2);
+        EpollKernel.Descriptor spare = kernel().newEventFd();
+        int number = spare.intValue();
+        spare.close();
+        EpollKernel.Poller other = kernel().newPoller(2); // takes the number that is free now, as a rule
+        try {
+            assertThrows(IOException.class, () -> set.remove(number));
+        } finally {
+            other.close();
+            set.close();
+        }
+    }
+
+    @Test
     void anFdTheReactorCannotMapIsRejected() {
         assertThrows(IOException.class, () -> runtime().checkRegistrable(1 << 16));
+        assertThrows(IOException.class, () -> runtime().register(1 << 16, null, EpollKernel.EPOLLIN));
+    }
+
+    @Test
+    void aThreadKeepsItsKernelWaiter() throws Exception {
+        assertTrue(EpollKernelWaiter.current(kernel()) == EpollKernelWaiter.current(kernel()));
     }
 
     // ---------------------------------------------------------------------
@@ -1398,7 +1559,7 @@ abstract class AbstractEpollChannelTest {
         return MemorySegment.ofBuffer(buffer.duplicate().clear()).address();
     }
 
-    private static void write(EpollChannel ch, byte[] bytes) throws IOException {
+    static void write(EpollChannel ch, byte[] bytes) throws IOException {
         ByteBuffer buf = ByteBuffer.allocateDirect(bytes.length);
         buf.put(bytes);
         try {
@@ -1447,7 +1608,7 @@ abstract class AbstractEpollChannelTest {
         }
     }
 
-    private static CompletableFuture<Integer> startRead1(EpollChannel ch, int timeoutMs, boolean virtual) {
+    static CompletableFuture<Integer> startRead1(EpollChannel ch, int timeoutMs, boolean virtual) {
         CompletableFuture<Integer> result = new CompletableFuture<>();
         Runnable body = () -> {
             try {
@@ -1464,7 +1625,7 @@ abstract class AbstractEpollChannelTest {
         return result;
     }
 
-    private static <T> T onVirtualThread(Callable<T> body) throws Exception {
+    static <T> T onVirtualThread(Callable<T> body) throws Exception {
         CompletableFuture<T> result = new CompletableFuture<>();
         Thread.ofVirtual().name("epoll-test-vt").start(() -> {
             try {

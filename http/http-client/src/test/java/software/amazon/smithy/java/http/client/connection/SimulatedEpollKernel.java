@@ -32,6 +32,8 @@ import java.util.function.Predicate;
  * Timers use the real clock.
  *
  * <p>{@link #violations()} records socket calls on stale descriptors and events reported under stale numbers.
+ * An event under a stale number is not recorded for the descriptor that its epoll set added last: the caller
+ * still waits for that one.
  * It also records eventfd operations on a descriptor of the wrong type or on a closed descriptor.
  *
  * <p>The simulator cannot identify the caller's intended socket from the arguments to {@code epoll_ctl}.
@@ -116,6 +118,23 @@ final class SimulatedEpollKernel implements EpollKernel {
         try {
             heldReturns = null;
             changed.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** The events that the epoll sets of this kernel watch {@code fd} for, all sets together; 0 if none does. */
+    int interest(int fd) {
+        enter();
+        try {
+            int events = 0;
+            LinuxModel.File file = model.fileAt(fd);
+            if (file != null) {
+                for (LinuxModel.Item item : file.watchers) {
+                    events |= item.events;
+                }
+            }
+            return events;
         } finally {
             lock.unlock();
         }
@@ -405,6 +424,7 @@ final class SimulatedEpollKernel implements EpollKernel {
         private final int[] fds;
         private final int[] masks;
         private final LinuxModel.Item[] delivered;
+        private LinuxModel.File lastAdded;
         private boolean closed;
 
         SimulatedPoller(int epfd, LinuxModel.Epoll set, int maxEvents) {
@@ -419,9 +439,13 @@ final class SimulatedEpollKernel implements EpollKernel {
             enter();
             try {
                 // The native wrapper retains the descriptor number after close.
+                LinuxModel.File target = model.fileAt(fd);
                 int result = model.epollCtl(epfd, op, fd, flags);
                 if (result < 0) {
                     throw new IOException("epoll_ctl: " + errno(-result));
+                }
+                if (op == LinuxModel.EPOLL_CTL_ADD) {
+                    lastAdded = target;
                 }
                 changed.signalAll();
             } finally {
@@ -494,7 +518,9 @@ final class SimulatedEpollKernel implements EpollKernel {
                     int n = model.poll(set, fds, masks, delivered);
                     for (int i = 0; i < n; i++) {
                         LinuxModel.Item item = delivered[i];
-                        if (model.fileAt(item.fd) != item.file) {
+                        // The file that the caller added last is the one it waits for. Its events are its own,
+                        // also when another thread closed its descriptor in the meantime.
+                        if (model.fileAt(item.fd) != item.file && item.file != lastAdded) {
                             violations.add("a wait returned an event of " + describe(item.file) + " that fd "
                                     + item.fd + " no longer names; fd " + item.fd + " is "
                                     + describe(model.fileAt(item.fd)) + " now");
@@ -574,6 +600,7 @@ final class SimulatedEpollKernel implements EpollKernel {
         private final int fd;
         private final LinuxModel.Tcp file;
         private LinuxModel.Tcp peer;
+        private final Map<String, Object> options = new HashMap<>();
         private boolean closed;
         private boolean peerClosed;
 
@@ -761,17 +788,45 @@ final class SimulatedEpollKernel implements EpollKernel {
 
         // The model uses a fixed buffer size and omits Nagle delays and keep-alive probes.
 
-        @Override
-        public void setTcpNoDelay(boolean on) {}
+        /** The options the client set, by name. The model does not act on them. */
+        Map<String, Object> options() {
+            enter();
+            try {
+                return Map.copyOf(options);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void option(String name, Object value) {
+            enter();
+            try {
+                checkStale("setsockopt");
+                options.put(name, value);
+            } finally {
+                lock.unlock();
+            }
+        }
 
         @Override
-        public void setKeepAlive(boolean on) {}
+        public void setTcpNoDelay(boolean on) {
+            option("TCP_NODELAY", on);
+        }
 
         @Override
-        public void setReceiveBufferSize(int bytes) {}
+        public void setKeepAlive(boolean on) {
+            option("SO_KEEPALIVE", on);
+        }
 
         @Override
-        public void setSendBufferSize(int bytes) {}
+        public void setReceiveBufferSize(int bytes) {
+            option("SO_RCVBUF", bytes);
+        }
+
+        @Override
+        public void setSendBufferSize(int bytes) {
+            option("SO_SNDBUF", bytes);
+        }
 
         @Override
         public boolean connect(SocketAddress remote) throws IOException {

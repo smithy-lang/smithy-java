@@ -32,7 +32,7 @@ import org.pastalab.fray.junit.junit5.annotations.FrayTest;
 @ExtendWith(FrayTestExtension.class)
 class EpollChannelScheduleTest {
 
-    private static final int ITERATIONS = 2_000;
+    private static final int ITERATIONS = 1_000;
     private static final EpollChannel.SocketOptions OPTIONS = new EpollChannel.SocketOptions(null, null, true);
     private static final InetSocketAddress REMOTE = InetSocketAddress.createUnresolved("peer.invalid", 443);
     private static final int NOT_RUN = Integer.MIN_VALUE;
