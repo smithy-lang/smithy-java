@@ -477,6 +477,9 @@ class InterceptorArraysTest {
                 base.maxConnections(),
                 base.maxConcurrentRequests(),
                 base.shutdownGracePeriod(),
+                base.requestIdHeader(),
+                base.healthChecks(),
+                base.shutdownDelay(),
                 base.tls(),
                 ServerLifecycles.of(List.of()),
                 null);

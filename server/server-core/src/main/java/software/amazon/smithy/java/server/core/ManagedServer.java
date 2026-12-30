@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.server.Server;
@@ -26,7 +27,9 @@ import software.amazon.smithy.java.server.plugins.AssemblyReport;
  * is shut down first, so that no listener accepts requests over stopped plugin resources, and then the lifecycles
  * are stopped in reverse. The first failure is thrown with the later ones attached. {@link #shutdown()} is
  * accepted in any state: the engine shuts down, and when its future completes, however it completes, the
- * lifecycles are stopped in reverse, every stop being attempted.
+ * lifecycles are stopped in reverse, every stop being attempted. With a {@linkplain ServerConfig#shutdownDelay()
+ * shutdown delay} the health checks fail at once, and the engine, which until then serves as before, shuts down when
+ * the delay has passed.
  */
 public final class ManagedServer implements Server {
 
@@ -202,11 +205,18 @@ public final class ManagedServer implements Server {
             state = State.STOPPING;
             var result = new CompletableFuture<Void>();
             shutdown = result;
+            owner.pipeline().stopping();
+            long delay = owner.config().shutdownDelay().toNanos();
             CompletableFuture<Void> engineDone;
-            try {
-                engineDone = engine.shutdown();
-            } catch (RuntimeException | Error e) {
-                engineDone = CompletableFuture.failedFuture(e);
+            if (delay > 0) {
+                LOGGER.info("Shutting down in {}: health checks fail, requests are served",
+                        owner.config().shutdownDelay());
+                engineDone = CompletableFuture
+                        .supplyAsync(this::shutdownEngine,
+                                CompletableFuture.delayedExecutor(delay, TimeUnit.NANOSECONDS))
+                        .thenCompose(done -> done);
+            } else {
+                engineDone = shutdownEngine();
             }
             // However the engine's shutdown completes, the lifecycles are stopped after it.
             engineDone.whenComplete((ignored, engineFailure) -> {
@@ -225,6 +235,14 @@ public final class ManagedServer implements Server {
                 }
             });
             return result;
+        }
+    }
+
+    private CompletableFuture<Void> shutdownEngine() {
+        try {
+            return engine.shutdown();
+        } catch (RuntimeException | Error e) {
+            return CompletableFuture.failedFuture(e);
         }
     }
 }

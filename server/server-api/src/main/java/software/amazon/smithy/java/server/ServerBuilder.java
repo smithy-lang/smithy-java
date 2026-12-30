@@ -46,9 +46,12 @@ public final class ServerBuilder {
     private final List<Service> services = new ArrayList<>();
     /** Everything that was declared, as the resolver reads it. */
     private final Declarations declared = new Declarations();
-    private final List<InetSocketAddress> listeners = new ArrayList<>();
+    /** Each with null for {@code tls} if that depends on whether there is a TLS context. */
+    private final List<Endpoint> listeners = new ArrayList<>();
     private SSLContext tls;
     private boolean httpsEndpoint;
+
+    private record Endpoint(InetSocketAddress address, Boolean tls) {}
 
     ServerBuilder() {}
 
@@ -368,17 +371,24 @@ public final class ServerBuilder {
         return this;
     }
 
-    /** Listens on the given port on all interfaces. Port 0 picks a free port. */
+    /**
+     * Listens on the given port on all interfaces: with TLS if the server has a {@linkplain #tls TLS context}, else in
+     * plaintext. Port 0 picks a free port.
+     */
     public ServerBuilder listen(int port) {
         return listen(new InetSocketAddress(port));
     }
 
+    /** Listens on the given address: with TLS if the server has a {@linkplain #tls TLS context}, else in plaintext. */
     public ServerBuilder listen(InetSocketAddress address) {
-        listeners.add(Objects.requireNonNull(address, "address"));
+        listeners.add(new Endpoint(Objects.requireNonNull(address, "address"), null));
         return this;
     }
 
-    /** Listens on the host and port of each URI. An {@code https} URI also needs {@link #tls}. */
+    /**
+     * Listens on the host and port of each URI. An {@code https} URI speaks TLS and needs {@link #tls}; an
+     * {@code http} URI, or one without a scheme, speaks plaintext, also when the server has a TLS context.
+     */
     public ServerBuilder endpoints(URI... endpoints) {
         for (var endpoint : endpoints) {
             boolean https = "https".equalsIgnoreCase(endpoint.getScheme());
@@ -387,9 +397,9 @@ public final class ServerBuilder {
             }
             httpsEndpoint |= https;
             int port = endpoint.getPort() < 0 ? (https ? 443 : 80) : endpoint.getPort();
-            listeners.add(endpoint.getHost() == null
+            listeners.add(new Endpoint(endpoint.getHost() == null
                     ? new InetSocketAddress(port)
-                    : new InetSocketAddress(endpoint.getHost(), port));
+                    : new InetSocketAddress(endpoint.getHost(), port), https));
         }
         return this;
     }
@@ -438,6 +448,45 @@ public final class ServerBuilder {
         return this;
     }
 
+    /**
+     * Names the header for request ids. A request that has the header, with 1 to 128 visible ASCII characters, gets
+     * its value as {@link RequestContext#requestId()}; any other gets an id of its own. Every response has the header,
+     * with the id. So a caller, or a proxy in front of the server, can choose the id: it is not proof of anything, and it need not
+     * be unique. Without a header, the default, ids are the server's own and are not sent.
+     */
+    public ServerBuilder requestIdHeader(String header) {
+        declared.settings.put(ServerSetting.REQUEST_ID_HEADER, ServerSetting.REQUEST_ID_HEADER.cast(header));
+        return this;
+    }
+
+    /**
+     * Answers a load balancer: a {@code GET} of exactly this path, with no query string, gets the check's status.
+     *
+     * <p><b>This is not authenticated or authorized</b>, whatever the server's services require. The request belongs
+     * to no operation. {@code readBeforeExecution} and {@code readAfterExecution} see it, and it has a metrics
+     * record; no other hook runs. The path is compared with the target as it was received, so an interceptor cannot
+     * make another request into a health check.
+     *
+     * @param path the path, starting with {@code /}
+     */
+    public ServerBuilder addHealthCheck(String path, HealthCheck check) {
+        declared.healthChecks.add(new Slots.Health(path,
+                "ServerBuilder.addHealthCheck (call " + (declared.healthChecks.size() + 1) + ")",
+                check));
+        return this;
+    }
+
+    /**
+     * Gives load balancers time to notice that the server is going away. When {@link Server#shutdown} is called the
+     * health checks start to fail, and for this long the server accepts and serves requests as before. Then it stops
+     * accepting, and {@link #shutdownGracePeriod} begins. Zero, the default, is no delay.
+     */
+    public ServerBuilder shutdownDelay(Duration shutdownDelay) {
+        declared.settings.put(ServerSetting.SHUTDOWN_DELAY,
+                ServerSetting.SHUTDOWN_DELAY.cast(Objects.requireNonNull(shutdownDelay, "shutdownDelay")));
+        return this;
+    }
+
     public ServerBuilder shutdownGracePeriod(Duration shutdownGracePeriod) {
         declared.settings.put(ServerSetting.SHUTDOWN_GRACE_PERIOD,
                 Objects.requireNonNull(shutdownGracePeriod, "shutdownGracePeriod"));
@@ -445,7 +494,8 @@ public final class ServerBuilder {
     }
 
     /**
-     * Serves TLS on every listener, with certificates and keys from the given context. The built-in engine offers
+     * The certificates and keys for TLS: for every address given to {@link #listen(InetSocketAddress)}, and for the
+     * {@code https} URIs among the {@link #endpoints}. The built-in engine offers
      * HTTP/2 and HTTP/1.1 through ALPN. To reload certificates without restarting, give the context a key manager
      * that does.
      */
@@ -498,8 +548,12 @@ public final class ServerBuilder {
             throw new IllegalStateException("An https endpoint needs a TLS context: call tls(SSLContext)");
         }
         var listen = listeners.isEmpty()
-                ? List.of(new InetSocketAddress(InetAddress.getLoopbackAddress(), 8080))
-                : List.copyOf(listeners);
+                ? List.of(new ServerConfig.Listener(
+                        new InetSocketAddress(InetAddress.getLoopbackAddress(), 8080),
+                        tls != null))
+                : listeners.stream()
+                        .map(l -> new ServerConfig.Listener(l.address(), l.tls() == null ? tls != null : l.tls()))
+                        .toList();
         // The resolution reads a copy: what is declared afterwards is another resolution's.
         var assembly = Assembler.resolve(declared.copy(), environment);
         var settings = assembly.settings();
@@ -523,6 +577,9 @@ public final class ServerBuilder {
                 settings.get(ServerSetting.MAX_CONNECTIONS),
                 settings.get(ServerSetting.MAX_CONCURRENT_REQUESTS),
                 settings.get(ServerSetting.SHUTDOWN_GRACE_PERIOD),
+                settings.get(ServerSetting.REQUEST_ID_HEADER),
+                slots.healthChecks,
+                settings.get(ServerSetting.SHUTDOWN_DELAY),
                 tls,
                 assembly.lifecycles(),
                 assembly.report());

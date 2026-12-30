@@ -152,7 +152,13 @@ public abstract class AbstractRpcV2ServerProtocol implements ServerProtocol {
         if (body.hasRemaining() && !payloadMediaType.equals(call.headers().contentType())) {
             throw new SerializationException("Invalid content type");
         }
-        return codec().deserializeShape(body, plan.apiOperation().inputBuilder());
+        // Without error correction, which is for clients: it would make up a value for a required member that the
+        // caller left out, and the handler would be given that.
+        try {
+            return plan.apiOperation().inputBuilder().deserialize(codec().createDeserializer(body)).build();
+        } catch (RuntimeException e) {
+            throw SerializationException.wrap(e);
+        }
     }
 
     @Override

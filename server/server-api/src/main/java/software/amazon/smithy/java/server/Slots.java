@@ -11,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 import software.amazon.smithy.java.metrics.MetricKey;
@@ -78,12 +79,25 @@ final class Slots {
     /** A sink, from the application or a plugin, with what orders it among the sinks. */
     record Sink(TieKey key, String id, String origin, MetricsSink sink) {}
 
+    /** A health check, from the application or a plugin. */
+    record Health(String path, String origin, HealthCheck check) {
+        Health {
+            Objects.requireNonNull(check, "check");
+            if (!path.startsWith("/") || path.indexOf('?') >= 0 || path.indexOf('#') >= 0) {
+                throw new IllegalArgumentException("The path of a health check starts with '/' and has no query: "
+                        + path);
+            }
+        }
+    }
+
     private final Policy policy;
     Authorizer authorizer;
     final List<Authenticator> authenticators = new ArrayList<>();
     final List<MetricsSink> sinks = new ArrayList<>();
     final List<MetricKey> metricKeys = new ArrayList<>();
     final Set<ShapeId> protocols = new LinkedHashSet<>();
+    /** By path. */
+    final Map<String, HealthCheck> healthChecks = new LinkedHashMap<>();
     final List<SlotReport> reports = new ArrayList<>();
     /** The sinks in the order they are handed a record, each as its id and where it came from. */
     final List<String> sinkLines = new ArrayList<>();
@@ -183,6 +197,19 @@ final class Slots {
         for (var instance : instances) {
             keys.addAll(instance.metricKeys);
             protocols.addAll(instance.protocols);
+        }
+        var health = new ArrayList<>(declarations.healthChecks);
+        for (var instance : instances) {
+            health.addAll(instance.healthChecks);
+        }
+        Map<String, Health> byPath = new LinkedHashMap<>();
+        for (var check : health) {
+            var first = byPath.putIfAbsent(check.path(), check);
+            if (first != null) {
+                throw new ServerAssemblyException("Cannot build server: 2 health checks answer " + check.path()
+                        + "\n  " + first.origin() + "\n  " + check.origin() + "\n  Remove one of them.");
+            }
+            healthChecks.put(check.path(), check.check());
         }
         metricKeys.addAll(keys);
     }

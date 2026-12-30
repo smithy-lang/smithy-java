@@ -62,6 +62,8 @@ final class NettyServer implements Server {
     volatile boolean draining;
     private CompletableFuture<Void> shutdown;
 
+    private final ExchangeHandler handler;
+
     NettyServer(ServerConfig config, ExchangeHandler handler) {
         this.config = config;
         this.requestExecutor = Executors.newThreadPerTaskExecutor(
@@ -85,8 +87,8 @@ final class NettyServer implements Server {
                 .channelFactory(channelFactory)
                 .option(ChannelOption.SO_BACKLOG, 1024)
                 .option(ChannelOption.SO_REUSEADDR, true)
-                .childOption(ChannelOption.TCP_NODELAY, true)
-                .childHandler(new ServerChannelInitializer(this, config, handler, requestExecutor));
+                .childOption(ChannelOption.TCP_NODELAY, true);
+        this.handler = handler;
     }
 
     void register(Channel channel) {
@@ -95,9 +97,18 @@ final class NettyServer implements Server {
 
     @Override
     public synchronized void start() {
-        for (var address : config.listeners()) {
+        for (var listener : config.listeners()) {
+            var address = listener.address();
             try {
-                var channel = bootstrap.bind(address).sync().channel();
+                var channel = bootstrap.clone()
+                        .childHandler(new ServerChannelInitializer(this,
+                                config,
+                                listener.tls() ? config.tls() : null,
+                                handler,
+                                requestExecutor))
+                        .bind(address)
+                        .sync()
+                        .channel();
                 channels.add(channel);
                 addresses.add((InetSocketAddress) channel.localAddress());
             } catch (Throwable t) {

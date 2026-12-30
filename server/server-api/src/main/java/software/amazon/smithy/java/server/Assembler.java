@@ -201,6 +201,7 @@ final class Assembler {
         final List<Slots.PluginOffer> offers = new ArrayList<>();
         final List<Slots.Sink> sinks = new ArrayList<>();
         final List<MetricKey> metricKeys = new ArrayList<>();
+        final List<Slots.Health> healthChecks = new ArrayList<>();
         final List<ShapeId> protocols = new ArrayList<>();
         /** The start and stop hooks it contributed. */
         final List<Lifecycles.Declared> lifecycles = new ArrayList<>();
@@ -662,6 +663,12 @@ final class Assembler {
             for (var protocol : protocols) {
                 instance.protocols.add(Objects.requireNonNull(protocol, "protocol"));
             }
+        }
+
+        @Override
+        public void healthCheck(String path, HealthCheck check) {
+            open();
+            instance.healthChecks.add(new Slots.Health(path, "plugin " + instance.pluginId, check));
         }
 
         void close() {

@@ -12,6 +12,7 @@ import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.IdleStateHandler;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.core.ExchangeHandler;
@@ -20,12 +21,21 @@ final class ServerChannelInitializer extends ChannelInitializer<Channel> {
 
     private final NettyServer server;
     private final ServerConfig config;
+    /** The TLS context, or null for plaintext. */
+    private final SSLContext tls;
     private final ExchangeHandler handler;
     private final Executor requestExecutor;
 
-    ServerChannelInitializer(NettyServer server, ServerConfig config, ExchangeHandler handler, Executor executor) {
+    ServerChannelInitializer(
+            NettyServer server,
+            ServerConfig config,
+            SSLContext tls,
+            ExchangeHandler handler,
+            Executor executor
+    ) {
         this.server = server;
         this.config = config;
+        this.tls = tls;
         this.handler = handler;
         this.requestExecutor = executor;
     }
@@ -41,13 +51,13 @@ final class ServerChannelInitializer extends ChannelInitializer<Channel> {
         server.register(channel);
         int maxHead = config.maxHeaderBytes();
         var decoder = new HttpRequestHandler.RequestDecoder(maxHead, maxHead);
-        if (config.tls() != null) {
+        if (tls != null) {
             // HTTP/1.1 over TLS. This engine does not offer HTTP/2.
-            SSLEngine engine = config.tls().createSSLEngine();
+            SSLEngine engine = tls.createSSLEngine();
             engine.setUseClientMode(false);
-            SslHandler tls = new SslHandler(engine);
-            tls.setHandshakeTimeoutMillis(Math.max(1, config.headerReadTimeout().toMillis()));
-            channel.pipeline().addLast("tls", tls);
+            SslHandler ssl = new SslHandler(engine);
+            ssl.setHandshakeTimeoutMillis(Math.max(1, config.headerReadTimeout().toMillis()));
+            channel.pipeline().addLast("tls", ssl);
         }
         channel.pipeline()
                 .addLast("decoder", decoder)

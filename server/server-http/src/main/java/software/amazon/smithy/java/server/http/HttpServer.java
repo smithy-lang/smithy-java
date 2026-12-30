@@ -45,8 +45,8 @@ final class HttpServer implements Server {
 
     final ExchangeHandler handler;
     final int maxHeaderBytes;
-    /** The TLS context, or null for plaintext. */
-    final SSLContext tls;
+    /** The TLS context of the listeners that speak TLS, or null if none does. */
+    private final SSLContext tls;
     private final int idleTicks;
     final int readTicks;
     /** A coarse clock, advanced by the sweeper once per {@link #TICK_MILLIS}. */
@@ -110,8 +110,10 @@ final class HttpServer implements Server {
             if (useEpoll) {
                 epoll = EpollRuntime.create("smithy-server-" + id + "-epoll", epollShards(), epollMaxFds());
             }
-            for (var address : config.listeners()) {
-                Listener listener = useEpoll ? new EpollListener(epoll, address) : new JdkListener(address);
+            for (var listen : config.listeners()) {
+                Listener listener = useEpoll
+                        ? new EpollListener(epoll, listen)
+                        : new JdkListener(listen);
                 listeners.add(listener);
                 addresses.add(listener.localAddress());
             }
@@ -237,7 +239,7 @@ final class HttpServer implements Server {
                 continue;
             }
             try {
-                var connection = new Connection(this, transport);
+                var connection = new Connection(this, transport, listener.tls ? tls : null);
                 // Publication and the shutdown flag are decided together: a connection is either in the set
                 // shutdown will close, or it is refused here.
                 synchronized (admission) {
@@ -259,6 +261,12 @@ final class HttpServer implements Server {
 
     /** A listening socket that produces transports. */
     private abstract static class Listener {
+        final boolean tls;
+
+        Listener(boolean tls) {
+            this.tls = tls;
+        }
+
         abstract Transport accept() throws IOException;
 
         abstract InetSocketAddress localAddress();
@@ -271,12 +279,13 @@ final class HttpServer implements Server {
     private static final class JdkListener extends Listener {
         private final ServerSocket socket;
 
-        JdkListener(InetSocketAddress address) throws IOException {
+        JdkListener(ServerConfig.Listener listen) throws IOException {
+            super(listen.tls());
             socket = new ServerSocket();
             boolean ok = false;
             try {
                 socket.setReuseAddress(true);
-                socket.bind(address, BACKLOG);
+                socket.bind(listen.address(), BACKLOG);
                 ok = true;
             } finally {
                 if (!ok) {
@@ -321,8 +330,9 @@ final class HttpServer implements Server {
         private final EpollServerChannel channel;
         private volatile boolean closed;
 
-        EpollListener(EpollRuntime runtime, InetSocketAddress address) throws IOException {
-            channel = EpollServerChannel.listen(runtime, address, BACKLOG);
+        EpollListener(EpollRuntime runtime, ServerConfig.Listener listen) throws IOException {
+            super(listen.tls());
+            channel = EpollServerChannel.listen(runtime, listen.address(), BACKLOG);
         }
 
         @Override

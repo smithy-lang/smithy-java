@@ -12,6 +12,8 @@ import java.io.SequenceInputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.context.Context;
@@ -46,6 +48,7 @@ public final class ServerCall implements RequestContext {
      * the pool for as long as the response takes to write.
      */
     static final int LEASE_MIN = 1024;
+    private static final int REQUEST_ID_MAX = 128;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     private final ServerPipeline pipeline;
@@ -72,10 +75,15 @@ public final class ServerCall implements RequestContext {
     boolean admitted;
     /** Set at the moment the handler is entered, so hooks can tell a handler error from an earlier one. */
     boolean handlerInvoked;
+    /** The request is a load balancer's and belongs to no operation: the response hooks have nothing to be told. */
+    boolean healthCheck;
 
     private Identity identity;
     private String requestId;
     private Context attributes;
+    /** Headers for whatever response is sent; null if there are none. */
+    private List<AddedHeader> addedHeaders;
+    private boolean responsePrepared;
 
     // Response, set by the protocol and committed by the pipeline.
     int status;
@@ -91,6 +99,8 @@ public final class ServerCall implements RequestContext {
      */
     private PooledDataStream responseLease;
 
+    private record AddedHeader(HeaderName name, String value) {}
+
     ServerCall(ServerPipeline pipeline, ServerExchange exchange, long startNanos, CallMeter meter) {
         this.pipeline = pipeline;
         this.exchange = exchange;
@@ -100,6 +110,28 @@ public final class ServerCall implements RequestContext {
         this.path = exchange.path();
         this.rawQuery = exchange.rawQuery();
         this.headers = exchange.headers();
+        if (pipeline.requestIdHeader != null) {
+            // Before anything can read the id.
+            String given = headers.firstValue(pipeline.requestIdHeader);
+            if (given != null && isRequestId(given)) {
+                this.requestId = given;
+            }
+        }
+    }
+
+    /** Whether an id chosen by the caller is fit for a log and for the response: short, visible ASCII. */
+    private static boolean isRequestId(String id) {
+        int length = id.length();
+        if (length == 0 || length > REQUEST_ID_MAX) {
+            return false;
+        }
+        for (int i = 0; i < length; i++) {
+            char c = id.charAt(i);
+            if (c <= ' ' || c > '~') {
+                return false;
+            }
+        }
+        return true;
     }
 
     // ---- request, for protocols
@@ -453,6 +485,35 @@ public final class ServerCall implements RequestContext {
             throw new IllegalStateException("The request id has already been read and cannot be changed");
         }
         this.requestId = requestId;
+    }
+
+    @Override
+    public void addResponseHeader(String name, String value) {
+        if (responsePrepared) {
+            throw new IllegalStateException("The response has been prepared: a header cannot be added to it here");
+        }
+        // Checked here, so that who gives a bad one is told, and not whoever renders the response.
+        var checked = HttpHeaders.ofModifiable(1);
+        checked.addHeader(name, value);
+        if (addedHeaders == null) {
+            addedHeaders = new ArrayList<>(4);
+        }
+        addedHeaders.add(new AddedHeader(HeaderName.of(HeaderName.canonicalize(name)), value));
+    }
+
+    /** Puts the headers that do not depend on the result on the response as it was rendered. */
+    void applyAddedHeaders() {
+        responsePrepared = true;
+        var idHeader = pipeline.requestIdHeader;
+        if (idHeader != null) {
+            ServerPipeline.ownResponseHeaders(this).setHeader(idHeader, requestId());
+        }
+        var added = addedHeaders;
+        if (added != null) {
+            for (var header : added) {
+                ServerPipeline.addResponseHeader(this, header.name(), header.value());
+            }
+        }
     }
 
     @Override

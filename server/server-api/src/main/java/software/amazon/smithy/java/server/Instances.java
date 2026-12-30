@@ -439,7 +439,8 @@ final class Instances {
             }
             boolean effective = !instance.offers.isEmpty() || !instance.sinks.isEmpty()
                     || !instance.metricKeys.isEmpty()
-                    || !instance.lifecycles.isEmpty();
+                    || !instance.lifecycles.isEmpty()
+                    || !instance.healthChecks.isEmpty();
             for (var contribution : instance.contributions) {
                 effective |= contribution.effective();
             }

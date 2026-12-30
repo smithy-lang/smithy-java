@@ -59,6 +59,21 @@ public interface RequestContext {
     Context attributes();
 
     /**
+     * Adds a header to the response this request will get, whatever that turns out to be: the output, a modeled error or
+     * an internal failure. For what does not depend on the result, such as {@code www-authenticate} from code that
+     * then rejects the request. A header the response has already is added to and not replaced.
+     *
+     * <p>Call it on the request's thread, before the response is serialized. To see or change the response itself, use
+     * the interceptor hook {@code modifyBeforeTransmit}.
+     *
+     * @throws IllegalArgumentException if the name or the value cannot be in a header
+     * @throws IllegalStateException if the response has been prepared already
+     */
+    default void addResponseHeader(String name, String value) {
+        throw new UnsupportedOperationException("This context has no response");
+    }
+
+    /**
      * The metrics of this request: one record that the server, the interceptors and the handler all write to, and
      * that goes to the server's metrics sinks when the request ends.
      *

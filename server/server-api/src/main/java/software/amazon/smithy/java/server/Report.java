@@ -91,6 +91,7 @@ final class Report implements AssemblyReport {
     private final List<String> metricsSinks;
     private final List<String> metricKeys;
     private final List<String> additionalProtocols;
+    private final List<String> healthChecks;
     private final String digest;
 
     Report(
@@ -131,6 +132,7 @@ final class Report implements AssemblyReport {
         }
         protocolIds.sort(null);
         this.additionalProtocols = List.copyOf(protocolIds);
+        this.healthChecks = List.copyOf(slots.healthChecks.keySet());
         var pluginReports = new ArrayList<PluginReport>();
         for (var instance : instances) {
             var ids = new ArrayList<String>();
@@ -257,6 +259,11 @@ final class Report implements AssemblyReport {
     @Override
     public List<String> additionalProtocols() {
         return additionalProtocols;
+    }
+
+    @Override
+    public List<String> healthChecks() {
+        return healthChecks;
     }
 
     @Override
@@ -657,6 +664,9 @@ final class Report implements AssemblyReport {
         }
         if (!additionalProtocols.isEmpty()) {
             text.append("Additional protocols: ").append(String.join(", ", additionalProtocols)).append('\n');
+        }
+        if (!healthChecks.isEmpty()) {
+            text.append("Health checks, unauthenticated: ").append(String.join(", ", healthChecks)).append('\n');
         }
         for (var point : Point.values()) {
             var entries = order(point);

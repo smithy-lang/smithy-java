@@ -14,6 +14,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.concurrent.atomic.AtomicInteger;
 import software.amazon.smithy.java.auth.api.identity.Identity;
@@ -38,6 +39,8 @@ import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.logging.InternalLogger;
 import software.amazon.smithy.java.metrics.MetricsLayout;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.server.HealthCheck;
+import software.amazon.smithy.java.server.HealthStatus;
 import software.amazon.smithy.java.server.Operation;
 import software.amazon.smithy.java.server.ServerConfig;
 import software.amazon.smithy.java.server.Service;
@@ -90,6 +93,13 @@ public final class ServerPipeline implements ExchangeHandler {
     private final int maxConcurrentRequests;
     final long maxRequestBodyBytes;
     final long requestTimeoutNanos;
+    /** The header a request's id is taken from and every response has, or null for none. */
+    final HeaderName requestIdHeader;
+
+    /** What answers a load balancer, by path, or null if nothing does. */
+    private final Map<String, HealthCheck> healthChecks;
+    /** Set when the server is told to shut down, which can be long before it stops accepting. */
+    private volatile boolean stopping;
 
     private ServerPipeline(
             ServerConfig config,
@@ -111,6 +121,9 @@ public final class ServerPipeline implements ExchangeHandler {
         this.maxConcurrentRequests = config.maxConcurrentRequests();
         this.inFlight = maxConcurrentRequests > 0 ? new AtomicInteger() : null;
         this.maxRequestBodyBytes = config.maxRequestBodyBytes();
+        this.requestIdHeader = config.requestIdHeader() == null ? null
+                : HeaderName.of(HeaderName.canonicalize(config.requestIdHeader()));
+        this.healthChecks = config.healthChecks().isEmpty() ? null : Map.copyOf(config.healthChecks());
         this.requestTimeoutNanos = config.requestTimeout() == null ? 0 : config.requestTimeout().toNanos();
     }
 
@@ -303,6 +316,13 @@ public final class ServerPipeline implements ExchangeHandler {
         if (meter != null) {
             meter.started(call);
         }
+        if (healthChecks != null) {
+            var check = healthCheck(call.exchange());
+            if (check != null) {
+                answerHealthCheck(call, check);
+                return;
+            }
+        }
         OperationPlan<?, ?> plan;
         try {
             var early = serverInterceptors;
@@ -330,6 +350,48 @@ public final class ServerPipeline implements ExchangeHandler {
             call.admitted = false;
             inFlight.decrementAndGet();
         }
+    }
+
+    /** From here the health checks fail. Everything else is served as before. */
+    void stopping() {
+        stopping = true;
+    }
+
+    private HealthCheck healthCheck(ServerExchange exchange) {
+        return "GET".equals(exchange.method()) && exchange.rawQuery() == null
+                ? healthChecks.get(exchange.path())
+                : null;
+    }
+
+    /** A request of a load balancer: no operation, no protocol, no authentication. */
+    private void answerHealthCheck(ServerCall call, HealthCheck check) {
+        var interceptors = serverInterceptors;
+        try {
+            if (interceptors.has(Hook.READ_BEFORE_EXECUTION)) {
+                var hook = new RequestHook<>(call, call.httpRequest());
+                for (var interceptor : interceptors.of(Hook.READ_BEFORE_EXECUTION)) {
+                    interceptor.readBeforeExecution(hook);
+                }
+            }
+        } catch (Throwable t) {
+            failBeforeOperation(call, t);
+            return;
+        }
+        HealthStatus status;
+        try {
+            status = stopping ? check.stopping() : check.check();
+            Objects.requireNonNull(status, "The health check returned null");
+        } catch (Throwable t) {
+            LOGGER.warn("The health check at {} failed", call.exchange().path(), t);
+            status = HealthStatus.unhealthy();
+        }
+        renderPlain(call, status.statusCode(), status.body());
+        call.healthCheck = true;
+        var meter = call.meter;
+        if (meter != null) {
+            meter.next(CallMeter.TRANSMIT);
+        }
+        finish(interceptors, call, null, null, null);
     }
 
     private void beforeRouting(InterceptorSet interceptors, ServerCall call) {
@@ -735,7 +797,8 @@ public final class ServerPipeline implements ExchangeHandler {
             if (plan != null && plan.cors) {
                 CorsHeaders.apply(call);
             }
-            if ((mask & InterceptorSet.RESPONSE_HOOKS) != 0) {
+            call.applyAddedHeaders();
+            if ((mask & InterceptorSet.RESPONSE_HOOKS) != 0 && !call.healthCheck) {
                 // The hooks may keep the response they are shown, so it must not be in a pooled buffer. The
                 // protocols do not lease when there are response hooks; this holds whatever a protocol did.
                 call.detachResponse();
@@ -757,6 +820,7 @@ public final class ServerPipeline implements ExchangeHandler {
                 // A response hook failed, or the response could not be started: one minimal fallback.
                 try {
                     renderMinimalFailure(plan, call, t);
+                    call.applyAddedHeaders();
                     if (meter != null) {
                         meter.captureResponse(call);
                     }
@@ -964,16 +1028,19 @@ public final class ServerPipeline implements ExchangeHandler {
 
     /** Adds a header to the call's response, copying shared headers first. */
     static void addResponseHeader(ServerCall call, HeaderName name, String value) {
-        ModifiableHttpHeaders headers;
+        ownResponseHeaders(call).addHeader(name, value);
+    }
+
+    /** The call's response headers as a copy of its own, which may be changed. */
+    static ModifiableHttpHeaders ownResponseHeaders(ServerCall call) {
         if (call.responseHeadersOwned) {
-            headers = (ModifiableHttpHeaders) call.responseHeaders;
-        } else {
-            headers = HttpHeaders.ofModifiable(call.responseHeaders.size() + 4);
-            headers.addHeaders(call.responseHeaders);
-            call.responseHeadersOwned = true;
+            return (ModifiableHttpHeaders) call.responseHeaders;
         }
-        headers.addHeader(name, value);
+        var headers = HttpHeaders.ofModifiable(call.responseHeaders.size() + 4);
+        headers.addHeaders(call.responseHeaders);
         call.responseHeaders = headers;
+        call.responseHeadersOwned = true;
+        return headers;
     }
 
     /**

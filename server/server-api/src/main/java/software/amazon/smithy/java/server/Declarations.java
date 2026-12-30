@@ -104,6 +104,7 @@ final class Declarations {
     final List<Offer<MetricsSink>> metricsSinks = new ArrayList<>();
     final List<MetricKey> metricKeys = new ArrayList<>();
     final Set<ShapeId> additionalProtocols = new LinkedHashSet<>();
+    final List<Slots.Health> healthChecks = new ArrayList<>();
     /** The settings the application gave a value, with the value. */
     final Map<ServerSetting<?>, Object> settings = new LinkedHashMap<>();
     /** The engine the application supplied as an object, or null. */
@@ -128,6 +129,7 @@ final class Declarations {
         copy.metricsSinks.addAll(metricsSinks);
         copy.metricKeys.addAll(metricKeys);
         copy.additionalProtocols.addAll(additionalProtocols);
+        copy.healthChecks.addAll(healthChecks);
         copy.settings.putAll(settings);
         copy.engineProvider = engineProvider;
         return copy;

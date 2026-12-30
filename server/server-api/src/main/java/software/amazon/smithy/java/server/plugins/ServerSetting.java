@@ -8,6 +8,7 @@ package software.amazon.smithy.java.server.plugins;
 import java.time.Duration;
 import java.util.List;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 /**
  * A scalar setting of the server, as a typed key. Each has one value when the server is resolved, the first of:
@@ -18,6 +19,8 @@ import java.util.function.Function;
  * @param <T> the type of the value
  */
 public final class ServerSetting<T> {
+
+    private static final Pattern HEADER_NAME = Pattern.compile("[!#$%&'*+.^_`|~0-9A-Za-z-]+");
 
     /** The deadline given to each request. Null, the default, is no deadline. */
     public static final ServerSetting<Duration> REQUEST_TIMEOUT =
@@ -40,6 +43,21 @@ public final class ServerSetting<T> {
             value -> value.longValue() < 0 ? "must not be negative" : null);
     public static final ServerSetting<Duration> SHUTDOWN_GRACE_PERIOD =
             new ServerSetting<>("shutdownGracePeriod", Duration.class, Duration.ofSeconds(10), false, null);
+    /**
+     * How long the server serves on once it is told to shut down, with its health checks failing, before it stops
+     * accepting. Zero, the default, is not at all.
+     */
+    public static final ServerSetting<Duration> SHUTDOWN_DELAY = new ServerSetting<>("shutdownDelay",
+            Duration.class,
+            Duration.ZERO,
+            false,
+            value -> value.isNegative() ? "must not be negative" : null);
+    /** The header a request's id is taken from and every response has. Null, the default, is none. */
+    public static final ServerSetting<String> REQUEST_ID_HEADER = new ServerSetting<>("requestIdHeader",
+            String.class,
+            null,
+            true,
+            value -> HEADER_NAME.matcher(value).matches() ? null : "must be the name of a header");
     /**
      * How long a request's metrics wait for a child that the application has not closed, once the request has
      * ended. Zero is not to wait.
@@ -70,6 +88,8 @@ public final class ServerSetting<T> {
             MAX_CONNECTIONS,
             MAX_CONCURRENT_REQUESTS,
             SHUTDOWN_GRACE_PERIOD,
+            SHUTDOWN_DELAY,
+            REQUEST_ID_HEADER,
             METRICS_CHILD_GRACE,
             AUTHENTICATION_DISABLED,
             ENGINE);

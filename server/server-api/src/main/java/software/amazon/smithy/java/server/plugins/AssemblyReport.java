@@ -213,6 +213,9 @@ public interface AssemblyReport {
     /** The protocols enabled on every service besides those its model names. */
     List<String> additionalProtocols();
 
+    /** The paths that answer a load balancer. They are served without authentication. */
+    List<String> healthChecks();
+
     /** Every setting with its value and where the value came from. */
     List<SettingReport> settings();
 

@@ -7,6 +7,7 @@ package software.amazon.smithy.java.server.plugins;
 
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.server.HealthCheck;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
@@ -42,6 +43,12 @@ public interface Contributions {
 
     /** Enables protocols on every service, as {@code ServerBuilder.additionalProtocols}. */
     void additionalProtocols(ShapeId... protocols);
+
+    /**
+     * Answers a load balancer at a path, as {@code ServerBuilder.addHealthCheck}. A path has one health check: a
+     * second one for it fails the build.
+     */
+    void healthCheck(String path, HealthCheck check);
 
     /**
      * Contributes what the plugin acquires when the server starts and releases when it stops. The lifecycle must

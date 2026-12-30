@@ -8,6 +8,7 @@ package software.amazon.smithy.java.server.http;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
@@ -34,14 +35,17 @@ final class Connection implements Runnable {
     private final TlsTransport tls;
     private volatile Http2Connection http2;
 
-    Connection(HttpServer server, Transport transport) {
+    /**
+     * @param tls the TLS context, or null for a plaintext connection
+     */
+    Connection(HttpServer server, Transport transport, SSLContext tls) {
         this.server = server;
-        this.tls = server.tls == null ? null : new TlsTransport(transport, newEngine(server));
-        this.io = new TimedIo(server, tls == null ? transport : tls);
+        this.tls = tls == null ? null : new TlsTransport(transport, newEngine(tls));
+        this.io = new TimedIo(server, tls == null ? transport : this.tls);
     }
 
-    private static SSLEngine newEngine(HttpServer server) {
-        SSLEngine engine = server.tls.createSSLEngine();
+    private static SSLEngine newEngine(SSLContext context) {
+        SSLEngine engine = context.createSSLEngine();
         engine.setUseClientMode(false);
         SSLParameters parameters = engine.getSSLParameters();
         parameters.setApplicationProtocols(new String[] {"h2", "http/1.1"});

@@ -303,6 +303,7 @@ Besides interceptors, a plugin can contribute the things `ServerBuilder` has met
     out.authenticator("keys", new ApiKeys());        // the owner of its scheme
     out.authorizer("rbac", new Rbac()).optional();   // an offer for the one authorizer
     out.additionalProtocols(Rpcv2CborTrait.ID);
+    out.healthCheck("/ping", HealthStatus::healthy);  // served without authentication
 }
 ```
 
@@ -789,6 +790,37 @@ Cannot build server: 2 different authorizers were given
   A server has one authorizer, and a second call does not replace the first. Remove one of the calls.
 ```
 
+## Health checks and shutdown
+
+```java
+Server.builder()
+        .addService(service)
+        .addHealthCheck("/ping", () -> cache.isWarm() ? HealthStatus.healthy() : HealthStatus.unhealthy())
+        .shutdownDelay(Duration.ofSeconds(30))
+        ...
+```
+
+A `GET` of exactly that path, with no query string, gets the status: 200 `healthy` or 503 `unhealthy`, or a
+`HealthStatus` of your own. A check that throws is unhealthy. **A health check is not authenticated**, whatever the
+services on the server require, so its answer must be fit for anyone to read. It is the only thing a server answers
+that is not an operation. `readBeforeExecution` and `readAfterExecution` run for it and it has a metrics record; no
+other hook runs. Two health checks for one path fail the build.
+
+`shutdown()` first makes every health check answer `stopping()`, which is unhealthy unless you override it. For the
+length of `shutdownDelay` the server accepts and serves requests as before, so that a load balancer can notice and
+send them elsewhere. Then it stops accepting and `shutdownGracePeriod` begins. The delay is zero unless you set it.
+
+## Response headers and the request id
+
+`context.addResponseHeader(name, value)` puts a header on whatever response the request gets: the output, a modeled
+error or an internal failure. An authenticator can send `www-authenticate` this way and then reject the request. Call
+it before the response is serialized. The hook `modifyBeforeTransmit` runs later and has the last word.
+
+`requestIdHeader("x-request-id")` takes the id of a request from that header, if it has one of 1 to 128 visible ASCII
+characters, and generates one if not. Every response of the pipeline then has the header. The caller chooses this
+id, so it correlates logs and proves nothing. A request that the engine rejects before the pipeline sees it, such as
+one that is not HTTP, gets a response without it.
+
 ## Limits and timeouts
 
 On by default: 16 KB for the request line and headers, 8 MB for a buffered request body, a 60 second idle
@@ -822,7 +854,8 @@ of it, as the built-in engines and `InProcessExchange` do: the memory belongs to
 
 ## The built-in engine
 
-`tls(SSLContext)` turns on TLS. Over TLS, HTTP/2 or HTTP/1.1 is chosen by ALPN; without TLS, a connection that
+`tls(SSLContext)` turns on TLS for the listeners given with `listen(...)`. With `endpoints(...)` the scheme of each
+decides, so `endpoints(http://127.0.0.1:9000, https://127.0.0.1:8443)` serves both. Over TLS, HTTP/2 or HTTP/1.1 is chosen by ALPN; without TLS, a connection that
 opens with the HTTP/2 preface is HTTP/2 ("prior knowledge") and any other is HTTP/1.1. HTTP/2 streams each run on
 their own virtual thread; the connection's thread only reads frames and never waits on a stream.
 

@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
@@ -42,12 +43,18 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import software.amazon.smithy.java.core.schema.Schema;
+import software.amazon.smithy.java.core.schema.SchemaIndex;
+import software.amazon.smithy.java.core.serde.TypeRegistry;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.io.datastream.DataStream;
+import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerConfig;
+import software.amazon.smithy.java.server.Service;
 import software.amazon.smithy.java.server.core.ExchangeHandler;
 import software.amazon.smithy.java.server.core.ServerHttpException;
+import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
  * TLS, ALPN and HTTP/2 end to end, with the JDK's HTTP client as the peer.
@@ -169,6 +176,39 @@ class TlsAndHttp2Test {
                 .version(version)
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
+    }
+
+    @Test
+    void aPlaintextAndATlsListenerServeSideBySide() throws Exception {
+        var loopback = new InetSocketAddress(InetAddress.getLoopbackAddress(), 0);
+        var config = Server.builder()
+                .addService(Service.builder(Schema.createService(ShapeId.from("test#Empty")),
+                        TypeRegistry.EMPTY,
+                        new SchemaIndex() {
+                            @Override
+                            public Schema getSchema(ShapeId id) {
+                                return null;
+                            }
+
+                            @Override
+                            public void visit(Consumer<Schema> visitor) {}
+                        })
+                        .build())
+                .tls(serverContext)
+                .endpoints(URI.create("http://127.0.0.1:0"), URI.create("https://127.0.0.1:0"))
+                .listen(loopback)
+                .toConfig();
+        assertThat(config.listeners()).extracting(ServerConfig.Listener::tls).containsExactly(false, true, true);
+        server = new HttpServer(config, ECHO);
+        server.start();
+        for (int i = 0; i < 3; i++) {
+            boolean tls = i > 0;
+            var uri = URI.create((tls ? "https" : "http") + "://localhost:"
+                    + server.localAddresses().get(i).getPort() + "/a");
+            var response = client(HttpClient.Version.HTTP_1_1)
+                    .send(HttpRequest.newBuilder(uri).build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(response.body()).isEqualTo("h1 GET /a|" + tls + "|0|");
+        }
     }
 
     @Test

@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -18,6 +19,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.io.uri.SmithyUri;
+import software.amazon.smithy.java.server.HealthStatus;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.ServerBuilder;
 import software.amazon.smithy.java.server.ServerConfig;
@@ -152,6 +156,31 @@ class ManagedServerTest {
                 "stop a");
         assertThatThrownBy(server::start).isInstanceOf(IllegalStateException.class)
                 .hasMessage("A server starts once, and this one is stopped");
+    }
+
+    @Test
+    void aShutdownDelayFailsTheHealthChecksAtOnceAndShutsTheEngineDownLater() throws Exception {
+        var engine = new Engine();
+        var config = builder(new Recording("a", false, false))
+                .addHealthCheck("/ping", HealthStatus::healthy)
+                .shutdownDelay(Duration.ofMillis(300))
+                .toConfig();
+        var owner = ServerOwner.claim(config, "a server", PipelineFixtures.twoProtocols());
+        var server = ManagedServer.of(owner, engine);
+        server.start();
+        assertThat(ping(owner.pipeline())).isEqualTo(200);
+        var shutdown = server.shutdown();
+        assertThat(ping(owner.pipeline())).isEqualTo(503);
+        assertThat(server.shutdown()).isSameAs(shutdown);
+        assertThat(shutdown).isNotDone();
+        assertThat(events).containsExactly("start a", "engine start");
+        shutdown.get(20, TimeUnit.SECONDS);
+        assertThat(events).containsExactly("start a", "engine start", "engine shutdown", "engine shut down", "stop a");
+    }
+
+    private static int ping(ServerPipeline pipeline) {
+        return InProcessExchange.call(pipeline,
+                HttpRequest.create().setMethod("GET").setUri(SmithyUri.of("http://localhost/ping"))).statusCode();
     }
 
     @Test
