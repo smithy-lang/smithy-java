@@ -5,6 +5,7 @@
 
 package software.amazon.smithy.java.metrics.emf;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
@@ -130,19 +131,25 @@ public final class EmfSink implements MetricsSink {
         }
     }
 
-    /** At most how many bytes the sink's own settings take in an event. */
+    /** How many bytes the sink's own settings take in an event, with a little for what is around them. */
     private long fixedBytes() {
-        long bytes = 256 + 2L * namespace.length() + (logGroupName == null ? 0 : 6L * logGroupName.length());
+        var json = new JsonBuffer(1024);
+        json.writeString(namespace);
+        json.writeString(logGroupName == null ? "" : logGroupName);
         for (int[] set : dimensionSets) {
-            bytes += 3;
             for (int name : set) {
-                bytes += 2L * dimensionNames[name].length() + 3;
+                json.writeString(dimensionNames[name]);
+                json.write(',');
             }
+            json.write("[],".getBytes(StandardCharsets.US_ASCII));
         }
         for (int i = 0; i < constantNames.length; i++) {
-            bytes += 6L * (constantNames[i].length() + constantValues[i].length()) + 6;
+            json.writeString(constantNames[i]);
+            json.write(':');
+            json.writeString(constantValues[i]);
+            json.write(',');
         }
-        return bytes;
+        return json.length + 256L;
     }
 
     /**

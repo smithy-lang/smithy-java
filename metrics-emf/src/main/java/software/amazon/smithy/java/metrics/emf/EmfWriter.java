@@ -255,6 +255,10 @@ final class EmfWriter implements MetricsVisitor {
     }
 
     private void addDimension(String name, String value) {
+        int same = addedNames.indexOf(name);
+        if (same >= 0 && addedValues.get(same).equals(value)) {
+            return;
+        }
         addedNames.add(name);
         addedValues.add(value);
         mostAdded = Math.max(mostAdded, addedNames.size());
@@ -802,6 +806,7 @@ final class EmfWriter implements MetricsVisitor {
                 }
                 sink.problems.report(Problem.DIMENSION, sink.dimensionNames[longest], null);
                 usable[longest] = false;
+                leaveOutUnusedDimensions();
                 out.length = start;
                 out.write(directiveStart);
                 writeSets();
@@ -870,6 +875,27 @@ final class EmfWriter implements MetricsVisitor {
                 sink.problems.report(Problem.DIMENSION, name, null);
             }
         }
+        leaveOutUnusedDimensions();
+    }
+
+    /** A dimension that is only in sets that cannot be used needs no room. It is still a property. */
+    private void leaveOutUnusedDimensions() {
+        for (int i = 0; i < usable.length; i++) {
+            usable[i] = usable[i] && isInUsableSet(i);
+        }
+    }
+
+    private boolean isInUsableSet(int dimension) {
+        for (int[] set : sink.dimensionSets) {
+            if (isUsable(set)) {
+                for (int member : set) {
+                    if (member == dimension) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private String property(String name) {

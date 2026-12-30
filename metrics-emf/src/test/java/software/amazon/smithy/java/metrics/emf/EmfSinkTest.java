@@ -728,6 +728,42 @@ class EmfSinkTest {
     }
 
     @Test
+    void aSetThatIsNotCompleteTakesNoRoom() {
+        events.limit = 16 * 1024;
+        var names = new String[17];
+        for (int i = 0; i < 16; i++) {
+            names[i] = "d" + i;
+        }
+        names[16] = "Missing";
+        write(builder().maxEventBytes(events.limit).dimensions("Route").dimensions(names), r -> {
+            r.addProperty("Route", "r".repeat(1024));
+            for (int i = 0; i < 16; i++) {
+                r.addProperty(names[i], "x".repeat(960));
+            }
+            r.addCount("Hits", 1);
+        });
+        assertEquals("[[\"Route\"]]", Events.dimensions(events.only()));
+    }
+
+    @Test
+    void theSameDimensionTwiceIsOne() {
+        write(builder(), r -> {
+            try (var child = r.newChild(MetricsGroup.of("Cache"))) {
+                child.addObservation("Hits", 1, MetricUnit.ONE, new MetricsDimension("Group", "Cache"));
+                child.addObservation("Bad", 1, MetricUnit.ONE, new MetricsDimension("Group", "Other"));
+            }
+        });
+        assertEquals("[[\"Service\",\"Operation\",\"Group\"]]", Events.dimensions(events.only()));
+        assertEquals("1", events.only().get("Hits").toString());
+        assertLogged(Problem.OWN_DIMENSIONS);
+    }
+
+    @Test
+    void theSettingsMayTakeAQuarterOfAnEvent() {
+        builder().maxEventBytes(16 * 1024).property("Build", "x".repeat(3000)).build();
+    }
+
+    @Test
     void theSumOfTimesIsExact() {
         write(builder().publish(MetricKind.TIME, "Loop", EmfPublish.SUM), r -> {
             r.addTimeNanos("Loop", (1L << 53) + 1);

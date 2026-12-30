@@ -64,7 +64,7 @@ with very many values, such as `RequestId`.
 - A record from `newUnitOfWork()` that does not have a dimension gets it from the record at the root of its chain. Thus background work is
   counted under the operation that started it.
 
-**Times** are in milliseconds, in whatever unit they were recorded. CloudWatch keeps values with different units apart.
+**Times** are in milliseconds, or in the `timeUnit` that you set, in whatever unit they were recorded. CloudWatch keeps values with different units apart.
 A `RATIO` has the unit `None` and keeps its value: 0.93 stays 0.93.
 
 **Groups** have events of their own, with the dimensions `Group` (the name) and `Group.<attribute>` in addition.
