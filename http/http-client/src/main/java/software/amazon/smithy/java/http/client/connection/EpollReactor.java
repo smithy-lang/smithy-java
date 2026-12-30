@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.http.client.connection;
 
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import software.amazon.smithy.java.logging.InternalLogger;
 
@@ -20,6 +21,7 @@ final class EpollReactor implements AutoCloseable {
     private final AtomicReferenceArray<EpollChannel> channels;
     private final Thread poller;
     private volatile boolean running = true;
+    private final AtomicBoolean released = new AtomicBoolean();
 
     EpollReactor(EpollKernel kernel, String name, int maxFds, int eventArrayLen) throws IOException {
         this.kernel = kernel;
@@ -138,6 +140,18 @@ final class EpollReactor implements AutoCloseable {
             if (running) {
                 LOGGER.error("epoll poller died", t);
             }
+        } finally {
+            if (!running) {
+                release(); // close() could not wait for this thread, or lost the race to release
+            }
+        }
+    }
+
+    /** Close the epoll set, which frees the event buffer, and the eventfd. Runs once. */
+    private void release() {
+        if (released.compareAndSet(false, true)) {
+            epoll.close();
+            closeQuietly(eventFd);
         }
     }
 
@@ -155,7 +169,10 @@ final class EpollReactor implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        epoll.close();
-        closeQuietly(eventFd);
+        // The poller reads the event buffer of the set between its waits. While it runs, only the poller
+        // can tell when the buffer is out of use, so it releases the set itself when its loop ends.
+        if (!poller.isAlive()) {
+            release();
+        }
     }
 }

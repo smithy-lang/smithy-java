@@ -28,7 +28,8 @@ import org.junit.jupiter.api.condition.OS;
 /**
  * Compare scripted calls on {@link SimulatedEpollKernel} with live or recorded Linux results.
  * If only one kernel reuses the number of a held file, later events can refer to different sockets.
- * Stop comparing that script at the first such difference.
+ * Stop comparing that script at the first such difference. Also stop when the timer of a bounded wait
+ * expired on Linux before the wait began.
  */
 @Timeout(value = 600, unit = TimeUnit.SECONDS)
 class EpollKernelConformanceTest {
@@ -45,10 +46,32 @@ class EpollKernelConformanceTest {
             if (r.equals(s)) {
                 continue;
             }
-            boolean cut = r.equals(s + EpollKernelScript.REUSE) || s.equals(r + EpollKernelScript.REUSE);
+            boolean cut = r.equals(s + EpollKernelScript.REUSE)
+                    || s.equals(r + EpollKernelScript.REUSE)
+                    || s.equals(withoutTimer(r));
             return new Comparison(i, cut ? -1 : i, cut);
         }
         return new Comparison(real.size(), -1, false);
+    }
+
+    /**
+     * The events of a bounded wait without the timer. A bounded wait arms its timer and then waits. On a
+     * slow host the timer of the real kernel can expire between the two calls, and then the wait returns
+     * the timer together with what was ready. The simulator always looks before its timer can expire. From
+     * there on the two timers differ, so the script is not compared further.
+     *
+     * @return the result without its timer event, or null if it has none or nothing else
+     */
+    private static String withoutTimer(String result) {
+        int open = result.indexOf('[');
+        if (open < 0 || !result.endsWith("]")) {
+            return null;
+        }
+        List<String> events = new ArrayList<>(List.of(result.substring(open + 1, result.length() - 1).split(", ")));
+        if (!events.removeIf(event -> event.startsWith("t")) || events.isEmpty()) {
+            return null;
+        }
+        return events.size() + " " + events;
     }
 
     @Test

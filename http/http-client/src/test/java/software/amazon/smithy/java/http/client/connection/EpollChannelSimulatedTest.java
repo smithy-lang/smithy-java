@@ -243,13 +243,58 @@ class EpollChannelSimulatedTest extends AbstractEpollChannelTest {
         SimulatedEpollKernel own = new SimulatedEpollKernel();
         EpollRuntime started = new EpollRuntime(own, 2, 1 << 10, 8);
         started.start();
-        Thread.sleep(50); // until the pollers wait
+        awaitCondition(() -> own.blockedWaits() == 2, "both pollers wait in the kernel");
         long start = System.nanoTime();
         started.close();
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         // A poller that is not woken makes the close wait a second for it, per reactor.
         assertTrue(elapsedMs < 700, "the close took " + elapsedMs + " ms");
         assertEquals(0, own.openDescriptors());
+    }
+
+    @Test
+    void aBoundedWaitThatCannotAddItsSocketLeavesTheReadToTheReactor() throws Exception {
+        // A process can run out of epoll watches. The bounded wait is only a shortcut, so the read goes on.
+        Future<?> peer = serve(socket -> {
+            Thread.sleep(200); // until the reader has parked
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            Thread.sleep(200);
+            socket.getOutputStream().write(WORLD);
+            socket.getOutputStream().flush();
+            return null;
+        });
+        EpollChannel ch = connect(null);
+        // The first epoll_ctl of the read is the add to the pooled waiter. The reactor's add comes after it.
+        kernel.failControls(LinuxModel.EPOLL_CTL_ADD, 1);
+        onVirtualThread(() -> {
+            assertEquals(WORLD.length, read(ch, WORLD.length, 5_000).length);
+            assertEquals(1, ch.readParks(), "the read parked for the reactor");
+            assertEquals(WORLD.length, read(ch, WORLD.length, 5_000).length);
+            return null;
+        });
+        assertEquals(0, ch.fastWaitSocketWakes(), "the channel does not try the bounded wait again");
+        assertEquals(2, ch.readParks());
+        peer.get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void aRuntimeThatClosesBeforeItsPollerEndsLeavesTheEventBufferToThePoller() throws Exception {
+        SimulatedEpollKernel own = new SimulatedEpollKernel();
+        EpollRuntime slow = new EpollRuntime(own, 1, 1 << 10, 8);
+        slow.start();
+        awaitCondition(() -> own.blockedWaits() == 1, "the poller waits in the kernel");
+        // The close wakes the poller. The poller has the event of that wake and has not handled it yet.
+        own.holdReturns(thread -> thread.getName().endsWith("-poller"));
+        try {
+            slow.close(); // gives up on the poller after a second
+            own.awaitHeldReturn(5_000);
+            assertEquals(2, own.openDescriptors(), "the poller still uses its epoll set");
+        } finally {
+            own.releaseReturns();
+        }
+        awaitCondition(() -> own.openDescriptors() == 0, "the poller releases the set when it ends");
+        assertEquals(List.of(), own.violations());
     }
 
     @Test

@@ -32,6 +32,7 @@ import java.util.function.Predicate;
  * Timers use the real clock.
  *
  * <p>{@link #violations()} records socket calls on stale descriptors and events reported under stale numbers.
+ * It records a read of the event buffer of an epoll set that is closed.
  * An event under a stale number is not recorded for the descriptor that its epoll set added last: the caller
  * still waits for that one.
  * It also records eventfd operations on a descriptor of the wrong type or on a closed descriptor.
@@ -57,6 +58,9 @@ final class SimulatedEpollKernel implements EpollKernel {
 
     private Predicate<Thread> heldReturns; // a wait of a matching thread does not return its events yet
     private int waitsHeld;
+    private int blocked;
+    private int failingControl;
+    private int failingControls;
 
     /** Netty's limit on the buffers of one gathering write ({@code IOV_MAX}). */
     private static final int IOV_MAX = 1024;
@@ -91,6 +95,16 @@ final class SimulatedEpollKernel implements EpollKernel {
         enter();
         try {
             heldReturns = threads;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** The number of threads that are blocked in a wait now. */
+    int blockedWaits() {
+        enter();
+        try {
+            return blocked;
         } finally {
             lock.unlock();
         }
@@ -135,6 +149,21 @@ final class SimulatedEpollKernel implements EpollKernel {
                 }
             }
             return events;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Make the next {@code times} calls of {@code epoll_ctl} with this operation fail and change nothing.
+     * The real {@code EPOLL_CTL_ADD} fails like this when the user has no epoll watches left. A removal of
+     * a descriptor that is in the set does not fail on Linux.
+     */
+    void failControls(int op, int times) {
+        enter();
+        try {
+            failingControl = op;
+            failingControls = times;
         } finally {
             lock.unlock();
         }
@@ -438,6 +467,10 @@ final class SimulatedEpollKernel implements EpollKernel {
         private void control(int op, int fd, int flags) throws IOException {
             enter();
             try {
+                if (failingControls > 0 && op == failingControl) {
+                    failingControls--;
+                    throw new IOException("epoll_ctl: No space left on device");
+                }
                 // The native wrapper retains the descriptor number after close.
                 LinuxModel.File target = model.fileAt(fd);
                 int result = model.epollCtl(epfd, op, fd, flags);
@@ -550,6 +583,7 @@ final class SimulatedEpollKernel implements EpollKernel {
                         }
                         wait = Math.min(wait, remaining);
                     }
+                    blocked++;
                     try {
                         if (wait == Long.MAX_VALUE) {
                             changed.await();
@@ -558,6 +592,8 @@ final class SimulatedEpollKernel implements EpollKernel {
                         }
                     } catch (InterruptedException e) {
                         interrupted = true; // Thread.interrupt() does not end a native epoll wait.
+                    } finally {
+                        blocked--;
                     }
                 }
             } finally {
@@ -570,13 +606,27 @@ final class SimulatedEpollKernel implements EpollKernel {
             }
         }
 
+        /** The native event buffer is freed with the set. A read after that reads freed memory. */
+        private void checkBuffer() {
+            enter();
+            try {
+                if (closed) {
+                    violations.add("a read of the event buffer of an epoll set that is closed");
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
         @Override
         public int fd(int index) {
+            checkBuffer();
             return fds[index];
         }
 
         @Override
         public int events(int index) {
+            checkBuffer();
             return masks[index];
         }
 

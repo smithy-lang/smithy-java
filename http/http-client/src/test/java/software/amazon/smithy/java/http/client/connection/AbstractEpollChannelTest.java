@@ -58,7 +58,7 @@ abstract class AbstractEpollChannelTest {
 
     static final EpollChannel.SocketOptions OPTIONS = new EpollChannel.SocketOptions(null, null, true);
     private static final byte[] HELLO = "hello".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] WORLD = "world".getBytes(StandardCharsets.US_ASCII);
+    static final byte[] WORLD = "world".getBytes(StandardCharsets.US_ASCII);
 
     private ExecutorService serverPool;
     private HashedWheelTimer timer;
@@ -1569,7 +1569,7 @@ abstract class AbstractEpollChannelTest {
         }
     }
 
-    private static byte[] read(EpollChannel ch, int n, int timeoutMs) throws IOException {
+    static byte[] read(EpollChannel ch, int n, int timeoutMs) throws IOException {
         ByteBuffer buf = ByteBuffer.allocateDirect(n);
         try {
             long base = address(buf);
