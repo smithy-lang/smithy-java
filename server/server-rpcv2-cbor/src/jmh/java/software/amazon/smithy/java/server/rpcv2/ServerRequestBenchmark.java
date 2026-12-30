@@ -38,6 +38,7 @@ import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
 import software.amazon.smithy.java.metrics.acmeshaped.AcmeWriter;
@@ -104,6 +105,8 @@ public class ServerRequestBenchmark {
     private ServerPipeline writesAChild;
     private ServerPipeline writesAGroupChild;
     private ServerPipeline startsAUnitOfWork;
+    /** The handler gives a method of its own the request's metrics, and then a child of them. */
+    private ServerPipeline writesToBoth;
 
     private final SummingAcmeMetrics.Factory acme = new SummingAcmeMetrics.Factory();
     OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer;
@@ -156,6 +159,14 @@ public class ServerRequestBenchmark {
             return output;
         }, false);
 
+        writesToBoth = pipeline((input, context) -> {
+            writeKeys(context.metrics());
+            try (var child = context.metrics().newChild()) {
+                writeKeys(child);
+            }
+            return output;
+        }, false);
+
         ByteBuffer body = Rpcv2CborCodec.builder()
                 .build()
                 .serialize(SimpleScalarPropertiesInput.builder().stringValue("x").build());
@@ -184,6 +195,12 @@ public class ServerRequestBenchmark {
                 return local;
             }
         };
+    }
+
+    private static void writeKeys(MetricsWriter metrics) {
+        metrics.addCount(ITEMS, 3);
+        metrics.addTimeNanos(INVENTORY, 1500);
+        metrics.addProperty(TIER, "Gold");
     }
 
     private ServerPipeline pipeline(
@@ -274,6 +291,12 @@ public class ServerRequestBenchmark {
     @Benchmark
     public HttpResponse handlerWritesAChild() {
         return InProcessExchange.call(writesAChild, request);
+    }
+
+    /** One method writes three metrics by key to the request's metrics and then to a child: it sees both classes. */
+    @Benchmark
+    public HttpResponse handlerWritesKeysToTheRecordAndAChild() {
+        return InProcessExchange.call(writesToBoth, request);
     }
 
     /** The child writes to a group, which the request's record has to make room for. */
