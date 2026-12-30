@@ -24,7 +24,7 @@ final class NameIndex {
     /**
      * A table for {@code capacity} entries that has the first {@code size}, or null if that is too many.
      *
-     * @param cells the entries, each with its sum after it, as {@link UnitRecord} keeps them
+     * @param cells the entries from the start of the array, as {@link UnitRecord} keeps them
      */
     static char[] of(long[] cells, int size, int capacity) {
         if (capacity > MAX_ENTRIES) {
@@ -32,7 +32,7 @@ final class NameIndex {
         }
         char[] table = new char[Integer.highestOneBit(capacity * 2 - 1) << 1];
         for (int i = 0; i < size; i++) {
-            add(table, cells[2 * i], i);
+            add(table, cells[i], i);
         }
         return table;
     }
