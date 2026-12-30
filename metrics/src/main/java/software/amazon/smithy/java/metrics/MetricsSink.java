@@ -5,8 +5,11 @@
 
 package software.amazon.smithy.java.metrics;
 
+import java.util.Set;
+
 /**
- * Receives each {@link MetricsRecord} when it is delivered: whole, or as it is when a child was left open. Access logs, metrics and tracing are built on this.
+ * Receives each {@link MetricsRecord} when it is delivered: whole, or as it is when a child was left open. Access
+ * logs, metrics and tracing are built on this.
  *
  * <p>A sink is called once per record, when the record and every child of it have been closed, on the thread
  * that made the last of those closes. If the record's owner has closed it and a child stays open, the record is
@@ -24,6 +27,22 @@ package software.amazon.smithy.java.metrics;
 @FunctionalInterface
 public interface MetricsSink {
     void accept(MetricsRecord record);
+
+    /**
+     * The kinds of metric whose individual calls this sink needs, and not only their sum: for a percentile, or a
+     * histogram. The default is none, and then nothing is kept beyond the sums.
+     *
+     * <p>A record keeps the calls of these kinds from the second call of an entry on; the first is what the sum
+     * says. They cost memory for each call, without a bound, so ask only for what is used. A sink reads them by
+     * naming the same kinds in {@link MetricsVisitor#wantsCalls()}, or with {@link MetricsRecord#findAll}.
+     *
+     * <p>Asked when a record is opened, or once by an owner that knows its sinks
+     * ({@link MetricsLayout#keepCallsFor}); never when something is written. The answer should not change. A sink
+     * that hands records on to others answers for all of them.
+     */
+    default Set<MetricKind> wantsCalls() {
+        return Set.of();
+    }
 
     /**
      * Told when a child of one of this sink's records, or such a record itself, was garbage collected without

@@ -10,8 +10,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import software.amazon.smithy.java.metrics.MetricKind;
 import software.amazon.smithy.java.metrics.MetricsLayout;
 import software.amazon.smithy.java.metrics.MetricsLeak;
 import software.amazon.smithy.java.metrics.MetricsRecord;
@@ -49,6 +52,34 @@ class MetricsSinksTest {
         assertThat(first).containsExactly(record);
         assertThat(last).containsExactly(record);
         assertThat(MetricsSinks.of(List.of())).isNull();
+    }
+
+    /** A sink that asks for the calls of one kind. */
+    private static MetricsSink asking(MetricKind kind, AtomicInteger asked) {
+        return new MetricsSink() {
+            @Override
+            public void accept(MetricsRecord record) {}
+
+            @Override
+            public Set<MetricKind> wantsCalls() {
+                asked.incrementAndGet();
+                return Set.of(kind);
+            }
+        };
+    }
+
+    @Test
+    void whatAnySinkWantsIsAskedOnceAndKeptForAll() {
+        var asked = new AtomicInteger();
+        var sinks = MetricsSinks.of(List.of(
+                asking(MetricKind.TIME, asked),
+                record -> {},
+                asking(MetricKind.COUNT, asked)));
+        for (int i = 0; i < 3; i++) {
+            assertThat(sinks.wantsCalls()).containsExactlyInAnyOrder(MetricKind.TIME, MetricKind.COUNT);
+        }
+        assertThat(asked).hasValue(2);
+        assertThat(MetricsSinks.of(List.of(record -> {})).wantsCalls()).isEmpty();
     }
 
     @Test

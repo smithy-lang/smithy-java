@@ -32,11 +32,13 @@ public final class LevelKey extends MetricKey {
     /**
      * The key of the level with this name.
      *
-     * @throws IllegalArgumentException if a key for a level with this name exists with another unit
+     * @throws IllegalArgumentException if a key for a level with this name exists with another unit, or the unit is
+     *         {@link MetricUnit#RATIO}
      */
     public static LevelKey of(String name, MetricUnit unit) {
         LevelKey key = KEYS.get(checkName(name));
         if (key == null) {
+            checkUnit(name, unit);
             key = intern(KEYS, new LevelKey(name, Objects.requireNonNull(unit, "unit")));
         }
         key.requireUnit(unit);

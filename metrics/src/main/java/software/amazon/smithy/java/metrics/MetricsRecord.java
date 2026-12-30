@@ -28,10 +28,18 @@ import java.util.Objects;
  * unless a child was made with another). Adding a count, a time or a level to an entry that exists adds to its
  * sum and to its number of samples. Adding a property replaces its value.
  *
- * <p>Sums of counts and levels are doubles. Totals of times are exact, in nanoseconds. An addition that an entry
- * cannot hold is refused with an exception and leaves the entry as it was: a second unit for the same entry
- * ({@code IllegalArgumentException}), more than {@code Integer.MAX_VALUE} samples, or a total time beyond the
- * range of a {@code long} ({@code ArithmeticException}).
+ * <p>An entry is in the unit of its first write. A later value in another unit is converted to it, so kilobytes can
+ * be added to bytes. Sums of counts and levels are doubles. Totals of times are kept in nanoseconds, exactly unless
+ * a time was given as a {@code double}. An addition that an entry cannot hold is refused with an exception and
+ * leaves the entry as it was: a unit that cannot be converted to the entry's or to that of its key in the record's
+ * layout ({@code IllegalArgumentException}), more than {@code Integer.MAX_VALUE} samples, or a total time beyond
+ * the range of a {@code long} ({@code ArithmeticException}).
+ *
+ * <p>If the sink asks for it ({@link MetricsSink#wantsCalls()}), an entry also keeps the individual calls that made
+ * its sum. Their order is kept within one entry, not between two.
+ *
+ * <p>An observation ({@link #addObservation}) is an entry by itself: it carries dimensions, it is never added to
+ * another, and there may be many of one name.
  *
  * <h2>Disabled and closed records</h2>
  * {@link #disabled()} is the record to use when nobody listens. Every method of it that writes returns at once:
@@ -118,12 +126,24 @@ public abstract sealed class MetricsRecord implements AutoCloseable permits Unit
      */
     public abstract boolean isOpen();
 
+    /**
+     * Whether the individual calls of a kind are kept, because the sink asked for them
+     * ({@link MetricsSink#wantsCalls()}). If not, {@link #findAll} and a visitor see one sum for each entry of that
+     * kind.
+     */
+    public abstract boolean keepsCalls(MetricKind kind);
+
     // ---- counts
 
     /** Adds to a count of things that happened. */
     public abstract void addCount(String name, double value);
 
-    /** Adds to a count, in a unit. */
+    /**
+     * Adds to a count, in a unit.
+     *
+     * @throws IllegalArgumentException if the entry's unit is not compatible with this one, or this is
+     *         {@link MetricUnit#RATIO}
+     */
     public abstract void addCount(String name, double value, MetricUnit unit);
 
     /**
@@ -171,6 +191,32 @@ public abstract sealed class MetricsRecord implements AutoCloseable permits Unit
     public abstract void addTimeNanos(TimeKey key, long totalNanos, int samples);
 
     /**
+     * Adds how long something took, given in a unit. It is added in nanoseconds, rounded to the nearest. If this is
+     * the entry's first write, a sink can see the unit ({@link Metric.Time#firstUnit()}).
+     *
+     * @throws IllegalArgumentException if {@code unit} is not a unit of time or the value is not a number
+     * @throws ArithmeticException if the nanoseconds do not fit a {@code long}
+     */
+    public abstract void addTime(String name, double value, MetricUnit unit);
+
+    /**
+     * Adds several times at once, given in a unit.
+     *
+     * @param samples how many times the total is of; at least 1
+     */
+    public abstract void addTime(String name, double total, MetricUnit unit, int samples);
+
+    /** Adds how long something took, given in a unit, as {@link #addTime(String, double, MetricUnit)} does. */
+    public abstract void addTime(TimeKey key, double value, MetricUnit unit);
+
+    /**
+     * Adds several times at once, given in a unit.
+     *
+     * @param samples how many times the total is of; at least 1
+     */
+    public abstract void addTime(TimeKey key, double total, MetricUnit unit, int samples);
+
+    /**
      * Starts timing. Closing the timer adds the elapsed time under {@code name}.
      *
      * <pre>{@code
@@ -207,6 +253,34 @@ public abstract sealed class MetricsRecord implements AutoCloseable permits Unit
      * @param samples how many samples the sum is of; at least 1
      */
     public abstract void addLevel(LevelKey key, double sum, int samples);
+
+    // ---- observations
+
+    /**
+     * Records a value by itself, with what it is about. Values of the same name are not added up: each is kept, in
+     * the order recorded, and costs an object. For most measurements a count, a time or a level is what you want.
+     *
+     * <pre>{@code
+     * metrics.addObservation("CacheHitRate", 0.93, MetricUnit.RATIO, new MetricsDimension("Cache", "Prices"));
+     * }</pre>
+     *
+     * @param dimensions kept in this order; a name may repeat
+     */
+    public abstract void addObservation(String name, double value, MetricUnit unit, MetricsDimension... dimensions);
+
+    /**
+     * Records a value of several samples by itself.
+     *
+     * @param value for {@link MetricUnit#RATIO} the ratio over all the samples, otherwise their sum
+     * @param samples how many samples the value is of; at least 1
+     */
+    public abstract void addObservation(
+            String name,
+            double value,
+            MetricUnit unit,
+            int samples,
+            MetricsDimension... dimensions
+    );
 
     // ---- properties
 
@@ -367,10 +441,15 @@ public abstract sealed class MetricsRecord implements AutoCloseable permits Unit
     /** The total of a time in nanoseconds, or 0 if it was not recorded. Unlike {@link #time}, allocates nothing. */
     public abstract long timeNanos(TimeKey key);
 
-    /** The sum of a count, or 0 if it was not recorded. */
+    /** The sum of a count in the unit of its first write, or 0 if it was not recorded. {@link #find} says the unit. */
     public abstract double count(String name);
 
-    /** The sum of a count, or 0 if it was not recorded. */
+    /**
+     * The sum of a count in the unit of the key, or 0 if it was not recorded.
+     *
+     * @throws IllegalArgumentException if it was recorded by name in a unit that cannot be converted to the key's,
+     *         in a record without a layout that has the key
+     */
     public abstract double count(CountKey key);
 
     /**
@@ -379,8 +458,19 @@ public abstract sealed class MetricsRecord implements AutoCloseable permits Unit
      * @param kind {@code Metric.Count.class}, {@code Metric.Time.class}, {@code Metric.Level.class} or
      *        {@code Metric.Property.class}
      * @return the entry, or null if there is none of that kind and name
+     * @throws IllegalArgumentException for {@code Metric.Observation.class}, of which there may be many: use
+     *         {@link #findAll}
      */
     public abstract <M extends Metric> M find(Class<M> kind, String name);
+
+    /**
+     * Everything recorded under a kind and a name, in the order it was. For a count, a time or a level whose calls are
+     * kept ({@link #keepsCalls}) one element for each call, otherwise one with the sum. For
+     * {@code Metric.Observation.class} one for each observation, for a property its value.
+     *
+     * @return a list that cannot be changed; empty if there is nothing of that kind and name
+     */
+    public abstract <M extends Metric> List<M> findAll(Class<M> kind, String name);
 
     /** The whole entry of a count, or null if it was not recorded. */
     public abstract Metric.Count find(CountKey key);
@@ -397,7 +487,8 @@ public abstract sealed class MetricsRecord implements AutoCloseable permits Unit
     /**
      * Visits every entry of the default group: first those of the record's {@link MetricsLayout}, if it was
      * opened by one, in the order of the layout, then the others in the order they were first written. The
-     * entries of another group are visited with {@link #forEach(MetricsGroup, MetricsVisitor)}. A record that
+     * entries of another group are visited with {@link #forEach(MetricsGroup, MetricsVisitor)}. Observations come
+     * last. On a child, the entries are those of its group. A record that
      * has been delivered is walked as it is: the walk allocates nothing, except the text of a number recorded
      * as a property, the first time it is read. A record that has not been delivered, its owner having closed
      * it or not, is copied first, and the visitor sees the entries as they were at that moment.
@@ -411,6 +502,6 @@ public abstract sealed class MetricsRecord implements AutoCloseable permits Unit
      */
     public abstract void forEach(MetricsVisitor visitor);
 
-    /** A copy of the entries, in the order {@link #forEach} visits them. */
+    /** A copy of the entries, in the order {@link #forEach} visits them: the sum of each, and every observation. */
     public abstract List<Metric> metrics();
 }

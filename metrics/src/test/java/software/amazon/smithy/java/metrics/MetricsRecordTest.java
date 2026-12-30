@@ -50,7 +50,7 @@ class MetricsRecordTest {
                 .isEqualTo(new Metric.Count("Bytes", 10, 4, MetricUnit.BYTES));
         assertThat(record.time("Call")).isEqualTo(Duration.ofMillis(3));
         assertThat(record.find(Metric.Time.class, "Batch"))
-                .isEqualTo(new Metric.Time("Batch", Duration.ofNanos(6_000), 3));
+                .isEqualTo(new Metric.Time("Batch", Duration.ofNanos(6_000), 3, MetricUnit.NANOSECONDS));
         assertThat(record.find(Metric.Level.class, "Depth"))
                 .isEqualTo(new Metric.Level("Depth", 10, 2, MetricUnit.ONE));
         assertThat(record.find(Metric.Level.class, "Load"))
@@ -71,17 +71,17 @@ class MetricsRecordTest {
 
         assertThat(record.metrics()).containsExactly(
                 new Metric.Count("X", 1, 1, MetricUnit.ONE),
-                new Metric.Time("X", Duration.ofNanos(5), 1),
+                new Metric.Time("X", Duration.ofNanos(5), 1, MetricUnit.NANOSECONDS),
                 new Metric.Level("X", 7, 1, MetricUnit.ONE),
                 new Metric.Property("X", "text"));
     }
 
     @Test
-    void aSecondUnitForAnEntryIsRejected() {
+    void anIncompatibleUnitForAnEntryIsRejected() {
         var record = MetricsRecord.open(sink);
         record.addCount("Size", 1, MetricUnit.BYTES);
 
-        assertThatThrownBy(() -> record.addCount("Size", 1, MetricUnit.KILOBYTES))
+        assertThatThrownBy(() -> record.addCount("Size", 1, MetricUnit.SECONDS))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Size");
         assertThat(record.count("Size")).isEqualTo(1);
@@ -132,12 +132,12 @@ class MetricsRecordTest {
         record.addTimeNanos("Full", Long.MAX_VALUE);
         assertThatThrownBy(() -> record.addTimeNanos("Full", 1)).isInstanceOf(ArithmeticException.class);
         assertThat(record.find(Metric.Time.class, "Full"))
-                .isEqualTo(new Metric.Time("Full", Duration.ofNanos(Long.MAX_VALUE), 1));
+                .isEqualTo(new Metric.Time("Full", Duration.ofNanos(Long.MAX_VALUE), 1, MetricUnit.NANOSECONDS));
 
         var seen = new ArrayList<Long>();
         record.forEach(new MetricsVisitor() {
             @Override
-            public void time(String name, long totalNanos, int samples) {
+            public void time(String name, long totalNanos, int samples, MetricUnit firstUnit) {
                 seen.add(totalNanos);
             }
         });
@@ -820,7 +820,7 @@ class MetricsRecordTest {
             }
 
             @Override
-            public void time(String name, long totalNanos, int samples) {
+            public void time(String name, long totalNanos, int samples, MetricUnit firstUnit) {
                 seen.add("time " + name + " " + totalNanos + " " + samples);
             }
 

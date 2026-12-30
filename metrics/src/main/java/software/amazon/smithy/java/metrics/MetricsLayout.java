@@ -40,7 +40,7 @@ public final class MetricsLayout {
     /** How long a record waits for its children once its owner has closed it, unless a layout says otherwise. */
     static final long DEFAULT_CHILD_GRACE_NANOS = 5_000_000_000L;
 
-    static final MetricsLayout EMPTY = new MetricsLayout(new MetricKey[0], DEFAULT_CHILD_GRACE_NANOS);
+    static final MetricsLayout EMPTY = new MetricsLayout(new MetricKey[0], DEFAULT_CHILD_GRACE_NANOS, 0, true);
 
     /** The keys in the order they were given, which is the order their entries are visited in. */
     final MetricKey[] keys;
@@ -55,13 +55,27 @@ public final class MetricsLayout {
     private final int mask;
     /** {@link #childGrace} in nanoseconds; 0 for none. */
     final long childGraceNanos;
-    /** The layout with no keys and the same grace period, for the records started from one of this layout's. */
+    /** The kinds whose individual calls a record keeps: a bit for each {@link MetricKind}. */
+    final int calls;
+    /** Whether {@link #open} asks the sink which calls to keep. False once the owner has said it. */
+    private final boolean asks;
+    /**
+     * The layout with no keys that is otherwise the same, for the groups of a record and for the records started
+     * from it.
+     */
     final MetricsLayout empty;
+    /**
+     * This layout with other {@link #calls}, by that number; made when first needed. Written without
+     * synchronization: a layout has only final fields, and any two for the same number are as good.
+     */
+    private final MetricsLayout[] variants = new MetricsLayout[1 << MetricKind.values().length];
 
-    private MetricsLayout(MetricKey[] keys, long childGraceNanos) {
+    private MetricsLayout(MetricKey[] keys, long childGraceNanos, int calls, boolean asks) {
         this.keys = keys;
         this.childGraceNanos = childGraceNanos;
-        this.empty = keys.length == 0 ? this : new MetricsLayout(new MetricKey[0], childGraceNanos);
+        this.calls = calls;
+        this.asks = asks;
+        this.empty = keys.length == 0 ? this : new MetricsLayout(new MetricKey[0], childGraceNanos, calls, asks);
         this.slots = new int[keys.length];
         int maxId = -1;
         for (MetricKey key : keys) {
@@ -95,13 +109,45 @@ public final class MetricsLayout {
         this.measures = measures;
     }
 
+    /** The same places in the same tables, for records that keep other calls. */
+    private MetricsLayout(MetricsLayout from, int calls) {
+        this.keys = from.keys;
+        this.slots = from.slots;
+        this.properties = from.properties;
+        this.measures = from.measures;
+        this.slotById = from.slotById;
+        this.table = from.table;
+        this.mask = from.mask;
+        this.childGraceNanos = from.childGraceNanos;
+        this.calls = calls;
+        this.asks = false;
+        this.empty = from.empty == from ? this : from.empty.variant(calls);
+    }
+
+    private MetricsLayout variant(int calls) {
+        if (calls == this.calls) {
+            return this;
+        }
+        MetricsLayout variant = variants[calls];
+        if (variant == null) {
+            variant = new MetricsLayout(this, calls);
+            variants[calls] = variant;
+        }
+        return variant;
+    }
+
+    /** This layout as the records of {@code sink} need it. */
+    MetricsLayout variantFor(MetricsSink sink) {
+        return asks ? variant(MetricKind.mask(sink.wantsCalls())) : this;
+    }
+
     /**
      * A layout with a place for each of these keys.
      *
      * @throws IllegalArgumentException if a key is given twice
      */
     public static MetricsLayout of(MetricKey... keys) {
-        return new MetricsLayout(keys.clone(), DEFAULT_CHILD_GRACE_NANOS);
+        return new MetricsLayout(keys.clone(), DEFAULT_CHILD_GRACE_NANOS, 0, true);
     }
 
     /**
@@ -115,7 +161,23 @@ public final class MetricsLayout {
      * @throws IllegalArgumentException if the duration is negative
      */
     public MetricsLayout childGrace(Duration grace) {
-        return new MetricsLayout(keys, graceNanos(grace));
+        return new MetricsLayout(keys, graceNanos(grace), calls, asks);
+    }
+
+    /**
+     * A layout with the same keys whose records keep the individual calls that any of these sinks wants
+     * ({@link MetricsSink#wantsCalls()}). The sinks are asked here, once, and {@link #open} on the new layout asks
+     * nobody. For an owner that knows its sinks from the start, and for one whose sink hands each record on to
+     * several others. Without this, each {@code open} asks the sink it is given.
+     *
+     * <p>The new layout is another owner: it does not close the records of this one.
+     */
+    public MetricsLayout keepCallsFor(MetricsSink... sinks) {
+        int calls = 0;
+        for (MetricsSink sink : sinks) {
+            calls |= MetricKind.mask(sink.wantsCalls());
+        }
+        return new MetricsLayout(keys, childGraceNanos, calls, false);
     }
 
     /** A grace period in nanoseconds: what does not fit is the longest time there is. */
@@ -135,7 +197,7 @@ public final class MetricsLayout {
      * {@link #close(MetricsRecord)}. Reads the clocks.
      */
     public MetricsRecord open(MetricsSink sink) {
-        return UnitRecord.open(Objects.requireNonNull(sink, "sink"), this);
+        return UnitRecord.open(Objects.requireNonNull(sink, "sink"), variantFor(sink), this);
     }
 
     /**

@@ -103,7 +103,7 @@ class MetricKeysTest {
 
             assertThat(record.metrics()).containsExactly(
                     new Metric.Count("KeysTest.Same", 11, 2, MetricUnit.ONE),
-                    new Metric.Time("KeysTest.Same", Duration.ofNanos(2), 1),
+                    new Metric.Time("KeysTest.Same", Duration.ofNanos(2), 1, MetricUnit.NANOSECONDS),
                     new Metric.Level("KeysTest.Same", 3, 1, MetricUnit.PERCENT),
                     new Metric.Property("KeysTest.Same", "five"));
         }
@@ -136,7 +136,7 @@ class MetricKeysTest {
 
             assertThat(record.metrics()).containsExactlyInAnyOrder(
                     new Metric.Count("KeysTest.Items", 5, 2, MetricUnit.ONE),
-                    new Metric.Time("KeysTest.Wait", Duration.ofNanos(15), 2),
+                    new Metric.Time("KeysTest.Wait", Duration.ofNanos(15), 2, MetricUnit.NANOSECONDS),
                     new Metric.Count("KeysTest.Payload", 120, 3, MetricUnit.BYTES),
                     new Metric.Level("KeysTest.Depth", 30, 6, MetricUnit.ONE),
                     new Metric.Property("KeysTest.Tier", "gold"),
@@ -237,24 +237,25 @@ class MetricKeysTest {
     }
 
     @Test
-    void anotherUnitForAnEntryIsRefusedAndChangesNothing() {
+    void aCompatibleUnitIsConvertedAndAnIncompatibleOneIsRefusedAndChangesNothing() {
         for (var record : both()) {
             record.addCount(PAYLOAD, 10);
-            assertThatThrownBy(() -> record.addCount("KeysTest.Payload", 1, MetricUnit.KILOBYTES))
+            record.addCount("KeysTest.Payload", 1, MetricUnit.KILOBYTES);
+            assertThatThrownBy(() -> record.addCount("KeysTest.Payload", 1, MetricUnit.SECONDS))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("KeysTest.Payload")
                     .hasMessageContaining("BYTES")
-                    .hasMessageContaining("KILOBYTES");
+                    .hasMessageContaining("SECONDS");
             assertThatThrownBy(() -> record.addCount("KeysTest.Payload", 1))
                     .isInstanceOf(IllegalArgumentException.class);
-            assertThat(record.find(PAYLOAD)).isEqualTo(new Metric.Count("KeysTest.Payload", 10, 1, MetricUnit.BYTES));
+            assertThat(record.find(PAYLOAD)).isEqualTo(new Metric.Count("KeysTest.Payload", 1010, 2, MetricUnit.BYTES));
 
             // An entry made by name in one unit, then written by a key that has another.
             var percent = LevelKey.of("KeysTest.Load", MetricUnit.PERCENT);
             record.addLevel("KeysTest.Load", 50, MetricUnit.ONE);
-            assertThatThrownBy(() -> record.addLevel(percent, 60)).isInstanceOf(IllegalArgumentException.class);
+            record.addLevel(percent, 100);
             assertThat(record.find(Metric.Level.class, "KeysTest.Load"))
-                    .isEqualTo(new Metric.Level("KeysTest.Load", 50, 1, MetricUnit.ONE));
+                    .isEqualTo(new Metric.Level("KeysTest.Load", 51, 2, MetricUnit.ONE));
         }
     }
 
@@ -282,7 +283,10 @@ class MetricKeysTest {
             assertThatThrownBy(() -> record.addTimeNanos(WAIT, 2)).isInstanceOf(ArithmeticException.class);
             assertThatThrownBy(() -> record.addTimeNanos("KeysTest.Wait", 2)).isInstanceOf(ArithmeticException.class);
             assertThat(record.find(WAIT))
-                    .isEqualTo(new Metric.Time("KeysTest.Wait", Duration.ofNanos(Long.MAX_VALUE - 1), 1));
+                    .isEqualTo(new Metric.Time("KeysTest.Wait",
+                            Duration.ofNanos(Long.MAX_VALUE - 1),
+                            1,
+                            MetricUnit.NANOSECONDS));
 
             assertThatThrownBy(() -> record.addCount(ITEMS, 1, 0)).isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> record.addLevel(DEPTH, 1, -1)).isInstanceOf(IllegalArgumentException.class);
@@ -319,7 +323,7 @@ class MetricKeysTest {
             }
 
             @Override
-            public void time(String name, long totalNanos, int samples) {
+            public void time(String name, long totalNanos, int samples, MetricUnit firstUnit) {
                 seen.add(name + "=" + totalNanos + "/" + samples);
             }
 
@@ -332,7 +336,7 @@ class MetricKeysTest {
                 .containsExactly("KeysTest.Items=600.0/600", "KeysTest.Wait=9/1255", "KeysTest.Depth=3.0/1");
         assertThat(record.metrics()).containsExactly(
                 new Metric.Count("KeysTest.Items", 600, 600, MetricUnit.ONE),
-                new Metric.Time("KeysTest.Wait", Duration.ofNanos(9), 1255),
+                new Metric.Time("KeysTest.Wait", Duration.ofNanos(9), 1255, MetricUnit.NANOSECONDS),
                 new Metric.Level("KeysTest.Depth", 3, 1, MetricUnit.ONE));
     }
 
@@ -405,7 +409,7 @@ class MetricKeysTest {
                 }
 
                 @Override
-                public void time(String name, long totalNanos, int samples) {
+                public void time(String name, long totalNanos, int samples, MetricUnit firstUnit) {
                     visited.add(name);
                 }
 
@@ -621,7 +625,7 @@ class MetricKeysTest {
                 assertThat(record.metrics()).containsExactlyInAnyOrder(
                         new Metric.Count("KeysTest.Items", total, total, MetricUnit.ONE),
                         new Metric.Count("KeysTest.Extra", 2.0 * total, total, MetricUnit.ONE),
-                        new Metric.Time("KeysTest.Wait", Duration.ofNanos(3L * total), total),
+                        new Metric.Time("KeysTest.Wait", Duration.ofNanos(3L * total), total, MetricUnit.NANOSECONDS),
                         new Metric.Level("KeysTest.Depth", total, total, MetricUnit.ONE),
                         new Metric.Property("KeysTest.Tier", "t"),
                         new Metric.Property("KeysTest.Note", "1"));
@@ -654,7 +658,10 @@ class MetricKeysTest {
                         assertThat(record.time(key)).isEqualTo(Duration.ofNanos(times[i]));
                         assertThat(record.time(key.name())).isEqualTo(Duration.ofNanos(times[i]));
                         assertThat(record.find(key))
-                                .isEqualTo(new Metric.Time(key.name(), Duration.ofNanos(times[i]), 1));
+                                .isEqualTo(new Metric.Time(key.name(),
+                                        Duration.ofNanos(times[i]),
+                                        1,
+                                        MetricUnit.NANOSECONDS));
                     }
                     for (var key : List.of(ITEMS, EXTRA)) {
                         // What adding the value to an empty entry makes of it.
@@ -700,7 +707,7 @@ class MetricKeysTest {
                         }
 
                         @Override
-                        public void time(String name, long totalNanos, int samples) {
+                        public void time(String name, long totalNanos, int samples, MetricUnit firstUnit) {
                             seen.add(name + "=" + totalNanos + "/" + samples);
                         }
 
@@ -780,7 +787,7 @@ class MetricKeysTest {
                 var duration = record.duration();
                 var expected = List.of(
                         new Metric.Count("KeysTest.Items", 4, 2, MetricUnit.ONE),
-                        new Metric.Time("KeysTest.Wait", Duration.ofNanos(7), 300),
+                        new Metric.Time("KeysTest.Wait", Duration.ofNanos(7), 300, MetricUnit.NANOSECONDS),
                         new Metric.Property("KeysTest.Tier", "gold"),
                         new Metric.Count("KeysTest.Extra", 1, 1, MetricUnit.ONE),
                         new Metric.Property("KeysTest.Note", "5"));
@@ -799,8 +806,11 @@ class MetricKeysTest {
                             }
 
                             @Override
-                            public void time(String name, long totalNanos, int samples) {
-                                visited.add(new Metric.Time(name, Duration.ofNanos(totalNanos), samples));
+                            public void time(String name, long totalNanos, int samples, MetricUnit firstUnit) {
+                                visited.add(new Metric.Time(name,
+                                        Duration.ofNanos(totalNanos),
+                                        samples,
+                                        MetricUnit.NANOSECONDS));
                             }
 
                             @Override

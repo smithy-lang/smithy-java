@@ -32,11 +32,13 @@ public final class CountKey extends MetricKey {
     /**
      * The key of the count with this name.
      *
-     * @throws IllegalArgumentException if a key for a count with this name exists with another unit
+     * @throws IllegalArgumentException if a key for a count with this name exists with another unit, or the unit is
+     *         {@link MetricUnit#RATIO}
      */
     public static CountKey of(String name, MetricUnit unit) {
         CountKey key = KEYS.get(checkName(name));
         if (key == null) {
+            checkUnit(name, unit);
             key = intern(KEYS, new CountKey(name, Objects.requireNonNull(unit, "unit")));
         }
         key.requireUnit(unit);

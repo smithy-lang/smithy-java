@@ -79,6 +79,14 @@ public abstract sealed class MetricKey permits CountKey, TimeKey, LevelKey, Prop
         }
     }
 
+    /** Checks the unit of a count or a level before there is a key that has it for good. */
+    static void checkUnit(String name, MetricUnit unit) {
+        if (unit == MetricUnit.RATIO) {
+            throw new IllegalArgumentException(name + " cannot be declared in RATIO: ratios are not added up. "
+                    + "Use MetricsRecord.addObservation");
+        }
+    }
+
     static String checkName(String name) {
         return Objects.requireNonNull(name, "name");
     }

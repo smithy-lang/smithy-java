@@ -5,10 +5,13 @@
 
 package software.amazon.smithy.java.server.core;
 
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import software.amazon.smithy.java.logging.InternalLogger;
+import software.amazon.smithy.java.metrics.MetricKind;
 import software.amazon.smithy.java.metrics.MetricsLeak;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
@@ -52,12 +55,19 @@ final class MetricsSinks implements MetricsSink {
     static volatile Consumer<MetricsLeak> leakWarning = LOGGING_LEAKS;
 
     private final MetricsSink[] sinks;
+    /** What any of the sinks wants, asked once. */
+    private final Set<MetricKind> wantsCalls;
     /** When the last warning about an incomplete record was given, and how many have been passed over since. */
     private final AtomicLong lastWarning = new AtomicLong(System.nanoTime() - WARN_EVERY_NANOS);
     private final AtomicLong unreported = new AtomicLong();
 
     private MetricsSinks(MetricsSink[] sinks) {
         this.sinks = sinks;
+        var wanted = EnumSet.noneOf(MetricKind.class);
+        for (var sink : sinks) {
+            wanted.addAll(sink.wantsCalls());
+        }
+        this.wantsCalls = Set.copyOf(wanted);
     }
 
     /** The sink for a server's configuration, or null if it has none. */
@@ -77,6 +87,11 @@ final class MetricsSinks implements MetricsSink {
                 LOGGER.warn("{} failed", sink.getClass().getName(), t);
             }
         }
+    }
+
+    @Override
+    public Set<MetricKind> wantsCalls() {
+        return wantsCalls;
     }
 
     /** Asks every sink, and says it in the server's log if none of them has reported it. */

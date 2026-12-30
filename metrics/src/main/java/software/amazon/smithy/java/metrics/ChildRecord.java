@@ -118,6 +118,34 @@ final class ChildRecord extends MetricsRecord {
         }
     }
 
+    @Override
+    public void addTime(String name, double value, MetricUnit unit) {
+        if (live()) {
+            target.add(MetricKey.TIME, name, unit.toNanos(value), unit, 1);
+        }
+    }
+
+    @Override
+    public void addTime(String name, double total, MetricUnit unit, int samples) {
+        if (live()) {
+            target.add(MetricKey.TIME, name, unit.toNanos(total), unit, samples);
+        }
+    }
+
+    @Override
+    public void addTime(TimeKey key, double value, MetricUnit unit) {
+        if (live()) {
+            target.add(key, unit.toNanos(value), unit, 1);
+        }
+    }
+
+    @Override
+    public void addTime(TimeKey key, double total, MetricUnit unit, int samples) {
+        if (live()) {
+            target.add(key, unit.toNanos(total), unit, samples);
+        }
+    }
+
     /** The timer adds through this child, so it adds nothing once the child has been closed. */
     @Override
     public MetricsTimer startTimer(String name) {
@@ -167,6 +195,28 @@ final class ChildRecord extends MetricsRecord {
     public void addLevel(LevelKey key, double sum, int samples) {
         if (live()) {
             target.add(key, Double.doubleToRawLongBits(sum), samples);
+        }
+    }
+
+    // ---- observations
+
+    @Override
+    public void addObservation(String name, double value, MetricUnit unit, MetricsDimension... dimensions) {
+        if (live()) {
+            target.add(new Metric.Observation(name, value, 1, unit, List.of(dimensions)));
+        }
+    }
+
+    @Override
+    public void addObservation(
+            String name,
+            double value,
+            MetricUnit unit,
+            int samples,
+            MetricsDimension... dimensions
+    ) {
+        if (live()) {
+            target.add(new Metric.Observation(name, value, samples, unit, List.of(dimensions)));
         }
     }
 
@@ -235,6 +285,11 @@ final class ChildRecord extends MetricsRecord {
         return live();
     }
 
+    @Override
+    public boolean keepsCalls(MetricKind kind) {
+        return record.keepsCalls(kind);
+    }
+
     // ---- reading: the entries this child writes to
 
     @Override
@@ -280,6 +335,11 @@ final class ChildRecord extends MetricsRecord {
     @Override
     public <M extends Metric> M find(Class<M> kind, String name) {
         return target.find(kind, name);
+    }
+
+    @Override
+    public <M extends Metric> List<M> findAll(Class<M> kind, String name) {
+        return target.findAll(kind, name);
     }
 
     @Override

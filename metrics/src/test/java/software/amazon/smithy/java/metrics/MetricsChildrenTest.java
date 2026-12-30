@@ -115,7 +115,7 @@ class MetricsChildrenTest {
         assertThat(record.find(Metric.Count.class, "ByName"))
                 .isEqualTo(new Metric.Count("ByName", 5, 5, MetricUnit.ONE));
         assertThat(record.find(Metric.Time.class, "TimeByName"))
-                .isEqualTo(new Metric.Time("TimeByName", Duration.ofNanos(20), 4));
+                .isEqualTo(new Metric.Time("TimeByName", Duration.ofNanos(20), 4, MetricUnit.NANOSECONDS));
         assertThat(record.find(Metric.Level.class, "LevelByName"))
                 .isEqualTo(new Metric.Level("LevelByName", 6, 5, MetricUnit.ONE));
         assertThat(record.property("PropertyByName")).isEqualTo("7");
@@ -187,7 +187,7 @@ class MetricsChildrenTest {
         assertThat(record.metrics(PAYMENTS)).containsExactly(
                 new Metric.Count(ITEMS.name(), 10, 3, MetricUnit.ONE),
                 new Metric.Property(TIER.name(), "second"),
-                new Metric.Time(CALL.name(), Duration.ofNanos(10), 1),
+                new Metric.Time(CALL.name(), Duration.ofNanos(10), 1, MetricUnit.NANOSECONDS),
                 new Metric.Level("Depth", 8, 2, MetricUnit.ONE));
         assertThat(record.metrics(INVENTORY)).containsExactly(new Metric.Count(ITEMS.name(), 100, 1, MetricUnit.ONE));
         assertThat(record.metrics(MetricsGroup.of("Unused"))).isEmpty();

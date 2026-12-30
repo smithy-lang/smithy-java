@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -54,10 +55,12 @@ import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.Metric;
+import software.amazon.smithy.java.metrics.MetricKind;
 import software.amazon.smithy.java.metrics.MetricUnit;
 import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
+import software.amazon.smithy.java.metrics.MetricsVisitor;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
 import software.amazon.smithy.java.server.ConnectionInfo;
@@ -836,7 +839,7 @@ class ServerMetricsTest {
         assertComplete(record);
         assertThat(phases(record)).isEqualTo(PHASES);
         assertThat(record.find(ServerMetrics.AUTHENTICATION_TIME))
-                .isEqualTo(new Metric.Time("AuthenticationTime", Duration.ZERO, 1));
+                .isEqualTo(new Metric.Time("AuthenticationTime", Duration.ZERO, 1, MetricUnit.NANOSECONDS));
 
         // With something to do in it, the phase is timed: here a hook that takes a while.
         records.clear();
@@ -1528,6 +1531,57 @@ class ServerMetricsTest {
     }
 
     // ---- what a sink can make of a record
+
+    /** A sink that adds up nothing itself: it writes each time it is given, call by call if it asks for that. */
+    private static final class TimesSink implements MetricsSink {
+        final List<String> times = new ArrayList<>();
+        private final Set<MetricKind> wanted;
+
+        TimesSink(Set<MetricKind> wanted) {
+            this.wanted = wanted;
+        }
+
+        @Override
+        public Set<MetricKind> wantsCalls() {
+            return wanted;
+        }
+
+        @Override
+        public void accept(MetricsRecord record) {
+            record.forEach(new MetricsVisitor() {
+                @Override
+                public Set<MetricKind> wantsCalls() {
+                    return wanted;
+                }
+
+                @Override
+                public void time(String name, long totalNanos, int samples, MetricUnit firstUnit) {
+                    if (name.equals("Query")) {
+                        times.add(totalNanos + "/" + samples + " " + firstUnit);
+                    }
+                }
+            });
+        }
+    }
+
+    @Test
+    void eachSinkGetsTheCallsItAsksForAndTheOthersTheSum() {
+        var each = new TimesSink(Set.of(MetricKind.TIME));
+        var sums = new TimesSink(Set.of());
+        var pipeline = pipeline(service((input, context) -> {
+            context.metrics().addTime("Query", 2, MetricUnit.MICROSECONDS);
+            context.metrics().addTimeNanos("Query", 500);
+            try (var child = context.metrics().newChild()) {
+                child.addTimeNanos("Query", 1);
+            }
+            return SimpleScalarPropertiesOutput.builder().build();
+        }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
+                b -> b.addMetricsSink(each).addMetricsSink(sums));
+        InProcessExchange.call(pipeline, scalars("ok"));
+
+        assertThat(each.times).containsExactly("2000/1 MICROSECONDS", "500/1 MICROSECONDS", "1/1 MICROSECONDS");
+        assertThat(sums.times).containsExactly("2501/3 MICROSECONDS");
+    }
 
     @Test
     void anAccessLogLineCanBeWrittenFromAClosedRecord() {

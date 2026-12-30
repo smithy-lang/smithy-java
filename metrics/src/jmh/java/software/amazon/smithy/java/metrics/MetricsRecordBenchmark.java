@@ -501,7 +501,7 @@ public class MetricsRecordBenchmark {
         }
 
         @Override
-        public void time(String name, long totalNanos, int samples) {
+        public void time(String name, long totalNanos, int samples, MetricUnit firstUnit) {
             blackhole.consume(name);
             blackhole.consume(totalNanos);
         }

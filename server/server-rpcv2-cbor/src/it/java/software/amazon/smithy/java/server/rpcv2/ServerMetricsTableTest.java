@@ -362,6 +362,7 @@ class ServerMetricsTableTest {
                 case Metric.Time t -> "time";
                 case Metric.Level l -> "level";
                 case Metric.Property p -> "property";
+                case Metric.Observation o -> "observation";
             };
             result.put(kind + " " + metric.name(), metric);
         }
