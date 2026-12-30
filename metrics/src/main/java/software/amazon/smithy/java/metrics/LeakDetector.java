@@ -222,22 +222,24 @@ final class LeakDetector {
 
     private static void run() {
         warnOfSetting(SETTING);
-        long refillAt = System.nanoTime() + REFILL_EVERY_NANOS;
         while (true) {
             try {
-                long wait = refillAt - System.nanoTime();
-                if (wait <= 0) {
-                    refill();
-                    refillAt = System.nanoTime() + REFILL_EVERY_NANOS;
-                    continue;
-                }
-                // Rounded up: a wait of 0 is one without end.
-                Reference<?> reference = QUEUE.remove(wait / 1_000_000 + 1);
-                if (reference != null) {
-                    collected((Tracker) reference, System.nanoTime());
-                }
+                untilNextRefill(System.nanoTime() + REFILL_EVERY_NANOS);
+                refill();
             } catch (Throwable t) {
                 // Nothing may end this thread: out of memory for one report is not so for the next.
+            }
+        }
+    }
+
+    /** Takes what the collector finds, until it is time to give permits again. */
+    private static void untilNextRefill(long refillAt) throws InterruptedException {
+        long wait;
+        while ((wait = refillAt - System.nanoTime()) > 0) {
+            // Rounded up: a wait of 0 is one without end.
+            Reference<?> reference = QUEUE.remove(wait / 1_000_000 + 1);
+            if (reference != null) {
+                collected((Tracker) reference, System.nanoTime());
             }
         }
     }
