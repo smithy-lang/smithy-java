@@ -7,6 +7,7 @@ package software.amazon.smithy.java.metrics.emf;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PrintStream;
 
 /**
  * Where an {@link EmfSink} writes its events.
@@ -32,16 +33,19 @@ public interface EmfDestination {
      * to CloudWatch Logs. Each event is one write and is flushed.
      */
     static EmfDestination standardOutput() {
-        return StandardOutput.INSTANCE;
+        return PrintStreamDestination.STANDARD_OUTPUT;
     }
 
     /**
      * A stream. Each event is one write under a lock, and is flushed. The stream is not closed. Give all the sinks that write
-     * to one stream the same destination, because the lock is the destination's.
+     * to one stream the same destination, because the lock is the destination's. A {@link PrintStream} is the exception: it has
+     * a lock already, and that one is used.
      *
      * <p>If the stream throws, a part of the event may have been written. The next event then starts on a new line.
      */
     static EmfDestination of(OutputStream stream) {
-        return new StreamDestination(stream);
+        return stream instanceof PrintStream print
+                ? new PrintStreamDestination(print)
+                : new StreamDestination(stream);
     }
 }

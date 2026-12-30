@@ -7,7 +7,6 @@ package software.amazon.smithy.java.metrics.emf;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.PrintStream;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -35,10 +34,6 @@ final class StreamDestination implements EmfDestination {
             }
             stream.write(buffer, offset, length);
             stream.flush();
-            // It does not throw.
-            if (stream instanceof PrintStream print && print.checkError()) {
-                throw new IOException("The PrintStream reports an error");
-            }
             broken = false;
         } finally {
             lock.unlock();

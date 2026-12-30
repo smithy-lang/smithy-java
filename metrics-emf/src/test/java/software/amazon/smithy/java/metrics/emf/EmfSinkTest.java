@@ -954,6 +954,79 @@ class EmfSinkTest {
         assertLogged(Problem.WRITE);
     }
 
+    /** An application may print a few lines together like this, and end a request in between. */
+    @Test
+    void aRecordCanEndWhileItsThreadHoldsThePrintStream() throws Exception {
+        PrintStream console = System.out;
+        var out = new PrintStream(new ByteArrayOutputStream());
+        System.setOut(out);
+        try {
+            for (EmfDestination destination : List.of(EmfDestination.standardOutput(), EmfDestination.of(out))) {
+                EmfSink sink = builder().destination(destination).build();
+                var other = new Thread(() -> record(sink, r -> r.addCount("Other", 1)));
+                var holder = new Thread(() -> {
+                    synchronized (out) {
+                        other.start();
+                        // Until it waits for the stream, or is done where the stream has another lock.
+                        while (other.getState() == Thread.State.NEW || other.getState() == Thread.State.RUNNABLE) {
+                            Thread.onSpinWait();
+                        }
+                        record(sink, r -> r.addCount("Holder", 1));
+                    }
+                });
+                other.setDaemon(true);
+                holder.setDaemon(true);
+                holder.start();
+                holder.join(10_000);
+                assertEquals(Thread.State.TERMINATED, holder.getState());
+                other.join(10_000);
+                assertEquals(Thread.State.TERMINATED, other.getState());
+            }
+        } finally {
+            System.setOut(console);
+        }
+    }
+
+    @Test
+    void theEventAfterAPartOfOneInAPrintStreamStartsOnANewLine() {
+        for (RuntimeException unchecked : new RuntimeException[] {null, new IllegalStateException("full")}) {
+            var printed = new ByteArrayOutputStream();
+            var out = new PrintStream(new OutputStream() {
+                private boolean failed;
+
+                @Override
+                public void write(int b) {
+                    throw new AssertionError("one byte at a time");
+                }
+
+                @Override
+                public void write(byte[] bytes, int offset, int length) throws IOException {
+                    if (!failed) {
+                        failed = true;
+                        printed.write(bytes, offset, 1);
+                        if (unchecked != null) {
+                            throw unchecked;
+                        }
+                        throw new IOException("full");
+                    }
+                    printed.write(bytes, offset, length);
+                }
+            });
+            EmfSink sink = builder().destination(EmfDestination.of(out)).build();
+            record(sink, r -> r.addCount("Items", 1));
+            record(sink, r -> r.addCount("Items", 2));
+            String[] lines = printed.toString(StandardCharsets.UTF_8).split("\n");
+            assertEquals(2, lines.length);
+            assertEquals("{", lines[0]);
+            byte[] bytes = (lines[1] + "\n").getBytes(StandardCharsets.UTF_8);
+            events.write(bytes, 0, bytes.length);
+            assertEquals(2, events.with("Items").get("Items").asInt());
+            events.all.clear();
+        }
+        // One for each sink.
+        assertLogged(Problem.WRITE, Problem.WRITE);
+    }
+
     @Test
     void eventsOfManyThreadsStayWhole() throws Exception {
         var stream = new ByteArrayOutputStream() {
