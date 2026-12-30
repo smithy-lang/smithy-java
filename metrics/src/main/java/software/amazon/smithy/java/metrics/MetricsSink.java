@@ -37,7 +37,8 @@ public interface MetricsSink {
      * <p>It is called once an hour at most for each place in the code that leaks, on a virtual thread. A record
      * opened by a {@link MetricsLayout} is not watched itself; its children are. A leak is reported by the
      * library if this throws, or if the sink itself has been garbage collected, as one made for a single record
-     * may be. If many calls have not returned, further leaks are only counted ({@link MetricsLeak#found()}).
+     * may be. If many calls have not returned, or very many different places leak, further leaks are only counted
+     * ({@link MetricsLeak#found()}). Records of different sinks that leak from the same place share a report.
      *
      * @return true if the leak has been reported; false to have it logged
      */

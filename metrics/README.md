@@ -301,7 +301,7 @@ try {
 `IllegalArgumentException`.
 
 `record.unclosedChildSites()` tells you where your code created the open children. It returns one `Throwable`
-for each open child that the library watched. The stack trace of the `Throwable` shows where your code created
+for each open child that the library watched, unless the library found the child as a leak before that. The stack trace of the `Throwable` shows where your code created
 the child. By default the library watches only a sample of the children, so the list is usually empty. See
 [Find a writer that you did not close](#find-a-writer-that-you-did-not-close).
 
@@ -345,20 +345,21 @@ trace in the warning shows where your code created the writer:
 
 ```
 WARNING: A child of a metrics record, made with newChild(), was dropped without being closed. The stack trace
-shows where it was made. Leaks found from there since the last report: 1; in this JVM: 1. ...
+shows where it was made. Leaks counted from there since the last report or reset: 1; in this JVM: 1. ...
 A child of a metrics record was made here and not closed
 	at software.amazon.smithy.java.metrics.MetricsRecord.newChild(MetricsRecord.java:571)
 	at com.example.OrderEvents.publish(OrderEvents.java:42)
 ```
 
 The warning can come while the record is still open. Thus you can find a child that your code dropped early in
-long work. The warning comes only after a garbage collection, and only if no other object refers to the writer.
+long work. The warning comes only after a garbage collection, and only if your program cannot reach the writer any more.
 
 The warning does not change the record. A record with a dropped child waits for the grace period and is
 incomplete. A record that you do not close does not go to the sink.
 
-The library logs one warning in an hour for each different stack trace. The warning contains the number of
-leaks. `MetricsLeak.found()` returns the number of all leaks that the library found in this JVM, also those
+The library logs one warning in an hour for each different stack trace, also if the records have different
+sinks. If a very large number of different stack traces leak, or if many calls of `leaked` do not return, the
+library only counts some leaks. `MetricsLeak.found()` returns the number of all leaks that the library found in this JVM, also those
 that it did not log. Use it for an alarm.
 
 By default the library watches a maximum of 10 new writers in each second. To change this, set a system

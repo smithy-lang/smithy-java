@@ -40,8 +40,8 @@ final class MetricsSinks implements MetricsSink {
             "A request's metrics were delivered with {} child writer(s) still open, and so were those of {} other "
                     + "request(s) since the last warning: a writer from MetricsWriter.newChild() was not closed "
                     + "within the grace period after the request ended. Use newUnitOfWork() for work that goes on "
-                    + "after the request. Run with -Dsmithy.java.metrics.leakSampling=all to see where every "
-                    + "such child was made.",
+                    + "after the request. Run with -Dsmithy.java.metrics.leakSampling=all to see where one "
+                    + "of them was made.",
             unclosed,
             others,
             site);

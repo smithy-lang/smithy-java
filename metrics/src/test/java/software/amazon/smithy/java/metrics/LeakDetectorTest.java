@@ -8,12 +8,14 @@ package software.amazon.smithy.java.metrics;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,6 +39,8 @@ class LeakDetectorTest {
     private final List<MetricsLeak> leaks = new CopyOnWriteArrayList<>();
     private final List<MetricsRecord> delivered = new CopyOnWriteArrayList<>();
     private final MetricsSink sink = new Reporting(leaks, delivered);
+    /** Its own, so that a deadline set here is not in the queue that other tests count. */
+    private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
 
     private record Reporting(List<MetricsLeak> leaks, List<MetricsRecord> delivered) implements MetricsSink {
         @Override
@@ -56,6 +60,7 @@ class LeakDetectorTest {
         // What other tests dropped is not to be counted here.
         LeakDetector.rate(0);
         LeakDetector.live().forEach(LeakDetector.Tracker::cancel);
+        MetricsRecord.timer(timer);
         LeakDetector.forgetSites();
         LeakDetector.starter = Runnable::run;
         LeakDetector.rate(LeakDetector.ALL);
@@ -67,6 +72,7 @@ class LeakDetectorTest {
         LeakDetector.starter = LeakDetector::startReport;
         LeakDetector.forgetSites();
         MetricsRecord.timer(null);
+        timer.shutdownNow();
     }
 
     private static LeakDetector.Tracker trackerOf(Object handle) {
@@ -75,6 +81,8 @@ class LeakDetectorTest {
 
     private static void collect(Object handle, long now) {
         LeakDetector.collected(trackerOf(handle), now);
+        // The collector itself must not have been first.
+        Reference.reachabilityFence(handle);
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException {
@@ -219,9 +227,12 @@ class LeakDetectorTest {
         layout.close(record);
         assertThat(record.unclosedChildSites()).hasSize(1);
         assertThat(trackerOf(child)).isSameAs(tracker);
-        // What a sink does to the stack trace it is given is not seen in a later report.
-        record.unclosedChildSites().get(0).setStackTrace(new StackTraceElement[0]);
-        assertThat(tracker.site).isNotEmpty();
+        // A reader cannot take the stack trace from the next one.
+        Throwable site = record.unclosedChildSites().get(0);
+        site.setStackTrace(new StackTraceElement[0]);
+        site.addSuppressed(new IllegalStateException());
+        assertThat(site.getStackTrace()).isNotEmpty();
+        assertThat(site.getSuppressed()).isEmpty();
         child.close();
         LeakDetector.collected(tracker, 0);
         assertThat(leaks).isEmpty();
@@ -406,40 +417,51 @@ class LeakDetectorTest {
         assertThat(LeakDetector.parse(" 25 ")).isEqualTo(25);
         assertThat(LeakDetector.parse("All")).isEqualTo(LeakDetector.ALL);
         var messages = logged(all -> {
-            assertThat(LeakDetector.parse("-1")).isEqualTo(10);
-            assertThat(LeakDetector.parse("many")).isEqualTo(10);
+            for (String value : List.of("-1", "-2", "many")) {
+                assertThat(LeakDetector.parse(value)).isEqualTo(10);
+                LeakDetector.warnOfSetting(value);
+            }
+            LeakDetector.warnOfSetting("all");
+            LeakDetector.warnOfSetting("5");
+            LeakDetector.warnOfSetting(null);
         });
-        assertThat(messages).hasSize(2).allSatisfy(message -> assertThat(message).contains(LeakDetector.PROPERTY));
+        assertThat(messages).hasSize(3).allSatisfy(message -> assertThat(message).contains(LeakDetector.PROPERTY));
     }
 
-    /** Run in a JVM of its own by the test below. */
-    public static final class NoDetection {
+    /** Run in a JVM of its own by the test below. Its argument is whether there is to be a thread. */
+    public static final class FirstHandle {
         public static void main(String[] args) {
             var record = MetricsRecord.open(delivery -> {});
             record.newChild().close();
             record.newUnitOfWork().close();
             record.close();
-            boolean thread = Thread.getAllStackTraces()
+            List<Thread> threads = Thread.getAllStackTraces()
                     .keySet()
                     .stream()
-                    .anyMatch(t -> t.getName().startsWith("smithy-java-metrics"));
-            System.exit(thread || LeakDetector.isStarted() || !LeakDetector.live().isEmpty() ? 1 : 0);
+                    .filter(thread -> thread.getName().startsWith("smithy-java-metrics"))
+                    .toList();
+            boolean asExpected = Boolean.parseBoolean(args[0])
+                    // It stays for good, so it is not in the group of whoever made the first handle.
+                    ? threads.size() == 1 && threads.get(0).isDaemon()
+                            && threads.get(0).getThreadGroup().getParent() == null
+                    : threads.isEmpty() && !LeakDetector.isStarted();
+            System.exit(asExpected ? 0 : 3);
         }
     }
 
     @Test
-    void aRateOfZeroStartsNoThread() throws Exception {
-        for (String rate : List.of("0", "10")) {
+    void theFirstWatchedHandleStartsAThreadAndARateOfZeroNone() throws Exception {
+        for (String rate : List.of("0", "10", "not a rate")) {
             Process process = new ProcessBuilder(
                     System.getProperty("java.home") + "/bin/java",
                     "-D" + LeakDetector.PROPERTY + "=" + rate,
                     "-cp",
                     System.getProperty("java.class.path"),
-                    NoDetection.class.getName()).inheritIO().start();
+                    FirstHandle.class.getName(),
+                    String.valueOf(!rate.equals("0"))).inheritIO().start();
             try {
                 assertThat(process.waitFor(60, TimeUnit.SECONDS)).isTrue();
-                // With a rate there is a thread, so the check above sees one if there is one.
-                assertThat(process.exitValue()).isEqualTo(rate.equals("0") ? 0 : 1);
+                assertThat(process.exitValue()).as(rate).isZero();
             } finally {
                 process.destroyForcibly();
             }
@@ -519,12 +541,11 @@ class LeakDetectorTest {
                 thread.join();
             }
         }
-        // One more collection's worth of time for the thread to have seen everything there was.
-        var record = MetricsLayout.of().open(sink);
-        drop(record);
-        await(() -> MetricsLeak.found() > found);
         assertThat(failure.get()).isNull();
-        assertThat(MetricsLeak.found()).isEqualTo(found + 1);
-        assertThat(record.isOpen()).isTrue();
+        // A tracker in the queue counts for nothing unless it is live, so this is all there can be.
+        synchronized (LeakDetector.class) {
+            assertThat(LeakDetector.live()).isEmpty();
+            assertThat(MetricsLeak.found()).isEqualTo(found);
+        }
     }
 }

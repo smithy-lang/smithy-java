@@ -39,14 +39,18 @@ final class LeakDetector {
 
     static final int DEFAULT_RATE = 10;
     static final int ALL = -1;
-    /** No more handles are watched while this many are, unless all are to be: each keeps a stack trace. */
+    /**
+     * About how many handles are watched at most, unless all are to be: each keeps a stack trace. Looked at when
+     * permits are given, so handles that are being made at that time can go beyond it.
+     */
     static final int MAX_LIVE = 10_000;
     /** How many different stack traces are told apart in an hour. */
     static final int MAX_SITES = 1_000;
     static final long REPORT_EVERY_NANOS = 3_600_000_000_000L;
     private static final long REFILL_EVERY_NANOS = 1_000_000_000L;
 
-    private static volatile int rate = parse(System.getProperty(PROPERTY));
+    private static final String SETTING = System.getProperty(PROPERTY);
+    private static volatile int rate = parse(SETTING);
     /**
      * How many more handles may be watched in this second; negative if all are. Every handle that is made reads
      * this, so it must stay a value that is seldom written: no clock, and no count of what is not watched.
@@ -110,8 +114,18 @@ final class LeakDetector {
             super(child
                     ? "A child of a metrics record was made here and not closed"
                     : "A metrics record was opened here and not closed", null, false, true);
-            setStackTrace(frames);
+            super.setStackTrace(frames);
         }
+
+        /** Not the stack of whoever makes this: it would refer to the classes on it. */
+        @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+
+        /** Several readers are given the same one, and each is to see where the handle was made. */
+        @Override
+        public void setStackTrace(StackTraceElement[] frames) {}
 
         @Override
         public String toString() {
@@ -186,7 +200,12 @@ final class LeakDetector {
         }
         try {
             // Made by whichever thread makes the first watched handle: nothing of that thread's may stay with it.
+            ThreadGroup group = Thread.currentThread().getThreadGroup();
+            while (group.getParent() != null) {
+                group = group.getParent();
+            }
             Thread thread = Thread.ofPlatform()
+                    .group(group)
                     .daemon()
                     .name("smithy-java-metrics-leaks")
                     .inheritInheritableThreadLocals(false)
@@ -202,6 +221,7 @@ final class LeakDetector {
     }
 
     private static void run() {
+        warnOfSetting(SETTING);
         long refillAt = System.nanoTime() + REFILL_EVERY_NANOS;
         while (true) {
             try {
@@ -222,7 +242,7 @@ final class LeakDetector {
         }
     }
 
-    static void refill() {
+    static synchronized void refill() {
         int rate = LeakDetector.rate;
         PERMITS.set(rate < 0 ? ALL : Math.max(0, Math.min(rate, MAX_LIVE - LIVE.size())));
     }
@@ -306,25 +326,39 @@ final class LeakDetector {
 
     // ---- settings and counts
 
+    private static final int INVALID = -2;
+
     static int parse(String value) {
-        if (value == null) {
-            return DEFAULT_RATE;
-        }
-        String text = value.trim();
+        int parsed = value == null ? DEFAULT_RATE : parseOrInvalid(value.trim());
+        return parsed == INVALID ? DEFAULT_RATE : parsed;
+    }
+
+    private static int parseOrInvalid(String text) {
         if (text.equalsIgnoreCase("all")) {
             return ALL;
         }
         try {
             int number = Integer.parseInt(text);
-            if (number >= 0) {
-                return number;
-            }
+            return number >= 0 ? number : INVALID;
         } catch (NumberFormatException e) {
-            // Said below.
+            return INVALID;
         }
-        log("-D" + PROPERTY + " must be a number of handles a second, 0 or more, or \"all\", and not \"" + value
-                + "\". Using " + DEFAULT_RATE + ".", null);
-        return DEFAULT_RATE;
+    }
+
+    /**
+     * Says that a setting is not valid. Not when it is read, which is when this class is made: a logger is
+     * application code, which may fail or make a record.
+     */
+    static void warnOfSetting(String value) {
+        try {
+            if (value == null || parseOrInvalid(value.trim()) != INVALID) {
+                return;
+            }
+            starter.accept(() -> log("-D" + PROPERTY + " must be a number of handles a second, 0 or more, or \"all\","
+                    + " and not \"" + value + "\". Using " + DEFAULT_RATE + ".", null));
+        } catch (Throwable t) {
+            // Then it is not said.
+        }
     }
 
     static long found() {
@@ -334,7 +368,7 @@ final class LeakDetector {
     // ---- for tests
 
     /** Watches this many handles a second from now on, or all. */
-    static void rate(int rate) {
+    static synchronized void rate(int rate) {
         LeakDetector.rate = rate;
         refill();
     }

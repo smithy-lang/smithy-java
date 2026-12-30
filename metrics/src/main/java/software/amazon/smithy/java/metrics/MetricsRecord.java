@@ -935,7 +935,11 @@ public final class MetricsRecord implements MetricsWriter {
         void incomplete() {
             unclosed = open;
             if (trackers != null) {
-                unclosedSites = trackers.sites();
+                try {
+                    unclosedSites = trackers.sites();
+                } catch (Throwable t) {
+                    // Out of memory, say. Where they were made must not cost the record its delivery.
+                }
             }
         }
 
@@ -1095,10 +1099,11 @@ public final class MetricsRecord implements MetricsWriter {
 
     /**
      * Where children that were still open when the record was delivered were made: one {@code Throwable} for each
-     * child that was watched. By default that is a sample, so the list is mostly empty. Run the JVM with
+     * child that was watched and whose place is still known. By default a sample is watched, so the list is mostly
+     * empty. Run the JVM with
      * {@code -Dsmithy.java.metrics.leakSampling=all} to have every child; that costs each a stack trace, so it is
      * for finding the place, not for production. A child that was garbage collected before the record was
-     * delivered may be missing: it is reported by itself ({@link MetricsSink#leaked}).
+     * delivered may be missing: that is a leak of its own ({@link MetricsSink#leaked}).
      */
     public List<Throwable> unclosedChildSites() {
         if (sink == null || state != DELIVERED) {

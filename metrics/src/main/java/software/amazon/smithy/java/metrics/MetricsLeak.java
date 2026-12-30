@@ -16,8 +16,9 @@ package software.amazon.smithy.java.metrics;
  * @param child true for a child ({@link MetricsWriter#newChild()}); false for a record that was opened with
  *        {@link MetricsRecord#open} or started with {@link MetricsRecord#newUnitOfWork()}
  * @param site where the handle was made, as a stack trace. It is not an error that was thrown.
- * @param sameSite how many leaks with this stack trace have been found since it was last reported, this one
- *        included
+ * @param sameSite how many leaks with this stack trace have been counted since it was last reported, this one
+ *        included. The count starts again if the library has had to forget the stack trace, which it does after
+ *        an hour if there are very many different ones
  * @param total how many leaks this JVM had found when this was reported, reported or not
  */
 public record MetricsLeak(boolean child, Throwable site, long sameSite, long total) {
@@ -35,8 +36,9 @@ public record MetricsLeak(boolean child, Throwable site, long sameSite, long tot
                 ? "A child of a metrics record, made with newChild(), was dropped without being closed."
                 : "A metrics record, made with open() or newUnitOfWork(), was dropped without being closed, so it "
                         + "was never delivered.")
-                + " The stack trace shows where it was made. Leaks found from there since the last report: " + sameSite
-                + "; in this JVM: " + total + ". This is reported once an hour for each stack trace. Only a sample is "
-                + "watched; run with -D" + LeakDetector.PROPERTY + "=all to watch every one.";
+                + " The stack trace shows where it was made. Leaks counted from there since the last report or reset: "
+                + sameSite
+                + "; in this JVM: " + total + ". This is reported once an hour for each stack trace. By default "
+                + "only a sample is watched; -D" + LeakDetector.PROPERTY + "=all watches every one.";
     }
 }

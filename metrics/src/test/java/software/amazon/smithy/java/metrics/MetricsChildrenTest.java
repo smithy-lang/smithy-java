@@ -854,10 +854,11 @@ class MetricsChildrenTest {
         // And by the deadline.
         var timed = grace(Duration.ofMillis(5));
         var second = timed.open(sink);
-        second.newChild();
+        MetricsWriter held = second.newChild();
         timed.close(second);
         awaitDelivered(2);
         assertThat(second.unclosedChildSites()).hasSize(1);
+        held.close();
 
         // A record that is complete has none.
         var third = MetricsRecord.open(sink);

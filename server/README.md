@@ -726,7 +726,8 @@ Things to know:
 - **A child that was dropped** without a close is also reported by itself, when the garbage collector finds it,
   which can be while the request or its event stream is still running. The same holds for a unit of work from
   `newUnitOfWork()` that nobody closed. The server logs a warning with the stack trace of where it was made, once
-  an hour for each stack trace; `MetricsLeak.found()` counts all of them. The report does not change when the
+  an hour for each stack trace; `MetricsLeak.found()` counts all of them, also those
+  that are not logged. The report does not change when the
   record is delivered. A sample is watched, 10 a second by default:
   `-Dsmithy.java.metrics.leakSampling=all` watches every one, which costs each a stack trace, and `0` none. A
   sink that overrides `leaked` and returns true replaces the server's warning. The request's own record is
