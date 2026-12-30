@@ -29,6 +29,8 @@ dependencies {
     jmh(project(":codecs:cbor-codec"))
     // BodyBufferBenchmark uses the codecs' array pool.
     jmh(project(":codecs:codec-commons"))
+    // EmfSinkBenchmark and ServerRequestBenchmark write the server's own record with it.
+    jmh(project(":metrics-emf"))
 
     // Protocol test dependencies
     testImplementation(libs.smithy.aws.protocol.tests)

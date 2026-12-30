@@ -40,6 +40,7 @@ import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
+import software.amazon.smithy.java.metrics.emf.EmfSink;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.Server;
@@ -68,9 +69,9 @@ public class ServerRequestBenchmark {
 
     /**
      * {@code none}: no metrics sink. {@code noop}: a sink that does nothing. {@code accessLog}: a sink that reads
-     * what an access log line is made of.
+     * what an access log line is made of. {@code emf}: a sink that writes the record as EMF, to nowhere.
      */
-    @Param({"none", "noop", "accessLog"})
+    @Param({"none", "noop", "accessLog", "emf"})
     public String sink;
 
     HttpRequest request;
@@ -208,6 +209,26 @@ public class ServerRequestBenchmark {
             boolean registerKeys,
             String sink
     ) {
+        return pipeline(handler, registerKeys, switch (sink) {
+            case "none" -> null;
+            case "noop" -> record -> {};
+            case "accessLog" -> accessLog;
+            case "emf" -> EmfSink.builder("Benchmark").destination((buffer, offset, length) -> {}).build();
+            default -> throw new IllegalArgumentException(sink);
+        });
+    }
+
+    /** The plain handler with a sink of the caller's. */
+    ServerPipeline pipeline(MetricsSink sink) {
+        var output = SimpleScalarPropertiesOutput.builder().stringValue("x").build();
+        return pipeline((input, context) -> output, false, sink);
+    }
+
+    private static ServerPipeline pipeline(
+            OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> handler,
+            boolean registerKeys,
+            MetricsSink sink
+    ) {
         var implementation = (RpcV2Protocol) Proxy.newProxyInstance(
                 RpcV2Protocol.class.getClassLoader(),
                 new Class<?>[] {RpcV2Protocol.class},
@@ -220,12 +241,8 @@ public class ServerRequestBenchmark {
                 .operation(SimpleScalarProperties.instance(), handler)
                 .build();
         var builder = Server.builder().addService(service);
-        switch (sink) {
-            case "none" -> {
-            }
-            case "noop" -> builder.addMetricsSink(record -> {});
-            case "accessLog" -> builder.addMetricsSink(accessLog);
-            default -> throw new IllegalArgumentException(sink);
+        if (sink != null) {
+            builder.addMetricsSink(sink);
         }
         if (registerKeys) {
             builder.addMetricKeys(ITEMS, INVENTORY, TIER);

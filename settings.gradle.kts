@@ -22,6 +22,7 @@ include(":dynamic-schemas")
 include(":io")
 include(":logging")
 include(":metrics")
+include(":metrics-emf")
 include(":version-spi")
 
 // CLI

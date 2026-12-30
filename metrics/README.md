@@ -551,6 +551,10 @@ more of the sinks want. The new layout owns the records that it opens.
 `MetricsLayout.of` throws an `IllegalArgumentException` if the same key is in the list two times. You do not
 need a layout to write to a record that other code opened.
 
+### Send the metrics to Amazon CloudWatch
+
+The module [metrics-emf](../metrics-emf/README.md) has a sink that writes each record in the CloudWatch embedded metric format.
+
 ### Send the metrics to a different metrics library
 
 Read the entries in a `MetricsSink`, as in [Open a record and read it](#open-a-record-and-read-it). For a library

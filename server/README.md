@@ -299,7 +299,7 @@ Besides interceptors, a plugin can contribute the things `ServerBuilder` has met
 @Override public void assemble(PluginContext context, Contributions out) {
     out.interceptor("throttle", new Throttle(limits)).at(Point.READ_AFTER_AUTHENTICATION, Band.EARLY);
     out.metricKeys(THROTTLED);                       // a fixed place in every request's record
-    out.metricsSink("emf", new EmfSink());           // sinks add up, application's and plugins' alike
+    out.metricsSink("emf", EmfSink.create("Shop"));  // sinks add up, application's and plugins' alike
     out.authenticator("keys", new ApiKeys());        // the owner of its scheme
     out.authorizer("rbac", new Rbac()).optional();   // an offer for the one authorizer
     out.additionalProtocols(Rpcv2CborTrait.ID);
@@ -659,6 +659,9 @@ Server.builder()
         .addMetricKeys(ITEMS, INVENTORY, TIER)                // optional, see below
         .build();
 ```
+
+For Amazon CloudWatch there is a ready sink, `addMetricsSink(EmfSink.create("BeerService"))`, in the module
+[metrics-emf](../metrics-emf/README.md).
 
 A sink reads single entries by key or by name, as above, or all of them with `record.forEach(visitor)` or
 `record.metrics()`. The visitor is given names: the server's entries first, then the registered keys, then
