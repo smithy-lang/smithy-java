@@ -392,6 +392,8 @@ public final class ServerBuilder {
      * @throws IllegalArgumentException if a URI has another scheme or no host
      */
     public ServerBuilder endpoints(URI... endpoints) {
+        var added = new ArrayList<Endpoint>(endpoints.length);
+        boolean anyHttps = false;
         for (var endpoint : endpoints) {
             boolean https = "https".equalsIgnoreCase(endpoint.getScheme());
             if (endpoint.getScheme() != null && !https && !"http".equalsIgnoreCase(endpoint.getScheme())) {
@@ -402,10 +404,12 @@ public final class ServerBuilder {
                 throw new IllegalArgumentException("No valid host in endpoint: " + endpoint
                         + ". To listen on all interfaces, use listen(port) or name the address 0.0.0.0");
             }
-            httpsEndpoint |= https;
+            anyHttps |= https;
             int port = endpoint.getPort() < 0 ? (https ? 443 : 80) : endpoint.getPort();
-            listeners.add(new Endpoint(new InetSocketAddress(endpoint.getHost(), port), https));
+            added.add(new Endpoint(new InetSocketAddress(endpoint.getHost(), port), https));
         }
+        listeners.addAll(added);
+        httpsEndpoint |= anyHttps;
         return this;
     }
 
@@ -455,8 +459,8 @@ public final class ServerBuilder {
 
     /**
      * Names the header for request ids. A request that has the header, with 1 to 128 visible ASCII characters, gets
-     * its value as {@link RequestContext#requestId()}; any other gets an id of its own. Every response has the header,
-     * with the id. So a caller, or a proxy in front of the server, can choose the id: it is not proof of anything, and it need not
+     * its value as {@link RequestContext#requestId()}; any other gets an id of its own. Every response to a request has the
+     * header, with the id; what is refused before it is a request, such as a head that cannot be parsed, has none. So a caller, or a proxy in front of the server, can choose the id: it is not proof of anything, and it need not
      * be unique. Without a header, the default, ids are the server's own and are not sent.
      */
     public ServerBuilder requestIdHeader(String header) {
