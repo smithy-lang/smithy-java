@@ -6,6 +6,7 @@
 package software.amazon.smithy.java.server.http;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -176,6 +177,16 @@ class TlsAndHttp2Test {
                 .version(version)
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
+    }
+
+    @Test
+    void anEndpointWithoutAHostIsRefused() {
+        // java.net.URI has no host for the second one, and the server must not listen everywhere because of it.
+        for (String endpoint : new String[] {"http://:8080", "http://my_host:8080", "http:8080"}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> Server.builder().endpoints(URI.create(endpoint)),
+                    endpoint);
+        }
     }
 
     @Test

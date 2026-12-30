@@ -388,6 +388,8 @@ public final class ServerBuilder {
     /**
      * Listens on the host and port of each URI. An {@code https} URI speaks TLS and needs {@link #tls}; an
      * {@code http} URI, or one without a scheme, speaks plaintext, also when the server has a TLS context.
+     *
+     * @throws IllegalArgumentException if a URI has another scheme or no host
      */
     public ServerBuilder endpoints(URI... endpoints) {
         for (var endpoint : endpoints) {
@@ -395,11 +397,14 @@ public final class ServerBuilder {
             if (endpoint.getScheme() != null && !https && !"http".equalsIgnoreCase(endpoint.getScheme())) {
                 throw new IllegalArgumentException("Unsupported endpoint scheme: " + endpoint);
             }
+            if (endpoint.getHost() == null) {
+                // Also what java.net.URI makes of a name it does not like, such as one with an underscore.
+                throw new IllegalArgumentException("No valid host in endpoint: " + endpoint
+                        + ". To listen on all interfaces, use listen(port) or name the address 0.0.0.0");
+            }
             httpsEndpoint |= https;
             int port = endpoint.getPort() < 0 ? (https ? 443 : 80) : endpoint.getPort();
-            listeners.add(new Endpoint(endpoint.getHost() == null
-                    ? new InetSocketAddress(port)
-                    : new InetSocketAddress(endpoint.getHost(), port), https));
+            listeners.add(new Endpoint(new InetSocketAddress(endpoint.getHost(), port), https));
         }
         return this;
     }

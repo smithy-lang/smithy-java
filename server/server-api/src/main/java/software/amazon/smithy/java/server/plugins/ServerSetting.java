@@ -52,7 +52,10 @@ public final class ServerSetting<T> {
             Duration.ZERO,
             false,
             value -> value.isNegative() ? "must not be negative" : null);
-    /** The header a request's id is taken from and every response has. Null, the default, is none. */
+    /**
+     * The header a request's id is taken from and every response to a request has. Null, the default, is none. What is
+     * refused before it is a request, such as a head that cannot be parsed, has no id.
+     */
     public static final ServerSetting<String> REQUEST_ID_HEADER = new ServerSetting<>("requestIdHeader",
             String.class,
             null,
