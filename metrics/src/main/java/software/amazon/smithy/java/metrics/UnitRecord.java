@@ -1368,7 +1368,7 @@ final class UnitRecord extends MetricsRecord {
             if (n != 0) {
                 ids = Arrays.copyOf(this.ids, n);
                 values = this.values == null ? null : Arrays.copyOf(this.values, n);
-                cells = this.cells.clone();
+                cells = copyOfCells(n);
             }
         }
         visit(visitor, wanted, fixedValues, fixedSums, fixedSamples, extra, n, ids, values, cells);
@@ -1941,9 +1941,7 @@ final class UnitRecord extends MetricsRecord {
     /** Gives the entries outside the layout longer arrays: all of them, or none if there is no memory. */
     private void grow(int capacity) {
         Object[] ids = Arrays.copyOf(this.ids, capacity);
-        long[] cells = new long[2 * capacity];
-        System.arraycopy(this.cells, 0, cells, 0, size);
-        System.arraycopy(this.cells, this.cells.length / 2, cells, capacity, size);
+        long[] cells = copyOfCells(capacity);
         Object[] values = this.values == null ? null : Arrays.copyOf(this.values, capacity);
         if (names == null || !NameIndex.fits(names, capacity)) {
             names = capacity > NameIndex.SCANNED ? NameIndex.of(cells, size, capacity) : null;
@@ -1951,6 +1949,14 @@ final class UnitRecord extends MetricsRecord {
         this.ids = ids;
         this.cells = cells;
         this.values = values;
+    }
+
+    /** {@link #cells} with room for this many entries, which are at least those there are. */
+    private long[] copyOfCells(int capacity) {
+        long[] copy = new long[2 * capacity];
+        System.arraycopy(cells, 0, copy, 0, size);
+        System.arraycopy(cells, sumOf(cells, 0), copy, capacity, size);
+        return copy;
     }
 
     /** Where the sum of an entry is in {@link #cells}. */

@@ -14,7 +14,7 @@ package software.amazon.smithy.java.metrics;
  *
  * <p>A record that needs less than half of a guess lowers it at once, and only one in {@value #RAISE_ONE_IN} of
  * those that need more raises it. So small records seldom pay for large ones that begin with the same name. A guess
- * falls by about half or more each time, down to {@link #DEFAULT}, so a raise is followed by only a few such writes,
+ * falls by about half or more each time, down to {@link #DEFAULT}, so a raise is followed by only a few such steps,
  * and threads do not keep writing here when sizes differ from record to record.
  */
 final class LearnedSizes {

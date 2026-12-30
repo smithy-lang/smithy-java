@@ -134,6 +134,8 @@ class LearnedSizesTest {
         }
         assertThat(NameIndex.of(cells, 0, most + 1)).isNull();
         char[] index = NameIndex.of(cells, most, most);
+        assertThat(NameIndex.fits(index, most)).isTrue();
+        assertThat(NameIndex.fits(index, most + 1)).isFalse();
         for (int position : new int[] {0, 1, most / 2, most - 1}) {
             int cell = NameIndex.cell(index, cells[position]);
             while (index[cell] != 0 && index[cell] != position + 1) {
