@@ -20,8 +20,6 @@ final class Extra {
     byte[] units;
     Calls calls;
     ArrayList<Metric.Observation> observations;
-    /** The entries outside the layout by name, once there are many: see {@link NameIndex}. */
-    char[] names;
 
     Extra(int[] moreSamples) {
         this.moreSamples = moreSamples;

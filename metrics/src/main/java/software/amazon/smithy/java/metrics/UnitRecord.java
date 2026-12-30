@@ -53,7 +53,6 @@ final class UnitRecord extends MetricsRecord {
     private static final long KEY_MASK = (-1L << HASH_SHIFT) | KIND_MASK;
 
     private static final MetricUnit[] UNITS = MetricUnit.values();
-    private static final int INITIAL_CAPACITY = 8;
     /** In {@link #fixedSamples}: the number of samples is in {@link #moreSamples()}. */
     private static final int MANY_SAMPLES = 255;
 
@@ -97,9 +96,13 @@ final class UnitRecord extends MetricsRecord {
     private Object[] ids;
     /** The values of properties. Allocated with the first one. */
     private Object[] values;
-    /** The total of a time in nanoseconds, or the bits of the sum of a count or a level. */
-    private long[] sums;
-    private long[] info;
+    /**
+     * Two for each entry: its kind, unit, samples and hash as described at {@link #KIND_SHIFT}, and then the total
+     * of a time in nanoseconds or the bits of the sum of a count or a level.
+     */
+    private long[] cells;
+    /** The entries by name, if there is room for many: see {@link NameIndex}. */
+    private char[] names;
 
     private UnitRecord(
             MetricsSink sink,
@@ -590,6 +593,7 @@ final class UnitRecord extends MetricsRecord {
                 }
             }
             endNanos = System.nanoTime();
+            learn(endNanos);
             // Last: whoever reads this sees everything else written.
             state = DELIVERED;
         }
@@ -625,6 +629,7 @@ final class UnitRecord extends MetricsRecord {
             deadline = parts.deadline;
             parts.deadline = null;
             endNanos = System.nanoTime();
+            learn(endNanos);
             state = DELIVERED;
         }
         if (deadline != null) {
@@ -645,6 +650,7 @@ final class UnitRecord extends MetricsRecord {
             parts.deadline = null;
             parts.incomplete();
             endNanos = System.nanoTime();
+            learn(endNanos);
             state = DELIVERED;
         }
         // From here this thread owns the delivery. The sink is application code and may block, so it runs
@@ -846,6 +852,7 @@ final class UnitRecord extends MetricsRecord {
         void freeze() {
             for (UnitRecord entries : storage) {
                 synchronized (entries) {
+                    entries.learn(record.endNanos);
                     entries.state = DELIVERED;
                 }
             }
@@ -1092,7 +1099,7 @@ final class UnitRecord extends MetricsRecord {
             return fixedSamples[slot] == 0 ? null : Duration.ofNanos(fixedSums[slot]);
         }
         int index = indexOf(key(hash, TIME), name);
-        return index < 0 ? null : Duration.ofNanos(sums[index]);
+        return index < 0 ? null : Duration.ofNanos(cells[2 * index + 1]);
     }
 
     private Duration timeAt(int slot, TimeKey key) {
@@ -1100,7 +1107,7 @@ final class UnitRecord extends MetricsRecord {
             return fixedSamples[slot] == 0 ? null : Duration.ofNanos(fixedSums[slot]);
         }
         int index = lookup(key);
-        return index < 0 ? null : Duration.ofNanos(sums[index]);
+        return index < 0 ? null : Duration.ofNanos(cells[2 * index + 1]);
     }
 
     @Override
@@ -1147,7 +1154,7 @@ final class UnitRecord extends MetricsRecord {
             return kind == TIME ? sum : inFirstUnit(slot, layout.keys[position], sum, extra);
         }
         int index = indexOf(key(hash, kind), name);
-        return index < 0 ? 0 : sums[index];
+        return index < 0 ? 0 : cells[2 * index + 1];
     }
 
     /** The total of a count or a time by key, in the unit of the key, or 0 if there is none. */
@@ -1170,10 +1177,11 @@ final class UnitRecord extends MetricsRecord {
             return 0;
         }
         if (key.kind == TIME) {
-            return sums[index];
+            return cells[2 * index + 1];
         }
-        MetricUnit unit = unit(info[index]);
-        return unit == key.unit ? sums[index] : convert(key.kind, key.name, sums[index], unit, key.unit);
+        MetricUnit unit = unit(cells[2 * index]);
+        return unit == key.unit ? cells[2 * index + 1]
+                : convert(key.kind, key.name, cells[2 * index + 1], unit, key.unit);
     }
 
     @Override
@@ -1254,7 +1262,7 @@ final class UnitRecord extends MetricsRecord {
             if (call >= 0) {
                 MetricUnit unit = position >= 0
                         ? firstUnit(layout.slots[position], layout.keys[position], extra)
-                        : unit(info[entry - layout.measures]);
+                        : unit(cells[2 * (entry - layout.measures)]);
                 for (; call >= 0; call = calls.next(call)) {
                     found.add(type.cast(measure(kind, name, calls.value(call), calls.samples(call), unit)));
                 }
@@ -1330,8 +1338,7 @@ final class UnitRecord extends MetricsRecord {
                     size,
                     ids,
                     values,
-                    sums,
-                    info);
+                    cells);
             return;
         }
         requireMonitorNotHeld("visit it");
@@ -1343,8 +1350,7 @@ final class UnitRecord extends MetricsRecord {
         int n;
         Object[] ids = null;
         Object[] values = null;
-        long[] sums = null;
-        long[] info = null;
+        long[] cells = null;
         synchronized (this) {
             fixedValues = this.fixedValues == null ? null : this.fixedValues.clone();
             fixedSums = this.fixedSums == null ? null : this.fixedSums.clone();
@@ -1358,11 +1364,10 @@ final class UnitRecord extends MetricsRecord {
             if (n != 0) {
                 ids = Arrays.copyOf(this.ids, n);
                 values = this.values == null ? null : Arrays.copyOf(this.values, n);
-                sums = Arrays.copyOf(this.sums, n);
-                info = Arrays.copyOf(this.info, n);
+                cells = Arrays.copyOf(this.cells, 2 * n);
             }
         }
-        visit(visitor, wanted, fixedValues, fixedSums, fixedSamples, extra, n, ids, values, sums, info);
+        visit(visitor, wanted, fixedValues, fixedSums, fixedSamples, extra, n, ids, values, cells);
     }
 
     /** The kinds of which the visitor is given each call. The visitor's code runs here: never under the monitor. */
@@ -1380,8 +1385,7 @@ final class UnitRecord extends MetricsRecord {
             int n,
             Object[] ids,
             Object[] values,
-            long[] sums,
-            long[] info
+            long[] cells
     ) {
         Extra.Calls calls = wanted != 0 && extra instanceof Extra e ? e.calls : null;
         MetricKey[] keys = layout.keys;
@@ -1418,15 +1422,15 @@ final class UnitRecord extends MetricsRecord {
             }
         }
         for (int i = 0; i < n; i++) {
-            long e = info[i];
+            long e = cells[2 * i];
             String name = name(ids[i]);
             if (calls != null && visitCalls(visitor, wanted, calls, layout.measures + i, kind(e), name, unit(e))) {
                 continue;
             }
             switch (kind(e)) {
-                case COUNT -> visitor.count(name, Double.longBitsToDouble(sums[i]), samples(e), unit(e));
-                case TIME -> visitor.time(name, sums[i], samples(e), unit(e));
-                case LEVEL -> visitor.level(name, Double.longBitsToDouble(sums[i]), samples(e), unit(e));
+                case COUNT -> visitor.count(name, Double.longBitsToDouble(cells[2 * i + 1]), samples(e), unit(e));
+                case TIME -> visitor.time(name, cells[2 * i + 1], samples(e), unit(e));
+                case LEVEL -> visitor.level(name, Double.longBitsToDouble(cells[2 * i + 1]), samples(e), unit(e));
                 default -> visitor.property(name, text(values, i));
             }
         }
@@ -1552,7 +1556,7 @@ final class UnitRecord extends MetricsRecord {
                     throw ratio(name);
                 }
                 append(name, key | (long) samples << SAMPLES_SHIFT | unitOrdinal, sum(kind, 0, value));
-            } else if ((info[index] & UNIT_MASK) == unitOrdinal && layout.calls == 0) {
+            } else if ((cells[2 * index] & UNIT_MASK) == unitOrdinal && layout.calls == 0) {
                 accumulate(index, kind, name, value, samples);
             } else {
                 accumulate(index, kind, name, value, unit, samples);
@@ -1577,7 +1581,7 @@ final class UnitRecord extends MetricsRecord {
             int index = indexOf(key);
             if (index < 0) {
                 append(key, key.entry | (long) samples << SAMPLES_SHIFT, sum(key.kind, 0, value));
-            } else if ((info[index] & UNIT_MASK) == (key.entry & UNIT_MASK) && layout.calls == 0) {
+            } else if ((cells[2 * index] & UNIT_MASK) == (key.entry & UNIT_MASK) && layout.calls == 0) {
                 accumulate(index, key.kind, key.name, value, samples);
             } else {
                 // Its calls are kept, or it was made by name in another unit.
@@ -1630,30 +1634,30 @@ final class UnitRecord extends MetricsRecord {
     private void accumulate(int index, int kind, String name, long value, int samples) {
         // Nothing is changed unless both the sum and the number of samples can be: one without the other
         // would be a different mean.
-        long e = info[index];
+        long e = cells[2 * index];
         long total = (long) samples(e) + samples;
         if (total > Integer.MAX_VALUE) {
             throw new ArithmeticException(name + " has too many samples");
         }
-        sums[index] = sum(kind, sums[index], value);
-        info[index] = (e & ~SAMPLES_MASK) | (total << SAMPLES_SHIFT);
+        cells[2 * index + 1] = sum(kind, cells[2 * index + 1], value);
+        cells[2 * index] = (e & ~SAMPLES_MASK) | (total << SAMPLES_SHIFT);
     }
 
     /** Adds to an entry outside the layout that has a call already, in whatever unit, and keeps the call if it is to be kept. */
     private void accumulate(int index, int kind, String name, long value, MetricUnit unit, int samples) {
-        long e = info[index];
+        long e = cells[2 * index];
         value = convert(kind, name, value, unit, unit(e));
         int before = samples(e);
         long total = (long) before + samples;
         if (total > Integer.MAX_VALUE) {
             throw new ArithmeticException(name + " has too many samples");
         }
-        long sum = sum(kind, sums[index], value);
+        long sum = sum(kind, cells[2 * index + 1], value);
         if ((layout.calls >>> kind & 1) != 0) {
-            keep(layout.measures + index, sums[index], before, value, samples);
+            keep(layout.measures + index, cells[2 * index + 1], before, value, samples);
         }
-        sums[index] = sum;
-        info[index] = (e & ~SAMPLES_MASK) | (total << SAMPLES_SHIFT);
+        cells[2 * index + 1] = sum;
+        cells[2 * index] = (e & ~SAMPLES_MASK) | (total << SAMPLES_SHIFT);
     }
 
     /**
@@ -1797,20 +1801,15 @@ final class UnitRecord extends MetricsRecord {
 
     /** The entry of this kind and name outside the layout, or -1. */
     private int indexOf(long key, String name) {
-        return size > NameIndex.SCANNED ? indexOfMany(key, name) : scan(key, name);
-    }
-
-    /** The same for a record with many entries. */
-    private int indexOfMany(long key, String name) {
-        char[] names = ((Extra) extra).names;
+        char[] names = this.names;
         return names != null ? indexed(names, key, name, null) : scan(key, name);
     }
 
     private int scan(long key, String name) {
-        long[] info = this.info;
+        long[] cells = this.cells;
         Object[] ids = this.ids;
         for (int i = 0, n = size; i < n; i++) {
-            if ((info[i] & KEY_MASK) == key && name(ids[i]).equals(name)) {
+            if ((cells[2 * i] & KEY_MASK) == key && name(ids[i]).equals(name)) {
                 return i;
             }
         }
@@ -1826,7 +1825,7 @@ final class UnitRecord extends MetricsRecord {
         int cell = NameIndex.cell(names, key);
         for (int position; (position = names[cell]) != 0; cell = NameIndex.next(names, cell)) {
             int i = position - 1;
-            if (ids[i] == id || (info[i] & KEY_MASK) == key && name(ids[i]).equals(name)) {
+            if (ids[i] == id || (cells[2 * i] & KEY_MASK) == key && name(ids[i]).equals(name)) {
                 return i;
             }
         }
@@ -1840,8 +1839,9 @@ final class UnitRecord extends MetricsRecord {
     private int indexOf(MetricKey key) {
         Object[] ids = this.ids;
         int n = size;
-        if (n > NameIndex.SCANNED && ((Extra) extra).names != null) {
-            int index = indexed(((Extra) extra).names, key.entry & KEY_MASK, key.name, key);
+        char[] names = this.names;
+        if (names != null) {
+            int index = indexed(names, key.entry & KEY_MASK, key.name, key);
             if (index >= 0) {
                 ids[index] = key;
             }
@@ -1864,8 +1864,9 @@ final class UnitRecord extends MetricsRecord {
 
     /** The entry of a key outside the layout, or -1, for a read: changes nothing. */
     private int lookup(MetricKey key) {
-        if (size > NameIndex.SCANNED && ((Extra) extra).names != null) {
-            return indexed(((Extra) extra).names, key.entry & KEY_MASK, key.name, key);
+        char[] names = this.names;
+        if (names != null) {
+            return indexed(names, key.entry & KEY_MASK, key.name, key);
         }
         Object[] ids = this.ids;
         for (int i = 0, n = size; i < n; i++) {
@@ -1883,19 +1884,20 @@ final class UnitRecord extends MetricsRecord {
 
     /**
      * @param id the name or the key the entry is written with
-     * @param entry what goes to {@link #info}: with the samples of the first write; a property has none
+     * @param entry what goes to {@link #cells}: with the samples of the first write; a property has none
      * @param sum the sum after the first write
      */
     private int append(Object id, long entry, long sum) {
         int index = size;
         if (ids == null || index == ids.length) {
-            makeRoomForEntry();
+            makeRoomForEntry(entry);
         }
         ids[index] = id;
-        sums[index] = sum;
-        info[index] = entry;
-        if (index >= NameIndex.SCANNED) {
-            addName(entry, index);
+        cells[2 * index + 1] = sum;
+        cells[2 * index] = entry;
+        char[] names = this.names;
+        if (names != null) {
+            NameIndex.add(names, entry, index);
         }
         size = index + 1;
         return index;
@@ -1904,7 +1906,7 @@ final class UnitRecord extends MetricsRecord {
     /** Appends a property. Everything it needs is there before the entry is: a property always has a value. */
     private void appendProperty(Object id, long entry, Object value) {
         if (ids == null || size == ids.length) {
-            makeRoomForEntry();
+            makeRoomForEntry(entry);
         }
         if (values == null) {
             values = new Object[ids.length];
@@ -1912,40 +1914,36 @@ final class UnitRecord extends MetricsRecord {
         values[append(id, entry, 0L)] = value;
     }
 
-    private void makeRoomForEntry() {
-        if (ids == null) {
-            Object[] ids = new Object[INITIAL_CAPACITY];
-            long[] sums = new long[INITIAL_CAPACITY];
-            info = new long[INITIAL_CAPACITY];
-            this.sums = sums;
-            this.ids = ids;
-        } else {
-            // From 8 straight to 32: a record that outgrows the first is likely one that holds a whole unit of
-            // work by name, and should not be copied three times on the way.
-            grow(Math.max(size * 2, 32));
+    /** Remembers for later records how many entries this one had outside the layout. */
+    private void learn(long chance) {
+        if (size != 0) {
+            LearnedSizes.learn(cells[0], size, chance);
         }
     }
 
-    private void addName(long entry, int index) {
-        char[] names = ((Extra) extra).names;
-        if (names != null) {
-            NameIndex.add(names, entry, index);
+    private void makeRoomForEntry(long entry) {
+        if (ids == null) {
+            int capacity = LearnedSizes.of(entry);
+            Object[] ids = new Object[capacity];
+            long[] cells = new long[2 * capacity];
+            names = capacity > NameIndex.SCANNED ? NameIndex.of(cells, 0, capacity) : null;
+            this.cells = cells;
+            this.ids = ids;
+        } else {
+            // From 8 straight to 32: a record that outgrows the first is likely one that holds a whole unit of
+            // work by name, and should not be copied three times on the way. The next one starts larger.
+            grow(Math.max(size * 2, 32));
         }
     }
 
     /** Gives the entries outside the layout longer arrays: all of them, or none if there is no memory. */
     private void grow(int capacity) {
         Object[] ids = Arrays.copyOf(this.ids, capacity);
-        long[] sums = Arrays.copyOf(this.sums, capacity);
-        long[] info = Arrays.copyOf(this.info, capacity);
+        long[] cells = Arrays.copyOf(this.cells, 2 * capacity);
         Object[] values = this.values == null ? null : Arrays.copyOf(this.values, capacity);
-        if (capacity > NameIndex.SCANNED) {
-            char[] names = NameIndex.of(info, size, capacity);
-            extra().names = names;
-        }
+        names = capacity > NameIndex.SCANNED ? NameIndex.of(cells, size, capacity) : null;
         this.ids = ids;
-        this.sums = sums;
-        this.info = info;
+        this.cells = cells;
         this.values = values;
     }
 
@@ -1979,11 +1977,11 @@ final class UnitRecord extends MetricsRecord {
 
     /** An entry outside the layout. */
     private Metric metric(int index) {
-        long e = info[index];
+        long e = cells[2 * index];
         String name = name(ids[index]);
         return kind(e) == PROPERTY
                 ? new Metric.Property(name, text(values, index))
-                : measure(kind(e), name, sums[index], samples(e), unit(e));
+                : measure(kind(e), name, cells[2 * index + 1], samples(e), unit(e));
     }
 
     /** An entry of the layout, or null if it is absent. */

@@ -726,6 +726,39 @@ class MetricsDetailTest {
     }
 
     @Test
+    void whatEarlierRecordsHeldChangesNothingInALaterOne() {
+        // All begin with one name, so each record starts with the size that others taught.
+        var random = new Random(7);
+        int[] sizes = {1, 8, 9, 31, 32, 33, 47, 64, 65, 150, 256, 257, 700};
+        for (int round = 0; round < 60; round++) {
+            for (int size : sizes) {
+                // As if many such records had been closed.
+                LearnedSizes.learn(UnitRecord.key("LearnedFirst".hashCode(), MetricKey.COUNT),
+                        sizes[random.nextInt(sizes.length)],
+                        0);
+                var record = MetricsRecord.open(new Sink(Set.of()));
+                var expected = new ArrayList<Metric>();
+                record.addCount("LearnedFirst", 1);
+                expected.add(new Metric.Count("LearnedFirst", 1, 1, MetricUnit.ONE));
+                for (int i = 1; i < size; i++) {
+                    if (i % 5 == 0) {
+                        record.addProperty("P" + i, i);
+                        expected.add(new Metric.Property("P" + i, String.valueOf(i)));
+                    } else {
+                        record.addLevel("L" + i, i);
+                        expected.add(new Metric.Level("L" + i, i, 1, MetricUnit.ONE));
+                    }
+                }
+                assertThat(record.metrics()).isEqualTo(expected);
+                record.close();
+                assertThat(record.metrics()).isEqualTo(expected);
+                assertThat(visit(record, Set.of())).isEqualTo(expected);
+                assertThat(record.property("P" + size)).isNull();
+            }
+        }
+    }
+
+    @Test
     void anEntryKeepsItsPlaceWhenAKeyTakesOverItsName() {
         var record = MetricsRecord.open(new Sink(ALL));
         for (int i = 0; i < 100; i++) {

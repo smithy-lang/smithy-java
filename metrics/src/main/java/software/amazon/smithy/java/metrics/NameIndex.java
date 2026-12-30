@@ -16,23 +16,23 @@ final class NameIndex {
 
     /** The most entries that are looked at one by one. */
     static final int SCANNED = 32;
-    /** The most entries a table is made for: a position plus one has to fit a char, and the table be half empty. */
-    static final int MAX_ENTRIES = 1 << 15;
+    /** The most entries a table is made for: a position plus one has to fit a char. */
+    static final int MAX_ENTRIES = Character.MAX_VALUE;
 
     private NameIndex() {}
 
     /**
      * A table for {@code capacity} entries that has the first {@code size}, or null if that is too many.
      *
-     * @param capacity a power of two
+     * @param cells the entries, each with its sum after it, as {@link UnitRecord} keeps them
      */
-    static char[] of(long[] info, int size, int capacity) {
+    static char[] of(long[] cells, int size, int capacity) {
         if (capacity > MAX_ENTRIES) {
             return null;
         }
-        char[] table = new char[capacity * 2];
+        char[] table = new char[Integer.highestOneBit(capacity * 2 - 1) << 1];
         for (int i = 0; i < size; i++) {
-            add(table, info[i], i);
+            add(table, cells[2 * i], i);
         }
         return table;
     }
@@ -47,8 +47,13 @@ final class NameIndex {
 
     /** The cell to look at first for an entry. */
     static int cell(char[] table, long entry) {
+        return cell(table.length, entry);
+    }
+
+    /** The same for any table whose size is a power of two. */
+    static int cell(int length, long entry) {
         int hash = (int) (entry >>> UnitRecord.HASH_SHIFT) << 2 | UnitRecord.kind(entry);
-        return (hash * 0x9E3779B9) >>> (Integer.numberOfLeadingZeros(table.length) + 1);
+        return (hash * 0x9E3779B9) >>> (Integer.numberOfLeadingZeros(length) + 1);
     }
 
     static int next(char[] table, int cell) {
