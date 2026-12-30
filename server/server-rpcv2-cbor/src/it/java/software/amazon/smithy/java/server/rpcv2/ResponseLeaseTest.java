@@ -33,6 +33,7 @@ import software.amazon.smithy.java.codecs.commons.OutputBuffers;
 import software.amazon.smithy.java.core.error.ModeledException;
 import software.amazon.smithy.java.core.schema.SerializableShape;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
+import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.framework.model.InternalFailureException;
 import software.amazon.smithy.java.http.api.HttpHeaders;
 import software.amazon.smithy.java.http.api.HttpRequest;
@@ -809,7 +810,7 @@ class ResponseLeaseTest {
         pipeline.handle(exchange);
 
         assertThat(exchange.status).isEqualTo(400);
-        byte[] expected = bytes(InvalidGreeting.builder().message(LONG_MESSAGE).build());
+        byte[] expected = bytes(Document.of(InvalidGreeting.builder().message(LONG_MESSAGE).build()));
         assertThat(exchange.sent).isEqualTo(expected);
         assertThat(exchange.backingArray.length).isGreaterThan(exchange.bodyLength);
         assertThat(takeFromPoolAndOverwrite(exchange.backingArray)).isTrue();

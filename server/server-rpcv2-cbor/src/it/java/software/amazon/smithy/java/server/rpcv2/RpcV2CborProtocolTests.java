@@ -41,11 +41,7 @@ public class RpcV2CborProtocolTests {
             skipTests = {
                     "no_output", //TODO genuine bug, fix
                     //Similar as above, test is incorrect TODO fix the protocol test.
-                    "RpcV2CborServerPopulatesDefaultsInResponseWhenMissingInParams",
-                    //Error serialization doesn't include __type so the below fail
-                    "RpcV2CborInvalidGreetingError",
-                    "RpcV2CborComplexError",
-                    "RpcV2CborEmptyComplexError"
+                    "RpcV2CborServerPopulatesDefaultsInResponseWhenMissingInParams"
             })
     public void responseTest(DataStream expected, DataStream actual) {
         assertThat(expected.hasKnownLength())

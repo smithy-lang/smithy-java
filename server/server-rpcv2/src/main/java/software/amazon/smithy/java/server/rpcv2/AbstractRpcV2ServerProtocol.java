@@ -15,6 +15,7 @@ import software.amazon.smithy.java.core.error.ModeledException;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.serde.Codec;
 import software.amazon.smithy.java.core.serde.SerializationException;
+import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.core.serde.event.EventStream;
 import software.amazon.smithy.java.core.serde.event.EventStreamingException;
 import software.amazon.smithy.java.core.serde.event.ProtocolEventStreamReader;
@@ -191,6 +192,11 @@ public abstract class AbstractRpcV2ServerProtocol implements ServerProtocol {
 
     @Override
     public final void serializeError(OperationPlan<?, ?> plan, ServerCall call, ModeledException error) {
-        call.response(ModeledException.getHttpStatusCode(error.schema()), responseHeaders, codec(), error);
+        // As a document, which says its type: that is how a client knows which error this is.
+        call.response(
+                ModeledException.getHttpStatusCode(error.schema()),
+                responseHeaders,
+                codec(),
+                Document.of(error));
     }
 }

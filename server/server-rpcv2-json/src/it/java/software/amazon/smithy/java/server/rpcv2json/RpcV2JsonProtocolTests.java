@@ -47,11 +47,7 @@ public class RpcV2JsonProtocolTests {
             skipTests = {
                     "RpcV2JsonResponseNoOutput", // TODO genuine bug, fix
                     // TODO fix the protocol test
-                    "RpcV2JsonResponseServerPopulatesDefaultsInResponseWhenMissingInParams",
-                    // Error serialization doesn't include __type so the below fail
-                    "RpcV2JsonResponseInvalidGreetingError",
-                    "RpcV2JsonResponseComplexError",
-                    "RpcV2JsonResponseEmptyComplexError"
+                    "RpcV2JsonResponseServerPopulatesDefaultsInResponseWhenMissingInParams"
             })
     public void responseTest(DataStream expected, DataStream actual) {
         assertThat(expected.hasKnownLength())
