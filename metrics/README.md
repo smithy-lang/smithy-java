@@ -300,10 +300,10 @@ try {
 `Duration.ZERO` means that the record does not wait. A negative duration causes an
 `IllegalArgumentException`.
 
-To find the code that created a child and did not close it, start the JVM with
-`-Dsmithy.java.metrics.traceChildren=true`. Then `record.unclosedChildSites()` returns one `Throwable` for
-each child that was open when the record went to the sink. The stack trace of the `Throwable` shows where your
-code created the child. This option records a stack trace for each child, so use it only to find the problem.
+`record.unclosedChildSites()` tells you where your code created the open children. It returns one `Throwable`
+for each open child that the library watched. The stack trace of the `Throwable` shows where your code created
+the child. By default the library watches only a sample of the children, so the list is usually empty. See
+[Find a writer that you did not close](#find-a-writer-that-you-did-not-close).
 
 ### Work that continues after the unit of work
 
@@ -329,6 +329,75 @@ grace period as the first record. It goes to the sink when you close it and its 
 In the sink, `record.parent()` returns the record that the unit of work came from, and `record.root()` returns
 the first record of the chain. A record that did not come from `newUnitOfWork()` has a `parent()` of `null`.
 The parent can be open or closed when the sink gets the new record.
+
+### Find a writer that you did not close
+
+The library finds writers that your code dropped and did not close. It watches these writers:
+
+- children, from `newChild()` and `newChild(group)`
+- records from `MetricsRecord.open` and from `newUnitOfWork()`
+
+It does not watch a record from `MetricsLayout.open`. The owner of the layout must close such a record. The
+library watches the children of such a record.
+
+When the garbage collector finds a watched writer that is not closed, the library logs a warning. The stack
+trace in the warning shows where your code created the writer:
+
+```
+WARNING: A child of a metrics record, made with newChild(), was dropped without being closed. The stack trace
+shows where it was made. Leaks found from there since the last report: 1; in this JVM: 1. ...
+A child of a metrics record was made here and not closed
+	at software.amazon.smithy.java.metrics.MetricsRecord.newChild(MetricsRecord.java:571)
+	at com.example.OrderEvents.publish(OrderEvents.java:42)
+```
+
+The warning can come while the record is still open. Thus you can find a child that your code dropped early in
+long work. The warning comes only after a garbage collection, and only if no other object refers to the writer.
+
+The warning does not change the record. A record with a dropped child waits for the grace period and is
+incomplete. A record that you do not close does not go to the sink.
+
+The library logs one warning in an hour for each different stack trace. The warning contains the number of
+leaks. `MetricsLeak.found()` returns the number of all leaks that the library found in this JVM, also those
+that it did not log. Use it for an alarm.
+
+By default the library watches a maximum of 10 new writers in each second. To change this, set a system
+property when you start the JVM:
+
+| Option | Effect |
+|---|---|
+| `-Dsmithy.java.metrics.leakSampling=10` | The library watches the first 10 new writers in each second. This is the default |
+| `-Dsmithy.java.metrics.leakSampling=all` | The library watches each new writer |
+| `-Dsmithy.java.metrics.leakSampling=0` | The library watches no writers and starts no thread for this |
+
+The library records a stack trace for each writer that it watches. This takes some microseconds and some
+kilobytes. Thus use `all` only to find a problem. With a number, the library stops watching new writers while
+it watches approximately 10,000 open writers.
+
+A sample can miss a leak. If each unit of work creates more than 10 writers at a low rate, the library sees
+only the first ones. Use `all` to find the others.
+
+To send the warning to a different place, override `leaked` in your sink:
+
+```java
+MetricsSink sink = new MetricsSink() {
+    @Override
+    public void accept(MetricsRecord record) {
+        publish(record);
+    }
+
+    @Override
+    public boolean leaked(MetricsLeak leak) {
+        logger.warn(leak.toString(), leak.site());
+        return true;    // the library does not log this leak
+    }
+};
+```
+
+The library calls `leaked` on a virtual thread. If `leaked` returns `false` or throws an exception, the library
+logs the warning with the `System.Logger` of the JDK. The name of the logger is
+`software.amazon.smithy.java.metrics`. The library does not keep the sink in memory. If the garbage collector
+removes the sink together with the record, the library logs the warning itself.
 
 ### A writer that is on loan
 

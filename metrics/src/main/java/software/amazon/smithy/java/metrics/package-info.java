@@ -28,6 +28,9 @@
  * on by itself starts a unit of work of its own
  * ({@link software.amazon.smithy.java.metrics.MetricsWriter#newUnitOfWork()}).
  *
+ * <p>A child or a record that was dropped without a close is looked for with the garbage collector, and
+ * {@link software.amazon.smithy.java.metrics.MetricsSink#leaked} says where it was made.
+ *
  * <p>A metric is written by name or by a {@link software.amazon.smithy.java.metrics.MetricKey}, a constant that
  * carries the name, the kind and the unit: {@link software.amazon.smithy.java.metrics.CountKey},
  * {@link software.amazon.smithy.java.metrics.TimeKey}, {@link software.amazon.smithy.java.metrics.LevelKey} and
