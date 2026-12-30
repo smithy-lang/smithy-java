@@ -13,9 +13,9 @@ package software.amazon.smithy.java.metrics;
  * synchronization, and names that share a cell share a guess. It holds numbers and no names.
  *
  * <p>A record that needs less than half of a guess lowers it at once, and only one in {@value #RAISE_ONE_IN} of
- * those that need more raises it. So small records seldom pay for large ones that begin with the same name. Lowering
- * at least halves a guess, down to {@link #DEFAULT}, so it can follow a raise only a few times, and threads do not
- * keep writing here when sizes differ from record to record.
+ * those that need more raises it. So small records seldom pay for large ones that begin with the same name. A guess
+ * falls by about half or more each time, down to {@link #DEFAULT}, so a raise is followed by only a few such writes,
+ * and threads do not keep writing here when sizes differ from record to record.
  */
 final class LearnedSizes {
 
@@ -37,7 +37,7 @@ final class LearnedSizes {
     /**
      * The capacity that follows a full one. A record that outgrows the first is likely one that holds a whole unit of
      * work by name and should not be copied often on the way, and one that was given a guess that was too small
-     * should not cost more than one that was given none: so 8, 32, 64, and to 64 from what is between.
+     * should not be copied more often than one that was given none: so 8, 32, 64, and to 64 from what is between.
      */
     static int after(int capacity) {
         return capacity <= DEFAULT ? 32 : Math.max(Integer.highestOneBit(capacity) * 2, 64);

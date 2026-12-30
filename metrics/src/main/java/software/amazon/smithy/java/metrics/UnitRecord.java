@@ -1942,7 +1942,9 @@ final class UnitRecord extends MetricsRecord {
         Object[] ids = Arrays.copyOf(this.ids, capacity);
         long[] cells = Arrays.copyOf(this.cells, 2 * capacity);
         Object[] values = this.values == null ? null : Arrays.copyOf(this.values, capacity);
-        names = capacity > NameIndex.SCANNED ? NameIndex.of(cells, size, capacity) : null;
+        if (names == null || !NameIndex.fits(names, capacity)) {
+            names = capacity > NameIndex.SCANNED ? NameIndex.of(cells, size, capacity) : null;
+        }
         this.ids = ids;
         this.cells = cells;
         this.values = values;

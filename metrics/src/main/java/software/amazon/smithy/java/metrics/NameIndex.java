@@ -37,6 +37,11 @@ final class NameIndex {
         return table;
     }
 
+    /** Whether a table is large enough for {@code capacity} entries. */
+    static boolean fits(char[] table, int capacity) {
+        return capacity <= table.length / 2;
+    }
+
     static void add(char[] table, long entry, int position) {
         int cell = cell(table, entry);
         while (table[cell] != 0) {
