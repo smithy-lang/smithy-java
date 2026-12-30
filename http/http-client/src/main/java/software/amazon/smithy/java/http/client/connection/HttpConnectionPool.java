@@ -162,6 +162,13 @@ public final class HttpConnectionPool implements ConnectionPool {
     private final boolean hasListeners;
 
     public HttpConnectionPool(ConnectionConfig config) {
+        this(config, null);
+    }
+
+    /**
+     * @param epollRuntime runtime for epoll connections, or {@code null} for the shared runtime when epoll is available
+     */
+    HttpConnectionPool(ConnectionConfig config, EpollRuntime epollRuntime) {
         this.maxConnectionsPerRoute = config.maxConnectionsPerRoute();
         this.maxTotalConnections = config.maxTotalConnections();
         // Cached to avoid Duration.toNanos() in hot path
@@ -188,12 +195,21 @@ public final class HttpConnectionPool implements ConnectionPool {
         // connections on such a client through NIO, which is acceptable, since a custom TLS provider is
         // configured for secure traffic. A custom socketFactory likewise forces the NIO path: the epoll
         // connector creates its own channels and would otherwise silently bypass the user's factory.
-        EpollConnector epollConnector = tls.supportsEpoll() && config.socketFactory() == null
-                ? EpollConnector.createIfAvailable(
-                        config.socketReceiveBufferSize(),
-                        config.socketSendBufferSize(),
-                        readTimer)
-                : null;
+        EpollConnector epollConnector;
+        if (!tls.supportsEpoll() || config.socketFactory() != null) {
+            epollConnector = null;
+        } else if (epollRuntime != null) {
+            epollConnector = EpollConnector.create(
+                    epollRuntime,
+                    config.socketReceiveBufferSize(),
+                    config.socketSendBufferSize(),
+                    readTimer);
+        } else {
+            epollConnector = EpollConnector.createIfAvailable(
+                    config.socketReceiveBufferSize(),
+                    config.socketSendBufferSize(),
+                    readTimer);
+        }
 
         this.connectionFactory = new HttpConnectionFactory(
                 config.connectTimeout(),

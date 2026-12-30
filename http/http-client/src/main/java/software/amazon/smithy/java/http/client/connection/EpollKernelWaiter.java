@@ -5,9 +5,6 @@
 
 package software.amazon.smithy.java.http.client.connection;
 
-import io.netty.channel.epoll.EpollAccess;
-import io.netty.channel.epoll.EpollEventArray;
-import io.netty.channel.unix.FileDescriptor;
 import java.io.IOException;
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
@@ -30,13 +27,13 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  *
  * <p>Two ownership models serve the two kinds of caller:
  * <ul>
- *   <li><b>Platform threads</b> use {@link #current()}, a thread-local waiter created on the thread's
+ *   <li><b>Platform threads</b> use {@link #current}, a thread-local waiter created on the thread's
  *       first wait, so fixed thread pools pay nothing per request. It owns two descriptors (epoll fd and
  *       eventfd). The JVM clears a thread's thread-locals when it exits, so the waiter becomes unreachable
  *       when its thread dies and a {@link Cleaner} releases the descriptors on a later GC cycle. That
  *       release is not prompt: an application that starts a new platform thread per request holds two
  *       descriptors per dead thread until the next GC. Use a thread pool or virtual threads.</li>
- *   <li><b>Virtual threads</b> use {@link #acquireShared()}/{@link #releaseShared()}, a small pool, for the
+ *   <li><b>Virtual threads</b> use {@link SharedWaiters#acquire()}/{@link #releaseShared()}, a small pool, for the
  *       bounded fast wait in {@link EpollChannel} (a thread-local would mean descriptors per virtual thread).
  *       These own a third descriptor, a timerfd. At most {@link #MAX_SHARED_WAITERS} are ever created; a
  *       caller that finds none free gets {@code null} and parks for the reactor instead.</li>
@@ -71,18 +68,15 @@ final class EpollKernelWaiter {
 
     private static final Cleaner CLEANER = Cleaner.create();
     private static final ThreadLocal<EpollKernelWaiter> CURRENT = new ThreadLocal<>();
-    // Pooled waiters created so far. They are never released, so this only grows, up to the cap.
-    private static final AtomicInteger SHARED_WAITERS = new AtomicInteger();
-    // Idle pooled waiters. A fixed array of slots, so taking and returning a waiter allocates nothing and
-    // cannot fail. Slots fill from index 0, so the same few cache-warm waiters are reused first.
-    private static final AtomicReferenceArray<EpollKernelWaiter> SHARED =
-            new AtomicReferenceArray<>(MAX_SHARED_WAITERS);
 
+    private final EpollKernel kernel;
     private final Resources resources;
     private final int evfd;
     private final int tfd; // -1 when this waiter has no timerfd
+    private SharedWaiters pool; // Set once before the first borrower receives this waiter.
 
-    private EpollKernelWaiter(Resources resources) {
+    private EpollKernelWaiter(EpollKernel kernel, Resources resources) {
+        this.kernel = kernel;
         this.resources = resources;
         this.evfd = resources.eventFd.intValue();
         this.tfd = resources.timerFd == null ? -1 : resources.timerFd.intValue();
@@ -92,10 +86,10 @@ final class EpollKernelWaiter {
      * Allocate a waiter and hand its native resources to the cleaner. If any step fails, including the
      * cleaner registration, every resource acquired so far is released before the failure propagates.
      */
-    private static EpollKernelWaiter create(boolean withTimer) throws IOException {
+    private static EpollKernelWaiter create(EpollKernel kernel, boolean withTimer) throws IOException {
         Resources resources;
         try {
-            resources = new Resources(withTimer);
+            resources = new Resources(kernel, withTimer);
         } catch (RuntimeException e) {
             // Netty reports a failed epoll_create/eventfd/timerfd (for example EMFILE) as an unchecked
             // ChannelException. Callers handle I/O failures as IOException, which closes the exchange.
@@ -103,7 +97,7 @@ final class EpollKernelWaiter {
         }
         boolean registered = false;
         try {
-            EpollKernelWaiter waiter = new EpollKernelWaiter(resources);
+            EpollKernelWaiter waiter = new EpollKernelWaiter(kernel, resources);
             CLEANER.register(waiter, resources);
             registered = true;
             return waiter;
@@ -119,61 +113,79 @@ final class EpollKernelWaiter {
      *
      * @throws IOException if the waiter's descriptors cannot be allocated
      */
-    static EpollKernelWaiter current() throws IOException {
+    static EpollKernelWaiter current(EpollKernel kernel) throws IOException {
         EpollKernelWaiter w = CURRENT.get();
-        if (w == null) {
-            w = create(false);
+        // A test thread can switch kernels. The cleaner releases the old waiter's descriptors.
+        if (w == null || w.kernel != kernel) {
+            w = create(kernel, false);
             CURRENT.set(w);
         }
         return w;
     }
 
     /**
-     * Take a pooled waiter for one wait (virtual-thread callers). Pair with {@link #releaseShared()}.
-     *
-     * @return a waiter, or {@code null} if all {@link #MAX_SHARED_WAITERS} are in use or one cannot be
-     *     created; the bounded wait is speculative, so the caller then parks for the reactor
+     * One runtime shares these waiters across virtual threads. The cleaner releases their descriptors
+     * when the waiters become unreachable, even if the runtime closed earlier.
      */
-    static EpollKernelWaiter acquireShared() {
-        for (int i = 0; i < MAX_SHARED_WAITERS; i++) {
-            EpollKernelWaiter w = SHARED.get(i);
-            if (w != null && SHARED.compareAndSet(i, w, null)) {
-                return w;
+    static final class SharedWaiters {
+        private final EpollKernel kernel;
+        // Includes reservations for allocations in progress.
+        private final AtomicInteger created = new AtomicInteger();
+        // The fixed slots let borrowers return a waiter without allocating memory.
+        private final AtomicReferenceArray<EpollKernelWaiter> idle = new AtomicReferenceArray<>(MAX_SHARED_WAITERS);
+
+        SharedWaiters(EpollKernel kernel) {
+            this.kernel = kernel;
+        }
+
+        /**
+         * Pair each successful acquisition with {@link EpollKernelWaiter#releaseShared()}.
+         *
+         * @return a waiter, or {@code null} if the pool is full or allocation fails with an I/O error
+         */
+        EpollKernelWaiter acquire() {
+            for (int i = 0; i < MAX_SHARED_WAITERS; i++) {
+                EpollKernelWaiter w = idle.get(i);
+                if (w != null && idle.compareAndSet(i, w, null)) {
+                    return w;
+                }
             }
-        }
-        // Reserve one unit of the cap, and give it back unless the waiter really exists afterwards. This
-        // covers an Error from the allocation as well as an IOException.
-        if (SHARED_WAITERS.incrementAndGet() > MAX_SHARED_WAITERS) {
-            SHARED_WAITERS.decrementAndGet();
-            return null;
-        }
-        EpollKernelWaiter created = null;
-        try {
-            created = create(true);
-        } catch (IOException e) {
-            // Out of descriptors or epoll watches; fall through and return null.
-        } finally {
-            if (created == null) {
-                SHARED_WAITERS.decrementAndGet();
+            // Reserve capacity before allocation so concurrent callers cannot exceed the limit.
+            if (created.incrementAndGet() > MAX_SHARED_WAITERS) {
+                created.decrementAndGet();
+                return null;
             }
+            EpollKernelWaiter waiter = null;
+            try {
+                waiter = create(kernel, true);
+                waiter.pool = this;
+            } catch (IOException e) {
+                // The caller can park for the reactor if the kernel cannot allocate a waiter.
+            } finally {
+                if (waiter == null) {
+                    created.decrementAndGet();
+                }
+            }
+            return waiter;
         }
-        return created;
+
+        private void release(EpollKernelWaiter waiter) {
+            for (int i = 0; i < MAX_SHARED_WAITERS; i++) {
+                if (idle.get(i) == null && idle.compareAndSet(i, null, waiter)) {
+                    return;
+                }
+            }
+            throw new IllegalStateException("no free slot for a pooled epoll waiter");
+        }
+
+        int created() {
+            return created.get();
+        }
     }
 
-    /** Return a pooled waiter. The caller must have unpublished it from its channel first. */
+    /** Clear the channel's waiter slot before returning the waiter to the pool. */
     void releaseShared() {
-        for (int i = 0; i < MAX_SHARED_WAITERS; i++) {
-            if (SHARED.get(i) == null && SHARED.compareAndSet(i, null, this)) {
-                return;
-            }
-        }
-        // Unreachable: at most MAX_SHARED_WAITERS waiters exist, so a returning waiter always finds a slot.
-        throw new IllegalStateException("no free slot for a pooled epoll waiter");
-    }
-
-    /** Number of pooled waiters created so far; exposed for tests. */
-    static int sharedWaiterCount() {
-        return SHARED_WAITERS.get();
+        pool.release(this);
     }
 
     /**
@@ -184,7 +196,7 @@ final class EpollKernelWaiter {
      * @param interest level-triggered interest flags ({@code EPOLLIN | EPOLLRDHUP} or {@code EPOLLOUT})
      */
     void add(int fd, int interest) throws IOException {
-        EpollAccess.epollCtlAdd(resources.epollFd.intValue(), fd, interest);
+        resources.poller.add(fd, interest);
     }
 
     /**
@@ -193,7 +205,7 @@ final class EpollKernelWaiter {
      */
     void remove(int fd) {
         try {
-            EpollAccess.epollCtlDel(resources.epollFd.intValue(), fd);
+            resources.poller.remove(fd);
         } catch (IOException ignore) {
             // fd already closed (and thus removed) or never added because the channel closed first.
         }
@@ -210,7 +222,7 @@ final class EpollKernelWaiter {
     int await(int timeoutMs) throws IOException {
         int n;
         try {
-            n = EpollAccess.epollWait(resources.epollFd, resources.events, timeoutMs);
+            n = resources.poller.await(timeoutMs);
         } catch (RuntimeException e) {
             throw new IOException("epoll_wait failed on a kernel waiter", e);
         }
@@ -227,7 +239,7 @@ final class EpollKernelWaiter {
     int awaitNanos(long nanos) throws IOException {
         int n;
         try {
-            n = EpollAccess.epollWait(resources.epollFd, resources.events, resources.timerFd, 0, (int) nanos);
+            n = resources.poller.awaitNanos(resources.timerFd, (int) nanos);
         } catch (RuntimeException e) {
             // Netty reports a failed timerfd_settime as an unchecked ChannelException. Callers handle I/O
             // failures as IOException.
@@ -239,11 +251,11 @@ final class EpollKernelWaiter {
     /** Consume a kick if present and classify the batch. */
     private int drain(int n) {
         int result = TIMEOUT;
-        EpollEventArray events = resources.events;
+        EpollKernel.Poller poller = resources.poller;
         for (int i = 0; i < n; i++) {
-            int fd = EpollAccess.fd(events, i);
+            int fd = poller.fd(i);
             if (fd == evfd) {
-                EpollAccess.eventFdRead(evfd); // the read resets the counter to zero
+                kernel.eventFdRead(evfd);
                 if (result == TIMEOUT) {
                     result = KICKED;
                 }
@@ -263,7 +275,7 @@ final class EpollKernelWaiter {
      */
     void kick() {
         try {
-            EpollAccess.eventFdWrite(evfd, 1L);
+            kernel.eventFdWrite(evfd, 1L);
         } finally {
             // The cleaner closes evfd once this waiter is unreachable. Without the fence the JIT may treat
             // the waiter as dead after the field load above, while the native write is still in flight.
@@ -273,43 +285,40 @@ final class EpollKernelWaiter {
 
     /** Native resources, released by the cleaner. Must not reference the owning waiter. */
     private static final class Resources implements Runnable {
-        final FileDescriptor epollFd;
-        final FileDescriptor eventFd;
-        final FileDescriptor timerFd; // null for thread-local waiters
-        final EpollEventArray events;
+        final EpollKernel.Poller poller;
+        final EpollKernel.Descriptor eventFd;
+        final EpollKernel.Descriptor timerFd; // null for thread-local waiters
 
-        Resources(boolean withTimer) throws IOException {
-            FileDescriptor ep = null;
-            FileDescriptor ev = null;
-            FileDescriptor tm = null;
-            EpollEventArray arr;
+        Resources(EpollKernel kernel, boolean withTimer) throws IOException {
+            EpollKernel.Poller ep = null;
+            EpollKernel.Descriptor ev = null;
+            EpollKernel.Descriptor tm = null;
             boolean ok = false;
             try {
-                ep = EpollAccess.newEpollCreate();
-                ev = EpollAccess.newEventFd();
+                ep = kernel.newPoller(withTimer ? 3 : 2); // Allow one event per socket, eventfd, and optional timerfd.
+                ev = kernel.newEventFd();
                 // Level-triggered: a kick stays visible until the owner drains it, so a kick delivered just
                 // before the owner enters epoll_wait is never lost.
-                EpollAccess.epollCtlAdd(ep.intValue(), ev.intValue(), EpollAccess.EPOLLIN);
+                ep.add(ev.intValue(), EpollKernel.EPOLLIN);
                 if (withTimer) {
-                    tm = EpollAccess.newTimerFd();
+                    tm = kernel.newTimerFd();
                     // Edge-triggered like netty's event loop registers it: one event per expiry, re-armed
                     // per wait.
-                    EpollAccess.epollCtlAdd(ep.intValue(), tm.intValue(), EpollAccess.EPOLLIN | EpollAccess.EPOLLET);
+                    ep.add(tm.intValue(), EpollKernel.EPOLLIN | EpollKernel.EPOLLET);
                 }
-                // Allocated last, so a failure here (including an Error) has no array to free.
-                arr = EpollAccess.newEventArray(withTimer ? 3 : 2); // the socket, the eventfd, the timerfd
                 ok = true;
             } finally {
                 if (!ok) {
-                    closeQuietly(ep);
+                    if (ep != null) {
+                        ep.close();
+                    }
                     closeQuietly(ev);
                     closeQuietly(tm);
                 }
             }
-            this.epollFd = ep;
+            this.poller = ep;
             this.eventFd = ev;
             this.timerFd = tm;
-            this.events = arr;
         }
 
         /** Cleaner action: runs at most once, after the owning waiter became unreachable. */
@@ -319,13 +328,12 @@ final class EpollKernelWaiter {
         }
 
         void release() {
-            closeQuietly(epollFd);
+            poller.close();
             closeQuietly(eventFd);
             closeQuietly(timerFd);
-            EpollAccess.free(events);
         }
 
-        private static void closeQuietly(FileDescriptor fd) {
+        private static void closeQuietly(EpollKernel.Descriptor fd) {
             if (fd != null) {
                 try {
                     fd.close();

@@ -56,8 +56,17 @@ final class EpollConnector {
                     + "falling back to the JDK NIO socket transport", EpollRuntime.unavailabilityCause());
             return null;
         }
+        return create(EpollRuntime.shared(), receiveBufferSize, sendBufferSize, readTimer);
+    }
+
+    static EpollConnector create(
+            EpollRuntime runtime,
+            Integer receiveBufferSize,
+            Integer sendBufferSize,
+            Timer readTimer
+    ) {
         var options = new EpollChannel.SocketOptions(receiveBufferSize, sendBufferSize, true);
-        return new EpollConnector(EpollRuntime.shared(), options, readTimer);
+        return new EpollConnector(runtime, options, readTimer);
     }
 
     /**

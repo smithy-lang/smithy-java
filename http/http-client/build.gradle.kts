@@ -4,6 +4,8 @@ import java.util.Properties
 plugins {
     id("smithy-java.module-conventions")
     id("smithy-java.jmh-conventions")
+    // Runs EpollChannelScheduleTest under many thread schedules: ./gradlew :http:http-client:frayTest
+    id("org.pastalab.fray.gradle") version "0.9.3"
 }
 
 description = "Smithy's generic blocking HTTP client with bidirectional streaming"
@@ -46,6 +48,7 @@ dependencies {
     // Jazzer for fuzz testing
     testImplementation(libs.jazzer.junit)
     testImplementation(libs.jazzer.api)
+    testImplementation(libs.lincheck)
 
     // Add Apache HttpClient for benchmarking comparison
     jmh("org.apache.httpcomponents.client5:httpclient5:5.7")
@@ -239,6 +242,46 @@ tasks.named("jmh") {
     // yourself on that host — the local start/stop hooks are skipped here.
 }
 
+// The kernel simulator uses Java 22's foreign memory API to access socket buffers.
+tasks.named<JavaCompile>("compileTestJava") {
+    options.release.set(22)
+}
+
 tasks.test {
     maxHeapSize = "2g"
+    // Lincheck loads an agent that instruments the classes of its JVM. It gets a task of its own.
+    useJUnitPlatform { excludeTags("lincheck") }
+    // The simulator uses MemorySegment.reinterpret to access native socket buffers.
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+    System.getProperties().stringPropertyNames().filter { it.startsWith("epoll.conformance.") }.forEach {
+        systemProperty(it, System.getProperty(it))
+    }
+}
+
+// Model checking of small epoll transport scenarios: ./gradlew :http:http-client:lincheckTest
+tasks.register<Test>("lincheckTest") {
+    description = "Runs the Lincheck scenarios of the epoll transport."
+    group = "verification"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform { includeTags("lincheck") }
+    maxHeapSize = "2g"
+    jvmArgs("--enable-native-access=ALL-UNNAMED", "-XX:+EnableDynamicAgentLoading")
+    System.getProperty("epoll.lincheck.invocations")?.let { systemProperty("epoll.lincheck.invocations", it) }
+}
+
+pitest {
+    jvmArgs.add("--enable-native-access=ALL-UNNAMED")
+    // Run the epoll mutation tests with ./gradlew :http:http-client:pitest -PepollMutation.
+    if (providers.gradleProperty("epollMutation").isPresent) {
+        targetClasses.set(
+            setOf(
+                "software.amazon.smithy.java.http.client.connection.EpollChannel*",
+                "software.amazon.smithy.java.http.client.connection.EpollKernelWaiter*",
+                "software.amazon.smithy.java.http.client.connection.EpollReactor*",
+            ),
+        )
+        targetTests.set(setOf("software.amazon.smithy.java.http.client.connection.EpollChannelSimulatedTest"))
+        timeoutConstInMillis.set(20000)
+    }
 }
