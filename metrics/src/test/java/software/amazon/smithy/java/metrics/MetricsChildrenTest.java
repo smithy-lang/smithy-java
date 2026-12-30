@@ -50,7 +50,7 @@ class MetricsChildrenTest {
     void restore() {
         MetricsRecord.starter = MetricsRecord::startDelivery;
         MetricsRecord.timer(null);
-        MetricsRecord.traceChildren = false;
+        LeakDetector.rate(LeakDetector.DEFAULT_RATE);
     }
 
     private static MetricsLayout grace(Duration grace) {
@@ -710,6 +710,7 @@ class MetricsChildrenTest {
 
     @Test
     void aChildLeftOpenDoesNotKeepTheRecordPastItsGracePeriod() throws Exception {
+        LeakDetector.rate(0);
         var layout = grace(Duration.ofMillis(20));
         var record = layout.open(sink);
         MetricsWriter left = record.newChild();
@@ -818,7 +819,7 @@ class MetricsChildrenTest {
 
     @Test
     void ifNoDeadlineCanBeSetTheRecordIsDeliveredAtOnce() {
-        MetricsRecord.traceChildren = true;
+        LeakDetector.rate(LeakDetector.ALL);
         var broken = new ScheduledThreadPoolExecutor(1);
         broken.shutdownNow();
         MetricsRecord.timer(broken);
@@ -836,7 +837,7 @@ class MetricsChildrenTest {
 
     @Test
     void tracingSaysWhereAChildThatWasLeftOpenWasMade() throws Exception {
-        MetricsRecord.traceChildren = true;
+        LeakDetector.rate(LeakDetector.ALL);
         var layout = grace(Duration.ZERO);
         var record = layout.open(sink);
         MetricsWriter left = record.newChild();

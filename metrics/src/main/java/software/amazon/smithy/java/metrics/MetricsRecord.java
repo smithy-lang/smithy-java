@@ -5,11 +5,11 @@
 
 package software.amazon.smithy.java.metrics;
 
+import java.lang.ref.Reference;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
@@ -70,6 +70,11 @@ import java.util.function.Consumer;
  * with a child open, a deadline is set, a grace period away ({@link MetricsLayout#childGrace}, five seconds
  * unless set). If the deadline comes before the last child's close, the record is delivered as it is, and says
  * so with {@link #isComplete()}; if the close comes first, the record is delivered whole.
+ *
+ * <p>A child that was dropped without a close is also looked for by itself, and so is a record that was opened
+ * with {@link #open} or {@link #newUnitOfWork()}: when the garbage collector finds one, {@link MetricsSink#leaked}
+ * says where it was made, also while the record is still open. A sample of them is watched, 10 a second unless
+ * {@code -Dsmithy.java.metrics.leakSampling} says otherwise. This changes nothing about the delivery.
  *
  * <p>Work that goes on after the record has ended is not a child. {@link #newUnitOfWork()} starts a record of
  * its own for it.
@@ -174,7 +179,13 @@ public final class MetricsRecord implements MetricsWriter {
      */
     public static MetricsRecord open(MetricsSink sink) {
         Objects.requireNonNull(sink, "sink");
-        return new MetricsRecord(sink, null, null, MetricsLayout.EMPTY, System.currentTimeMillis(), System.nanoTime());
+        return tracked(
+                new MetricsRecord(sink,
+                        null,
+                        null,
+                        MetricsLayout.EMPTY,
+                        System.currentTimeMillis(),
+                        System.nanoTime()));
     }
 
     /**
@@ -187,10 +198,41 @@ public final class MetricsRecord implements MetricsWriter {
     public static MetricsRecord open(MetricsSink sink, Object key) {
         Objects.requireNonNull(sink, "sink");
         Objects.requireNonNull(key, "key");
-        return new MetricsRecord(sink, null, key, MetricsLayout.EMPTY, System.currentTimeMillis(), System.nanoTime());
+        return tracked(
+                new MetricsRecord(sink, null, key, MetricsLayout.EMPTY, System.currentTimeMillis(), System.nanoTime()));
     }
 
-    /** For {@link MetricsLayout#open}: the layout is also the key that closes the record. */
+    /** A record that whoever opened it has to close: it may be one of those that are watched for a close. */
+    private static MetricsRecord tracked(MetricsRecord record) {
+        if (LeakDetector.sample()) {
+            record.watch();
+        }
+        return record;
+    }
+
+    private void watch() {
+        LeakDetector.Tracker tracker = null;
+        try {
+            tracker = LeakDetector.tracker(this, false, sink);
+            synchronized (this) {
+                parts = new Parts(this);
+                parts.own = tracker;
+            }
+            LeakDetector.watch(tracker);
+        } catch (Throwable t) {
+            // Out of memory, say. The record is as good without it.
+            if (tracker != null) {
+                tracker.cancel();
+            }
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    /**
+     * For {@link MetricsLayout#open}: the layout is also the key that closes the record. Such a record is not
+     * watched for a close: its owner opens one for every unit of work, and answers for closing it.
+     */
     static MetricsRecord open(MetricsSink sink, MetricsLayout layout) {
         return new MetricsRecord(sink, null, layout, layout, System.currentTimeMillis(), System.nanoTime());
     }
@@ -557,7 +599,8 @@ public final class MetricsRecord implements MetricsWriter {
         if (sink == null) {
             return this;
         }
-        return new MetricsRecord(sink, this, null, layout.empty, System.currentTimeMillis(), System.nanoTime());
+        return tracked(
+                new MetricsRecord(sink, this, null, layout.empty, System.currentTimeMillis(), System.nanoTime()));
     }
 
     /**
@@ -577,7 +620,10 @@ public final class MetricsRecord implements MetricsWriter {
                 this.parts = parts = new Parts(this);
             }
             var child = new MetricsChild(this, group.isDefault() ? this : parts.storage(group));
-            parts.opened(child);
+            if (LeakDetector.sample()) {
+                parts.watch(child);
+            }
+            parts.open++;
             return child;
         }
     }
@@ -637,9 +683,17 @@ public final class MetricsRecord implements MetricsWriter {
                 throw new IllegalStateException("The monitor of a MetricsRecord must not be held to close it");
             }
             parts = this.parts;
-            if (parts != null && parts.open != 0 && parts.await()) {
-                state = ENDED;
-                return;
+            if (parts != null) {
+                if (parts.own != null) {
+                    parts.own.cancel();
+                    parts.own = null;
+                    // Until here the record is reachable, so the collector cannot have found it before.
+                    Reference.reachabilityFence(this);
+                }
+                if (parts.open != 0 && parts.await()) {
+                    state = ENDED;
+                    return;
+                }
             }
             endNanos = System.nanoTime();
             // Last: whoever reads this sees everything else written.
@@ -665,7 +719,12 @@ public final class MetricsRecord implements MetricsWriter {
             }
             parts = this.parts;
             child.closed = true;
-            parts.closed(child);
+            parts.open--;
+            if (child.tracked) {
+                parts.trackers.cancel(child);
+                // Until here the child is reachable, so the collector cannot have found it before.
+                Reference.reachabilityFence(child);
+            }
             if (state != ENDED || parts.open != 0) {
                 return;
             }
@@ -748,12 +807,47 @@ public final class MetricsRecord implements MetricsWriter {
         return Deadlines.TIMER.getQueue().size();
     }
 
-    /** Whether each child remembers where it was made. Read when the class loads; set in tests. */
-    static volatile boolean traceChildren = Boolean.getBoolean("smithy.java.metrics.traceChildren");
+    /** The trackers of the children of a record that are watched for a close. Guarded by the record's monitor. */
+    private static final class Trackers {
+        private final ArrayList<LeakDetector.Tracker> trackers = new ArrayList<>(4);
+        /** At this size, those whose leak has been counted are dropped: not at every addition, which is a scan. */
+        private int cleanAt = 16;
+
+        void add(LeakDetector.Tracker tracker) {
+            if (trackers.size() >= cleanAt) {
+                trackers.removeIf(old -> old.site == null);
+                cleanAt = Math.max(16, trackers.size() * 2);
+            }
+            trackers.add(tracker);
+        }
+
+        void cancel(MetricsChild child) {
+            // Newest first: children mostly close in the opposite order.
+            for (int i = trackers.size() - 1; i >= 0; i--) {
+                if (trackers.get(i).refersTo(child)) {
+                    trackers.remove(i).cancel();
+                    return;
+                }
+            }
+        }
+
+        List<Throwable> sites() {
+            var sites = new ArrayList<Throwable>(trackers.size());
+            for (LeakDetector.Tracker tracker : trackers) {
+                // Read once: the detector's thread clears it.
+                StackTraceElement[] site = tracker.site;
+                if (site != null) {
+                    sites.add(LeakDetector.creationSite(true, site));
+                }
+            }
+            return List.copyOf(sites);
+        }
+    }
 
     /**
-     * What a record has once a child has been made of it. Everything here is guarded by the record's monitor;
-     * what a sink reads is written before the record's state becomes {@link #DELIVERED}.
+     * What a record has once a child has been made of it, or if it is watched for a close. Everything here is
+     * guarded by the record's monitor; what a sink reads is written before the record's state becomes
+     * {@link #DELIVERED}.
      */
     private static final class Parts implements Runnable {
         private static final MetricsRecord[] NONE = new MetricsRecord[0];
@@ -769,9 +863,11 @@ public final class MetricsRecord implements MetricsWriter {
         ScheduledFuture<?> deadline;
         /** How many children were open when the record was delivered. */
         int unclosed;
-        /** Where each open child was made, if {@link #traceChildren}. */
-        IdentityHashMap<MetricsChild, Throwable> sites;
-        /** Where the children that were open when the record was delivered were made. */
+        /** The record's own tracker, if it is watched and its owner has not closed it. */
+        LeakDetector.Tracker own;
+        /** The trackers of the children that are watched; null until there is one. */
+        Trackers trackers;
+        /** Where the watched children that were open when the record was delivered were made. */
         List<Throwable> unclosedSites = List.of();
 
         Parts(MetricsRecord record) {
@@ -795,20 +891,23 @@ public final class MetricsRecord implements MetricsWriter {
             return made;
         }
 
-        void opened(MetricsChild child) {
-            open++;
-            if (traceChildren) {
-                if (sites == null) {
-                    sites = new IdentityHashMap<>();
+        /** Watches a child that nobody else has yet. If it cannot be, the child is as good without it. */
+        void watch(MetricsChild child) {
+            LeakDetector.Tracker tracker = null;
+            try {
+                tracker = LeakDetector.tracker(child, true, record.sink);
+                if (trackers == null) {
+                    trackers = new Trackers();
                 }
-                sites.put(child, new Throwable("A child of a metrics record was made here and not closed"));
-            }
-        }
-
-        void closed(MetricsChild child) {
-            open--;
-            if (sites != null) {
-                sites.remove(child);
+                trackers.add(tracker);
+                LeakDetector.watch(tracker);
+                child.tracked = true;
+            } catch (Throwable t) {
+                if (tracker != null) {
+                    tracker.cancel();
+                }
+            } finally {
+                Reference.reachabilityFence(child);
             }
         }
 
@@ -835,10 +934,8 @@ public final class MetricsRecord implements MetricsWriter {
         /** Notes which children are open, as the record is delivered without them. */
         void incomplete() {
             unclosed = open;
-            if (sites != null) {
-                unclosedSites = List.copyOf(sites.values());
-                // The children are not held on to for the sake of where they were made.
-                sites = null;
+            if (trackers != null) {
+                unclosedSites = trackers.sites();
             }
         }
 
@@ -997,9 +1094,11 @@ public final class MetricsRecord implements MetricsWriter {
     }
 
     /**
-     * Where the children that were still open when the record was delivered were made, one {@code Throwable}
-     * for each, if the JVM runs with {@code -Dsmithy.java.metrics.traceChildren=true}; otherwise empty. Tracing
-     * costs every child a stack trace, so it is for finding the place, not for production.
+     * Where children that were still open when the record was delivered were made: one {@code Throwable} for each
+     * child that was watched. By default that is a sample, so the list is mostly empty. Run the JVM with
+     * {@code -Dsmithy.java.metrics.leakSampling=all} to have every child; that costs each a stack trace, so it is
+     * for finding the place, not for production. A child that was garbage collected before the record was
+     * delivered may be missing: it is reported by itself ({@link MetricsSink#leaked}).
      */
     public List<Throwable> unclosedChildSites() {
         if (sink == null || state != DELIVERED) {

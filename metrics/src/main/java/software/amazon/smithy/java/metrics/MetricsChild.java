@@ -21,6 +21,8 @@ final class MetricsChild implements MetricsWriter {
     private final MetricsRecord target;
     /** Written once, by the record, under its monitor. */
     volatile boolean closed;
+    /** Whether the record has a tracker for this child. Written before anybody else has the child. */
+    boolean tracked;
 
     MetricsChild(MetricsRecord record, MetricsRecord target) {
         this.record = record;

@@ -7,7 +7,9 @@ package software.amazon.smithy.java.server.core;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import software.amazon.smithy.java.logging.InternalLogger;
+import software.amazon.smithy.java.metrics.MetricsLeak;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
 
@@ -29,7 +31,7 @@ final class MetricsSinks implements MetricsSink {
         /**
          * @param unclosed how many children of the record were open
          * @param others how many more such records there have been since the last warning
-         * @param site where one of the children was made, or null if that is not being traced
+         * @param site where one of the children was made, or null if none of them was watched
          */
         void warn(int unclosed, long others, Throwable site);
     }
@@ -38,12 +40,16 @@ final class MetricsSinks implements MetricsSink {
             "A request's metrics were delivered with {} child writer(s) still open, and so were those of {} other "
                     + "request(s) since the last warning: a writer from MetricsWriter.newChild() was not closed "
                     + "within the grace period after the request ended. Use newUnitOfWork() for work that goes on "
-                    + "after the request. Run with -Dsmithy.java.metrics.traceChildren=true to see where the "
-                    + "child was made.",
+                    + "after the request. Run with -Dsmithy.java.metrics.leakSampling=all to see where every "
+                    + "such child was made.",
             unclosed,
             others,
             site);
     static volatile Warning warning = LOGGING;
+
+    /** Where it is said that a child or a record was dropped without a close. Replaced in tests. */
+    static final Consumer<MetricsLeak> LOGGING_LEAKS = leak -> LOGGER.warn("{}", leak, leak.site());
+    static volatile Consumer<MetricsLeak> leakWarning = LOGGING_LEAKS;
 
     private final MetricsSink[] sinks;
     /** When the last warning about an incomplete record was given, and how many have been passed over since. */
@@ -71,6 +77,23 @@ final class MetricsSinks implements MetricsSink {
                 LOGGER.warn("{} failed", sink.getClass().getName(), t);
             }
         }
+    }
+
+    /** Asks every sink, and says it in the server's log if none of them has reported it. */
+    @Override
+    public boolean leaked(MetricsLeak leak) {
+        boolean told = false;
+        for (var sink : sinks) {
+            try {
+                told |= sink.leaked(leak);
+            } catch (Throwable t) {
+                LOGGER.warn("{} failed", sink.getClass().getName(), t);
+            }
+        }
+        if (!told) {
+            leakWarning.accept(leak);
+        }
+        return true;
     }
 
     /**

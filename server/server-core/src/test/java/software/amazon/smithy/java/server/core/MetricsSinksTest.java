@@ -13,6 +13,7 @@ import java.util.List;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.metrics.MetricsLayout;
+import software.amazon.smithy.java.metrics.MetricsLeak;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
 
@@ -23,6 +24,7 @@ class MetricsSinksTest {
     @AfterEach
     void restore() {
         MetricsSinks.warning = MetricsSinks.LOGGING;
+        MetricsSinks.leakWarning = MetricsSinks.LOGGING_LEAKS;
     }
 
     /** A record that is delivered at once with {@code open} children still open. */
@@ -51,8 +53,8 @@ class MetricsSinksTest {
 
     @Test
     void oneWarningStandsForTheIncompleteRecordsOfAWhile() {
-        MetricsSinks.warning = (unclosed, others, site) -> warnings
-                .add(unclosed + " open, " + others + " others, site " + (site == null ? "unknown" : "known"));
+        // Whether the site is known depends on whether the child was among those watched.
+        MetricsSinks.warning = (unclosed, others, site) -> warnings.add(unclosed + " open, " + others + " others");
         var delivered = new ArrayList<MetricsRecord>();
         MetricsSink sinks = MetricsSinks.of(List.of(delivered::add));
 
@@ -64,7 +66,7 @@ class MetricsSinksTest {
         deliverIncomplete(sinks, 2);
         deliverIncomplete(sinks, 1);
         deliverIncomplete(sinks, 3);
-        assertThat(warnings).containsExactly("2 open, 0 others, site unknown");
+        assertThat(warnings).containsExactly("2 open, 0 others");
         assertThat(delivered).hasSize(4);
         assertThat(delivered.subList(1, 4)).allSatisfy(record -> assertThat(record.isComplete()).isFalse());
     }
@@ -77,5 +79,45 @@ class MetricsSinksTest {
         var delivered = new ArrayList<MetricsRecord>();
         deliverIncomplete(MetricsSinks.of(List.of(delivered::add)), 1);
         assertThat(delivered).hasSize(1);
+    }
+
+    /** A sink that is told of leaks and answers with {@code reported}. */
+    private static MetricsSink told(List<MetricsLeak> leaks, boolean reported) {
+        return new MetricsSink() {
+            @Override
+            public void accept(MetricsRecord record) {}
+
+            @Override
+            public boolean leaked(MetricsLeak leak) {
+                leaks.add(leak);
+                return reported;
+            }
+        };
+    }
+
+    @Test
+    void theServerLogsALeakThatNoSinkReports() {
+        var logged = new ArrayList<MetricsLeak>();
+        MetricsSinks.leakWarning = logged::add;
+        var leak = new MetricsLeak(true, new Throwable("made here"), 1, 1);
+        var seen = new ArrayList<MetricsLeak>();
+        MetricsSink failing = new MetricsSink() {
+            @Override
+            public void accept(MetricsRecord record) {}
+
+            @Override
+            public boolean leaked(MetricsLeak leak) {
+                throw new IllegalStateException("sink");
+            }
+        };
+
+        assertThat(MetricsSinks.of(List.of(record -> {}, failing, told(seen, false))).leaked(leak)).isTrue();
+        assertThat(seen).containsExactly(leak);
+        assertThat(logged).containsExactly(leak);
+
+        // One that reports it is enough, and the others are still told.
+        assertThat(MetricsSinks.of(List.of(told(seen, true), told(seen, false))).leaked(leak)).isTrue();
+        assertThat(seen).hasSize(3);
+        assertThat(logged).hasSize(1);
     }
 }

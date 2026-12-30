@@ -27,4 +27,21 @@ package software.amazon.smithy.java.metrics;
 @FunctionalInterface
 public interface MetricsSink {
     void accept(MetricsRecord record);
+
+    /**
+     * Told when a child of one of this sink's records, or such a record itself, was garbage collected without
+     * having been closed. The default does nothing and returns false, and the library then logs a warning with
+     * the JDK's {@link System.Logger}, under {@code software.amazon.smithy.java.metrics}. Override it to report
+     * leaks elsewhere.
+     *
+     * <p>It is called once an hour at most for each place in the code that leaks, on a virtual thread. A record
+     * opened by a {@link MetricsLayout} is not watched itself; its children are. A leak is reported by the
+     * library if this throws, or if the sink itself has been garbage collected, as one made for a single record
+     * may be. If many calls have not returned, further leaks are only counted ({@link MetricsLeak#found()}).
+     *
+     * @return true if the leak has been reported; false to have it logged
+     */
+    default boolean leaked(MetricsLeak leak) {
+        return false;
+    }
 }
