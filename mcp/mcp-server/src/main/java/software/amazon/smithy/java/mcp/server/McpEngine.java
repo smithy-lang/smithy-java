@@ -134,7 +134,8 @@ public final class McpEngine implements AutoCloseable {
         } catch (RuntimeException e) {
             return errorOutcome(call, e);
         }
-        return execute(call, new McpRequestContext(version, transportContext, Context.create()));
+        var attributes = Context.create().put(McpSession.KEY, session);
+        return execute(call, new McpRequestContext(version, transportContext, attributes));
     }
 
     JsonRpcRequest encode(McpCall call) {

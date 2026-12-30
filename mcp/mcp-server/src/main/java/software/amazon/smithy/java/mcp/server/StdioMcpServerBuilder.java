@@ -7,6 +7,7 @@ package software.amazon.smithy.java.mcp.server;
 
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -35,6 +36,7 @@ public final class StdioMcpServerBuilder {
     private boolean discoverProtocols = true;
     private ProtocolVersion[] protocolVersions;
     private McpCachePolicy cachePolicy = McpCachePolicy.DEFAULT;
+    Duration serverRequestTimeout;
 
     StdioMcpServerBuilder() {}
 
@@ -129,6 +131,18 @@ public final class StdioMcpServerBuilder {
 
     public StdioMcpServerBuilder cachePolicy(McpCachePolicy cachePolicy) {
         this.cachePolicy = Objects.requireNonNull(cachePolicy, "cachePolicy");
+        return this;
+    }
+
+    /**
+     * Per-request timeout when forwarding an id-bearing request from a remote MCP server (e.g.
+     * {@code elicitation/create}) out to the outer client: a request the outer client never answers
+     * fails closed with a JSON-RPC error after this duration instead of blocking forever. Defaults
+     * to 5 minutes, symmetric with {@link HttpMcpClient.Builder#timeout} and
+     * {@link StdioMcpClient.Builder#timeout}.
+     */
+    public StdioMcpServerBuilder serverRequestTimeout(Duration serverRequestTimeout) {
+        this.serverRequestTimeout = Objects.requireNonNull(serverRequestTimeout, "serverRequestTimeout");
         return this;
     }
 

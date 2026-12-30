@@ -178,6 +178,11 @@ public final class HttpMcpClient extends McpRemoteClient {
     }
 
     @Override
+    protected boolean supportsServerRequests() {
+        return true;
+    }
+
+    @Override
     protected void onToolsPage(List<ToolInfo> tools) {
         toolHeaderParameters.updateAndGet(current -> {
             var updatedMappings = new HashMap<>(current);
@@ -287,7 +292,8 @@ public final class HttpMcpClient extends McpRemoteClient {
             // Check if response is SSE
             String contentType = response.body().contentType();
             if (contentType != null && contentType.startsWith("text/event-stream")) {
-                return parseSseResponse(response, request);
+                // Keep the response on the session that opened this SSE stream.
+                return parseSseResponse(response, request, currentSessionId, protocol);
             }
 
             var responseBody = readAtMost(response, maxResponseBodyBytes);
@@ -440,7 +446,12 @@ public final class HttpMcpClient extends McpRemoteClient {
         }
     }
 
-    private JsonRpcResponse parseSseResponse(HttpResponse response, JsonRpcRequest request) {
+    private JsonRpcResponse parseSseResponse(
+            HttpResponse response,
+            JsonRpcRequest request,
+            String sseSessionId,
+            McpProtocol sseProtocol
+    ) {
         try (var input = response.body().asInputStream();
                 var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
             var data = new StringBuilder();
@@ -448,7 +459,7 @@ public final class HttpMcpClient extends McpRemoteClient {
             String line;
             while ((line = readSseLine(reader, lineBuffer, maxResponseBodyBytes)) != null) {
                 if (line.isEmpty()) {
-                    var result = processSseEvent(data, request.getId());
+                    var result = processSseEvent(data, request.getId(), sseSessionId, sseProtocol);
                     if (result != null) {
                         return result;
                     }
@@ -464,7 +475,7 @@ public final class HttpMcpClient extends McpRemoteClient {
                     data.append(value).append('\n');
                 }
             }
-            var result = processSseEvent(data, request.getId());
+            var result = processSseEvent(data, request.getId(), sseSessionId, sseProtocol);
             if (result != null) {
                 return result;
             }
@@ -523,7 +534,12 @@ public final class HttpMcpClient extends McpRemoteClient {
         }
     }
 
-    private JsonRpcResponse processSseEvent(StringBuilder data, Document expectedId) {
+    private JsonRpcResponse processSseEvent(
+            StringBuilder data,
+            Document expectedId,
+            String sseSessionId,
+            McpProtocol sseProtocol
+    ) {
         if (data.isEmpty()) {
             return null;
         }
@@ -539,7 +555,29 @@ public final class HttpMcpClient extends McpRemoteClient {
             if (isNotification(document)) {
                 var notification = document.asShape(JsonRpcRequest.builder());
                 LOG.debug("Received notification from SSE stream: method={}", notification.getMethod());
-                notify(notification);
+                if (isCatalogWideInvalidation(notification.getMethod())) {
+                    notify(notification);
+                } else {
+                    notifyExchangeScoped(notification);
+                }
+                return null;
+            }
+            if (isServerRequest(document)) {
+                var serverRequest = document.asShape(JsonRpcRequest.builder());
+                LOG.debug("Received server request from SSE stream: method={}", serverRequest.getMethod());
+                var serverResponse = forwardServerRequest(serverRequest);
+                if (!postServerResponse(serverResponse, sseSessionId, sseProtocol)) {
+                    // Without the POST, the remote may wait forever instead of completing this exchange.
+                    return JsonRpcResponse.builder()
+                            .jsonrpc("2.0")
+                            .id(expectedId)
+                            .error(JsonRpcErrorResponse.builder()
+                                    .code(-32001)
+                                    .message("Failed to post the server-request response back to the "
+                                            + "remote MCP server")
+                                    .build())
+                            .build();
+                }
                 return null;
             }
             var response = document.asShape(JsonRpcResponse.builder());
@@ -554,6 +592,68 @@ public final class HttpMcpClient extends McpRemoteClient {
                     : jsonData;
             LOG.warn("Failed to parse SSE message: {}", logged, e);
             return null;
+        }
+    }
+
+    private static boolean isCatalogWideInvalidation(String method) {
+        return McpMethod.Standard.NOTIFICATIONS_TOOLS_LIST_CHANGED.wireName().equals(method)
+                || McpMethod.Standard.NOTIFICATIONS_PROMPTS_LIST_CHANGED.wireName().equals(method);
+    }
+
+    private static boolean isServerRequest(Document doc) {
+        try {
+            return (doc.isType(ShapeType.STRUCTURE) || doc.isType(ShapeType.MAP)) && doc.getMember("method") != null;
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to determine whether an MCP SSE document is a server request", e);
+            return false;
+        }
+    }
+
+    /** Returns whether the remote accepted the response on the original SSE session. */
+    private boolean postServerResponse(
+            JsonRpcResponse response,
+            String sessionIdForThisExchange,
+            McpProtocol protocolForThisExchange
+    ) {
+        try {
+            byte[] body = ByteBufferUtils.getBytes(McpJson.CODEC.serialize(response));
+
+            var requestBuilder = HttpRequest.create()
+                    .setUri(endpoint)
+                    .setMethod("POST")
+                    .addHeader(HeaderName.CONTENT_TYPE, "application/json")
+                    .addHeader(HeaderName.ACCEPT, "application/json, text/event-stream")
+                    .addHeader(McpHttpBinding.PROTOCOL_VERSION, protocolForThisExchange.id().identifier());
+
+            if (sessionIdForThisExchange != null) {
+                requestBuilder.addHeader(McpHttpBinding.SESSION_ID, sessionIdForThisExchange);
+            }
+
+            HttpRequest httpRequest = requestBuilder
+                    .setBody(DataStream.ofBytes(body, "application/json"))
+                    .toUnmodifiable();
+
+            Context context = Context.create();
+            context.put(HttpContext.HTTP_REQUEST_TIMEOUT, timeout);
+
+            if (authScheme != null) {
+                httpRequest = signWithAuthScheme(httpRequest);
+            } else if (signer != null) {
+                httpRequest = signer.sign(httpRequest, null, context).signedRequest();
+            }
+
+            var httpResponse = transport.send(context, httpRequest);
+            discardBody(httpResponse);
+            if (httpResponse.statusCode() < 200 || httpResponse.statusCode() >= 300) {
+                LOG.warn("Posting a server-request response to {} failed with HTTP {}",
+                        endpoint,
+                        httpResponse.statusCode());
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            LOG.error("Failed to post a server-request response to the remote MCP server", e);
+            return false;
         }
     }
 

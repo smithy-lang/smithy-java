@@ -14,6 +14,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.core.serde.document.Document;
@@ -165,6 +168,152 @@ class McpRemoteClientTest {
         assertEquals(
                 KnownProtocolVersion.V2025_11_25,
                 client.usingProtocol(requested, client::currentProtocolVersion));
+    }
+
+    @Test
+    void forwardServerRequestUsesTheRoutingBoundForTheCurrentCall() {
+        var client = new FakeClient(List.of());
+        var captured = new ArrayList<JsonRpcRequest>();
+        var handlerResponse = success(Document.of("elicited"));
+        var routing = new McpRemoteClient.ServerRequestRouting(
+                request -> {
+                    captured.add(request);
+                    return handlerResponse;
+                },
+                Document.of(Map.of("elicitation", Document.of(Map.of()))),
+                null);
+
+        var serverRequest = JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(Document.of(7))
+                .method("elicitation/create")
+                .build();
+
+        var response = client.withServerRequestRouting(routing, () -> client.forwardServerRequest(serverRequest));
+
+        assertEquals(List.of(serverRequest), captured);
+        assertEquals(handlerResponse, response);
+    }
+
+    @Test
+    void forwardServerRequestFailsClosedWithoutRoutingBound() {
+        var client = new FakeClient(List.of());
+        var serverRequest = JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(Document.of(7))
+                .method("elicitation/create")
+                .build();
+
+        var response = client.forwardServerRequest(serverRequest);
+
+        assertEquals(Document.of(7), response.getId());
+        assertFalse(client.requests.contains(serverRequest), "Must not forward to the remote server");
+        assertTrue(response.getError().getMessage().contains("No outer MCP transport"));
+    }
+
+    @Test
+    void forwardServerRequestFailsClosedWhenRoutingDidNotAdvertiseTheCapability() {
+        var client = new FakeClient(List.of());
+        var senderCalls = new ArrayList<JsonRpcRequest>();
+        var routing = new McpRemoteClient.ServerRequestRouting(
+                request -> {
+                    senderCalls.add(request);
+                    return success(Document.of(Map.of()));
+                },
+                Document.of(Map.of()),
+                null);
+
+        var serverRequest = JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(Document.of(7))
+                .method("elicitation/create")
+                .build();
+
+        var response = client.withServerRequestRouting(routing, () -> client.forwardServerRequest(serverRequest));
+
+        assertTrue(senderCalls.isEmpty(), "Must not invoke the sender without the capability");
+        assertEquals(Document.of(7), response.getId());
+        assertTrue(response.getError().getMessage().contains("elicitation"));
+    }
+
+    @Test
+    void forwardServerRequestRequiresAnId() {
+        var client = new FakeClient(List.of());
+        var notification = JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .method("notifications/cancelled")
+                .build();
+
+        assertThrows(NullPointerException.class, () -> client.forwardServerRequest(notification));
+    }
+
+    @Test
+    void concurrentRoutingsOnTheSameClientDoNotCrossTalk() throws Exception {
+        var client = new FakeClient(List.of());
+        var sessionACalls = new ArrayList<JsonRpcRequest>();
+        var sessionBCalls = new ArrayList<JsonRpcRequest>();
+        var routingA = new McpRemoteClient.ServerRequestRouting(
+                request -> {
+                    sessionACalls.add(request);
+                    return success(Document.of("A-answer"));
+                },
+                Document.of(Map.of("elicitation", Document.of(Map.of()))),
+                null);
+        var routingB = new McpRemoteClient.ServerRequestRouting(
+                request -> {
+                    sessionBCalls.add(request);
+                    return success(Document.of("B-answer"));
+                },
+                Document.of(Map.of("elicitation", Document.of(Map.of()))),
+                null);
+
+        var requestA = JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(Document.of("from-A"))
+                .method("elicitation/create")
+                .build();
+        var requestB = JsonRpcRequest.builder()
+                .jsonrpc("2.0")
+                .id(Document.of("from-B"))
+                .method("elicitation/create")
+                .build();
+        var startA = new CountDownLatch(1);
+        var startB = new CountDownLatch(1);
+        var readyA = new CountDownLatch(1);
+        var readyB = new CountDownLatch(1);
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var futureA = executor.submit(() -> client.withServerRequestRouting(routingA, () -> {
+                readyA.countDown();
+                await(startA);
+                return client.forwardServerRequest(requestA);
+            }));
+            var futureB = executor.submit(() -> client.withServerRequestRouting(routingB, () -> {
+                readyB.countDown();
+                await(startB);
+                return client.forwardServerRequest(requestB);
+            }));
+
+            assertTrue(readyA.await(2, TimeUnit.SECONDS));
+            assertTrue(readyB.await(2, TimeUnit.SECONDS));
+            startB.countDown();
+            startA.countDown();
+
+            assertEquals("A-answer", futureA.get(2, TimeUnit.SECONDS).getResult().asString());
+            assertEquals("B-answer", futureB.get(2, TimeUnit.SECONDS).getResult().asString());
+        }
+
+        assertEquals(List.of(requestA), sessionACalls);
+        assertEquals(List.of(requestB), sessionBCalls);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            latch.await(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
     }
 
     @Test

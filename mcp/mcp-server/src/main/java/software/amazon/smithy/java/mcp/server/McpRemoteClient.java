@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import software.amazon.smithy.java.core.schema.SerializableStruct;
 import software.amazon.smithy.java.core.schema.ShapeBuilder;
@@ -52,6 +53,20 @@ public abstract class McpRemoteClient implements AutoCloseable {
     private final AtomicLong initializationGeneration = new AtomicLong();
     private final AtomicReference<CompletableFuture<Void>> sessionRecovery = new AtomicReference<>();
     private final ThreadLocal<McpProtocol> requestProtocol = new ThreadLocal<>();
+    private final ThreadLocal<ServerRequestRouting> serverRequestRouting =
+            ThreadLocal.withInitial(() -> ServerRequestRouting.NONE);
+
+    /** Request-scoped route back to the outer client that initiated the remote exchange. */
+    record ServerRequestRouting(
+            Function<JsonRpcRequest, JsonRpcResponse> sender,
+            Document capabilities,
+            Consumer<JsonRpcRequest> notificationWriter) {
+        static final ServerRequestRouting NONE = new ServerRequestRouting(null, Document.of(Map.of()), null);
+
+        ServerRequestRouting {
+            capabilities = capabilities == null ? Document.of(Map.of()) : capabilities;
+        }
+    }
 
     public McpPage<ToolInfo> listTools() {
         return listTools(null, new PageTraversal(), McpMetadata.forProtocol(protocol()));
@@ -437,6 +452,69 @@ public abstract class McpRemoteClient implements AutoCloseable {
         var consumer = responseNotificationConsumer.get();
         if (consumer != null) {
             consumer.accept(response);
+        }
+    }
+
+    /** Binds one outer session's route for the duration of a forwarded call. */
+    final <T> T withServerRequestRouting(ServerRequestRouting routing, Supplier<T> operation) {
+        var previous = serverRequestRouting.get();
+        serverRequestRouting.set(routing == null ? ServerRequestRouting.NONE : routing);
+        try {
+            return operation.get();
+        } finally {
+            serverRequestRouting.set(previous);
+        }
+    }
+
+    /** Returns whether this remote transport can relay server-initiated requests. */
+    protected boolean supportsServerRequests() {
+        return false;
+    }
+
+    /**
+     * Forwards an id-bearing server request through the route bound to this call.
+     *
+     * @param request server-initiated request with a non-null {@code id}.
+     */
+    protected final JsonRpcResponse forwardServerRequest(JsonRpcRequest request) {
+        Objects.requireNonNull(request.getId(), "request id");
+        var routing = serverRequestRouting.get();
+        if (routing.sender() == null) {
+            return serverRequestError(request.getId(),
+                    "No outer MCP transport is attached to forward server requests");
+        }
+        var capability = requiredCapability(request.getMethod());
+        if (capability != null && !hasCapability(routing.capabilities(), capability)) {
+            return serverRequestError(request.getId(),
+                    "The outer MCP client did not advertise the " + capability + " capability");
+        }
+        return routing.sender().apply(request);
+    }
+
+    private static String requiredCapability(String method) {
+        if (method == null) {
+            return null;
+        }
+        var slash = method.indexOf('/');
+        return slash <= 0 ? null : method.substring(0, slash);
+    }
+
+    private static boolean hasCapability(Document capabilities, String capability) {
+        return McpHttpBinding.isObject(capabilities) && capabilities.getMember(capability) != null;
+    }
+
+    private static JsonRpcResponse serverRequestError(Document id, String message) {
+        return JsonRpcResponse.builder()
+                .jsonrpc("2.0")
+                .id(id)
+                .error(JsonRpcErrorResponse.builder().code(-32601).message(message).build())
+                .build();
+    }
+
+    protected final void notifyExchangeScoped(JsonRpcRequest notification) {
+        var writer = serverRequestRouting.get().notificationWriter();
+        if (writer != null) {
+            writer.accept(notification);
         }
     }
 

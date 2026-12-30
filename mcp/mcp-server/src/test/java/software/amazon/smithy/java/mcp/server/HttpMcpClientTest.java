@@ -7,6 +7,7 @@ package software.amazon.smithy.java.mcp.server;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
@@ -16,6 +17,7 @@ import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,11 +38,17 @@ import software.amazon.smithy.java.auth.api.Signer;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.auth.api.identity.IdentityResolver;
 import software.amazon.smithy.java.auth.api.identity.IdentityResult;
+import software.amazon.smithy.java.client.core.ClientTransport;
+import software.amazon.smithy.java.client.core.MessageExchange;
 import software.amazon.smithy.java.client.core.auth.scheme.AuthScheme;
+import software.amazon.smithy.java.client.core.error.TransportException;
+import software.amazon.smithy.java.client.http.JavaHttpClientTransport;
 import software.amazon.smithy.java.context.Context;
 import software.amazon.smithy.java.core.serde.document.Document;
 import software.amazon.smithy.java.http.api.HttpRequest;
+import software.amazon.smithy.java.http.api.HttpResponse;
 import software.amazon.smithy.java.json.JsonCodec;
+import software.amazon.smithy.java.mcp.model.JsonRpcErrorResponse;
 import software.amazon.smithy.java.mcp.model.JsonRpcRequest;
 import software.amazon.smithy.java.mcp.model.JsonRpcResponse;
 import software.amazon.smithy.java.mcp.model.ListToolsResult;
@@ -762,41 +771,27 @@ class HttpMcpClientTest {
 
     @Test
     void testSseStreamingWithNotifications() throws IOException {
-        // Track notifications
         final JsonRpcRequest[] capturedNotification = {null};
 
-        // Set up SSE handler
         mockServer.removeContext("/mcp");
         mockServer.createContext("/mcp", new SseStreamingWithNotificationsHandler());
 
-        // Initialize proxy with notification consumer
-        JsonRpcRequest initRequest = JsonRpcRequest.builder()
-                .method("initialize")
-                .id(Document.of(0))
-                .jsonrpc("2.0")
-                .build();
-
-        proxy.initialize(
-                notification -> {}, // Old-style consumer (not used)
-                notification -> capturedNotification[0] = notification, // Request notification consumer
-                initRequest,
-                BuiltInProtocols.protocol(ProtocolVersion.defaultVersion()));
-
-        JsonRpcRequest request = JsonRpcRequest.builder()
+        var routing = new McpRemoteClient.ServerRequestRouting(
+                null,
+                Document.of(Map.of()),
+                notification -> capturedNotification[0] = notification);
+        var request = JsonRpcRequest.builder()
                 .method("test/streaming")
                 .id(Document.of(1))
                 .jsonrpc("2.0")
                 .build();
 
-        JsonRpcResponse response = proxy.exchange(request);
+        var response = proxy.withServerRequestRouting(routing, () -> proxy.exchange(request));
 
-        // Verify final response
         assertNotNull(response);
         assertEquals("2.0", response.getJsonrpc());
         assertEquals(1, response.getId().asInteger());
         assertEquals("final result", response.getResult().asString());
-
-        // Verify notification was captured (notifications don't have an id field)
         assertNotNull(capturedNotification[0]);
         assertNull(capturedNotification[0].getId());
     }
@@ -811,22 +806,16 @@ class HttpMcpClientTest {
                 "/mcp",
                 new LiveSseNotificationHandler(notificationObserved, observedBeforeFinal));
 
-        var initRequest = JsonRpcRequest.builder()
-                .method(McpMethod.Standard.INITIALIZE.wireName())
-                .id(Document.of(0))
-                .jsonrpc("2.0")
-                .build();
-        proxy.initialize(
-                ignored -> {},
-                ignored -> notificationObserved.countDown(),
-                initRequest,
-                BuiltInProtocols.protocol(ProtocolVersion.defaultVersion()));
-
-        var response = proxy.exchange(JsonRpcRequest.builder()
-                .method("test/streaming")
-                .id(Document.of(1))
-                .jsonrpc("2.0")
-                .build());
+        var routing = new McpRemoteClient.ServerRequestRouting(
+                null,
+                Document.of(Map.of()),
+                ignored -> notificationObserved.countDown());
+        var response = proxy.withServerRequestRouting(routing,
+                () -> proxy.exchange(JsonRpcRequest.builder()
+                        .method("test/streaming")
+                        .id(Document.of(1))
+                        .jsonrpc("2.0")
+                        .build()));
 
         assertEquals("final result", response.getResult().asString());
         assertTrue(observedBeforeFinal.get());
@@ -900,6 +889,376 @@ class HttpMcpClientTest {
         Document content = result.asStringMap().get("content");
         assertNotNull(content);
         assertTrue(content.asString().contains("method"));
+    }
+
+    private static McpRemoteClient.ServerRequestRouting elicitationRouting(
+            Function<JsonRpcRequest, JsonRpcResponse> sender
+    ) {
+        return new McpRemoteClient.ServerRequestRouting(
+                sender,
+                Document.of(Map.of("elicitation", Document.of(Map.of()))),
+                null);
+    }
+
+    @Test
+    void testElicitationCompleteNotificationIsRoutedToTheBoundSessionNotBroadcast() {
+        var handler = new ServerInitiatedRequestHandler("elicitation/create", true);
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", handler);
+
+        var exchangeScoped = new ArrayList<JsonRpcRequest>();
+        var routing = new McpRemoteClient.ServerRequestRouting(
+                serverRequest -> JsonRpcResponse.builder()
+                        .jsonrpc("2.0")
+                        .id(serverRequest.getId())
+                        .result(Document.of(Map.of("action", Document.of("accept"))))
+                        .build(),
+                Document.of(Map.of("elicitation", Document.of(Map.of()))),
+                exchangeScoped::add);
+
+        var broadcast = new ArrayList<JsonRpcRequest>();
+        proxy.initialize(
+                ignored -> {},
+                broadcast::add,
+                JsonRpcRequest.builder().method("initialize").id(Document.of(0)).jsonrpc("2.0").build(),
+                BuiltInProtocols.protocol(ProtocolVersion.defaultVersion()));
+
+        var response = proxy.withServerRequestRouting(routing,
+                () -> proxy.exchange(JsonRpcRequest.builder()
+                        .method("tools/call")
+                        .id(Document.of(1))
+                        .jsonrpc("2.0")
+                        .build()));
+
+        assertEquals("final result", response.getResult().asString());
+        assertEquals(1, exchangeScoped.size());
+        assertEquals("notifications/elicitation/complete", exchangeScoped.get(0).getMethod());
+        assertTrue(broadcast.isEmpty(), "Must not reach the catalog-wide broadcast consumer");
+    }
+
+    @Test
+    void testServerInitiatedRequestInSseStreamIsForwardedAndItsResponseIsPostedBack() {
+        var handler = new ServerInitiatedRequestHandler("elicitation/create");
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", handler);
+
+        var routing = elicitationRouting(serverRequest -> JsonRpcResponse.builder()
+                .jsonrpc("2.0")
+                .id(serverRequest.getId())
+                .result(Document.of(Map.of("action", Document.of("accept"))))
+                .build());
+
+        var response = proxy.withServerRequestRouting(routing,
+                () -> proxy.exchange(JsonRpcRequest.builder()
+                        .method("tools/call")
+                        .id(Document.of(1))
+                        .jsonrpc("2.0")
+                        .build()));
+
+        assertEquals("final result", response.getResult().asString());
+        assertEquals(1, handler.responsePosts.size());
+        var posted = handler.responsePosts.get(0);
+        assertEquals(Document.of(999), posted.getId());
+        assertEquals("accept", posted.getResult().getMember("action").asString());
+    }
+
+    @Test
+    void testServerInitiatedRequestDeclineIsPostedBackAndExchangeContinues() {
+        var handler = new ServerInitiatedRequestHandler("elicitation/create");
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", handler);
+
+        var routing = elicitationRouting(serverRequest -> JsonRpcResponse.builder()
+                .jsonrpc("2.0")
+                .id(serverRequest.getId())
+                .error(JsonRpcErrorResponse.builder()
+                        .code(-32000)
+                        .message("User declined")
+                        .build())
+                .build());
+
+        var response = proxy.withServerRequestRouting(routing,
+                () -> proxy.exchange(JsonRpcRequest.builder()
+                        .method("tools/call")
+                        .id(Document.of(1))
+                        .jsonrpc("2.0")
+                        .build()));
+
+        assertEquals("final result", response.getResult().asString());
+        assertEquals(1, handler.responsePosts.size());
+        assertEquals("User declined", handler.responsePosts.get(0).getError().getMessage());
+    }
+
+    @Test
+    void testServerInitiatedRequestFailsClosedWithoutAHandler() {
+        var handler = new ServerInitiatedRequestHandler("elicitation/create");
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", handler);
+
+        var response = proxy.exchange(JsonRpcRequest.builder()
+                .method("tools/call")
+                .id(Document.of(1))
+                .jsonrpc("2.0")
+                .build());
+
+        assertEquals("final result", response.getResult().asString());
+        assertEquals(1, handler.responsePosts.size());
+        assertEquals(-32601, handler.responsePosts.get(0).getError().getCode());
+    }
+
+    @Test
+    void testServerInitiatedResponsePostUsesTheSameAuthScheme() {
+        var handler = new ServerInitiatedRequestHandler("elicitation/create");
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", handler);
+
+        var signedProxy = HttpMcpClient.builder()
+                .endpoint(serverUrl)
+                .signer((request, identity, context) -> {
+                    var modifiable = request.toModifiable();
+                    var headers = modifiable.headers().toModifiable();
+                    headers.setHeader("Authorization", "Bearer server-request-token");
+                    modifiable.setHeaders(headers);
+                    return new SignResult<>(modifiable);
+                })
+                .build();
+        try {
+            var routing = elicitationRouting(serverRequest -> JsonRpcResponse.builder()
+                    .jsonrpc("2.0")
+                    .id(serverRequest.getId())
+                    .result(Document.of(Map.of()))
+                    .build());
+
+            var response = signedProxy.withServerRequestRouting(
+                    routing,
+                    () -> signedProxy.exchange(JsonRpcRequest.builder()
+                            .method("tools/call")
+                            .id(Document.of(1))
+                            .jsonrpc("2.0")
+                            .build()));
+
+            assertEquals("final result", response.getResult().asString());
+            assertEquals(1, handler.responsePostHeaders.size());
+            assertEquals(
+                    "Bearer server-request-token",
+                    handler.responsePostHeaders.get(0).getFirst("Authorization"));
+        } finally {
+            signedProxy.close();
+        }
+    }
+
+    @Test
+    void testServerInitiatedResponsePostHttp500FailsTheExchangePromptly() {
+        var handler = new ServerInitiatedRequestHandler("elicitation/create", 500);
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", handler);
+
+        var routing = elicitationRouting(serverRequest -> JsonRpcResponse.builder()
+                .jsonrpc("2.0")
+                .id(serverRequest.getId())
+                .result(Document.of(Map.of()))
+                .build());
+
+        var response = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                () -> proxy.withServerRequestRouting(routing,
+                        () -> proxy.exchange(JsonRpcRequest.builder()
+                                .method("tools/call")
+                                .id(Document.of(1))
+                                .jsonrpc("2.0")
+                                .build())));
+
+        assertEquals(Document.of(1), response.getId());
+        assertNotNull(response.getError());
+        assertEquals(1, handler.responsePosts.size());
+    }
+
+    @Test
+    void testServerInitiatedResponsePostUsesThePinnedSessionEvenIfConcurrentRecoveryChangesIt() throws Exception {
+        var handler = new SessionPinningHandler();
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", handler);
+
+        // Establish session-1 so the concurrent ping can trigger real recovery.
+        proxy.initialize(
+                ignored -> {},
+                ignored -> {},
+                JsonRpcRequest.builder()
+                        .method(McpMethod.Standard.INITIALIZE.wireName())
+                        .id(Document.of(0))
+                        .jsonrpc("2.0")
+                        .build(),
+                BuiltInProtocols.protocol(ProtocolVersion.defaultVersion()));
+
+        var recoveryDone = new CountDownLatch(1);
+        var routing = elicitationRouting(serverRequest -> {
+            try {
+                assertTrue(recoveryDone.await(5, TimeUnit.SECONDS), "Recovery did not complete in time");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return JsonRpcResponse.builder()
+                    .jsonrpc("2.0")
+                    .id(serverRequest.getId())
+                    .result(Document.of(Map.of()))
+                    .build();
+        });
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var sseFuture = executor.submit(() -> proxy.withServerRequestRouting(
+                    routing,
+                    () -> proxy.exchange(JsonRpcRequest.builder()
+                            .method("tools/call")
+                            .id(Document.of(1))
+                            .jsonrpc("2.0")
+                            .build())));
+
+            // Recover to session-2 while the SSE exchange remains pinned to session-1.
+            var pingResponse = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> proxy.exchange(JsonRpcRequest.builder()
+                            .method(McpMethod.Standard.PING.wireName())
+                            .id(Document.of(2))
+                            .jsonrpc("2.0")
+                            .build()));
+            assertNull(pingResponse.getError());
+
+            recoveryDone.countDown();
+            var sseResponse = sseFuture.get(5, TimeUnit.SECONDS);
+            assertEquals("final result", sseResponse.getResult().asString());
+        }
+
+        assertEquals("session-1", handler.responsePostSessionId.get());
+    }
+
+    private static class SessionPinningHandler implements HttpHandler {
+        private final AtomicInteger initializeCount = new AtomicInteger();
+        final AtomicReference<String> responsePostSessionId = new AtomicReference<>();
+
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            var bodyBytes = exchange.getRequestBody().readAllBytes();
+            var document = JSON_CODEC.createDeserializer(bodyBytes).readDocument();
+            var sessionHeader = exchange.getRequestHeaders().getFirst("Mcp-Session-Id");
+
+            if (document.getMember("method") == null) {
+                responsePostSessionId.set(sessionHeader);
+                exchange.sendResponseHeaders(202, -1);
+                exchange.close();
+                return;
+            }
+
+            var request = JsonRpcRequest.builder().deserialize(JSON_CODEC.createDeserializer(bodyBytes)).build();
+
+            if (McpMethod.Standard.NOTIFICATIONS_INITIALIZED.wireName().equals(request.getMethod())) {
+                exchange.sendResponseHeaders(202, -1);
+                exchange.close();
+                return;
+            }
+
+            if (McpMethod.Standard.INITIALIZE.wireName().equals(request.getMethod())) {
+                var count = initializeCount.incrementAndGet();
+                exchange.getResponseHeaders().set("Mcp-Session-Id", "session-" + count);
+                writeJson(exchange,
+                        JsonRpcResponse.builder()
+                                .jsonrpc("2.0")
+                                .id(request.getId())
+                                .result(Document.of(Map.of()))
+                                .build());
+                return;
+            }
+
+            if (McpMethod.Standard.PING.wireName().equals(request.getMethod())) {
+                if ("session-1".equals(sessionHeader)) {
+                    exchange.sendResponseHeaders(404, -1);
+                    exchange.close();
+                    return;
+                }
+                writeJson(exchange,
+                        JsonRpcResponse.builder()
+                                .jsonrpc("2.0")
+                                .id(request.getId())
+                                .result(Document.of(Map.of()))
+                                .build());
+                return;
+            }
+
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var output = exchange.getResponseBody()) {
+                output.write(
+                        "data: {\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"elicitation/create\",\"params\":{}}\n\n"
+                                .getBytes(StandardCharsets.UTF_8));
+                output.flush();
+                output.write(("data: {\"jsonrpc\":\"2.0\",\"id\":" + request.getId().asNumber()
+                        + ",\"result\":\"final result\"}\n\n").getBytes(StandardCharsets.UTF_8));
+            } finally {
+                exchange.close();
+            }
+        }
+
+        private void writeJson(HttpExchange exchange, JsonRpcResponse response) throws IOException {
+            var body = JSON_CODEC.serializeToString(response).getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
+            } finally {
+                exchange.close();
+            }
+        }
+    }
+
+    @Test
+    void testServerInitiatedResponsePostTransportExceptionFailsTheExchangePromptly() {
+        var handler = new ServerInitiatedRequestHandler("elicitation/create");
+        mockServer.removeContext("/mcp");
+        mockServer.createContext("/mcp", handler);
+
+        var failingProxy = HttpMcpClient.builder()
+                .endpoint(serverUrl)
+                .transport(new FailingSecondSendTransport())
+                .build();
+        try {
+            var routing = elicitationRouting(serverRequest -> JsonRpcResponse.builder()
+                    .jsonrpc("2.0")
+                    .id(serverRequest.getId())
+                    .result(Document.of(Map.of()))
+                    .build());
+
+            var response = assertTimeoutPreemptively(
+                    Duration.ofSeconds(5),
+                    () -> failingProxy.withServerRequestRouting(
+                            routing,
+                            () -> failingProxy.exchange(JsonRpcRequest.builder()
+                                    .method("tools/call")
+                                    .id(Document.of(1))
+                                    .jsonrpc("2.0")
+                                    .build())));
+
+            assertEquals(Document.of(1), response.getId());
+            assertNotNull(response.getError());
+        } finally {
+            failingProxy.close();
+        }
+    }
+
+    private static final class FailingSecondSendTransport implements ClientTransport<HttpRequest, HttpResponse> {
+        // The tool call opens SSE on send 1; its response POST is send 2.
+        private static final int FAILING_CALL = 2;
+        private final ClientTransport<HttpRequest, HttpResponse> delegate = new JavaHttpClientTransport();
+        private final AtomicInteger calls = new AtomicInteger();
+
+        @Override
+        public HttpResponse send(Context context, HttpRequest request) {
+            if (calls.incrementAndGet() >= FAILING_CALL) {
+                throw new TransportException("simulated transport failure");
+            }
+            return delegate.send(context, request);
+        }
+
+        @Override
+        public MessageExchange<HttpRequest, HttpResponse> messageExchange() {
+            return delegate.messageExchange();
+        }
     }
 
     @Test
@@ -1347,6 +1706,101 @@ class HttpMcpClientTest {
 
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(sseResponse.getBytes(StandardCharsets.UTF_8));
+            } finally {
+                exchange.close();
+            }
+        }
+    }
+
+    private static class ServerInitiatedRequestHandler implements HttpHandler {
+        private final String serverRequestMethod;
+        private final int responsePostStatus;
+        private final boolean sendCompletionNotification;
+        final List<JsonRpcResponse> responsePosts = new CopyOnWriteArrayList<>();
+        final List<Headers> responsePostHeaders = new CopyOnWriteArrayList<>();
+
+        ServerInitiatedRequestHandler(String serverRequestMethod) {
+            this(serverRequestMethod, 202, false);
+        }
+
+        ServerInitiatedRequestHandler(String serverRequestMethod, boolean sendCompletionNotification) {
+            this(serverRequestMethod, 202, sendCompletionNotification);
+        }
+
+        ServerInitiatedRequestHandler(String serverRequestMethod, int responsePostStatus) {
+            this(serverRequestMethod, responsePostStatus, false);
+        }
+
+        ServerInitiatedRequestHandler(
+                String serverRequestMethod,
+                int responsePostStatus,
+                boolean sendCompletionNotification
+        ) {
+            this.serverRequestMethod = serverRequestMethod;
+            this.responsePostStatus = responsePostStatus;
+            this.sendCompletionNotification = sendCompletionNotification;
+        }
+
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            var bodyBytes = exchange.getRequestBody().readAllBytes();
+            var document = JSON_CODEC.createDeserializer(bodyBytes).readDocument();
+
+            if (document.getMember("method") == null) {
+                responsePosts.add(JsonRpcResponse.builder()
+                        .deserialize(JSON_CODEC.createDeserializer(bodyBytes))
+                        .build());
+                responsePostHeaders.add(exchange.getRequestHeaders());
+                exchange.sendResponseHeaders(responsePostStatus, -1);
+                exchange.close();
+                return;
+            }
+
+            var request = JsonRpcRequest.builder()
+                    .deserialize(JSON_CODEC.createDeserializer(bodyBytes))
+                    .build();
+            if (McpMethod.Standard.NOTIFICATIONS_INITIALIZED.wireName().equals(request.getMethod())) {
+                exchange.sendResponseHeaders(202, -1);
+                exchange.close();
+                return;
+            }
+            if (McpMethod.Standard.INITIALIZE.wireName().equals(request.getMethod())) {
+                writeJsonResponse(
+                        exchange,
+                        JsonRpcResponse.builder()
+                                .jsonrpc("2.0")
+                                .id(request.getId())
+                                .result(Document.of(Map.of()))
+                                .build());
+                return;
+            }
+
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (var output = exchange.getResponseBody()) {
+                output.write(("data: {\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\""
+                        + serverRequestMethod + "\",\"params\":{}}\n\n").getBytes(StandardCharsets.UTF_8));
+                output.flush();
+
+                if (sendCompletionNotification) {
+                    output.write(("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/elicitation/complete\","
+                            + "\"params\":{\"elicitationId\":999}}\n\n").getBytes(StandardCharsets.UTF_8));
+                    output.flush();
+                }
+
+                output.write(("data: {\"jsonrpc\":\"2.0\",\"id\":" + request.getId().asNumber()
+                        + ",\"result\":\"final result\"}\n\n").getBytes(StandardCharsets.UTF_8));
+            } finally {
+                exchange.close();
+            }
+        }
+
+        private static void writeJsonResponse(HttpExchange exchange, JsonRpcResponse response) throws IOException {
+            var body = JSON_CODEC.serializeToString(response).getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
             } finally {
                 exchange.close();
             }

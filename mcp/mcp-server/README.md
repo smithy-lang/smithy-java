@@ -176,6 +176,43 @@ support stateless discovery, the engine initializes that remote independently
 using the proxy server's identity and the highest-priority compatible stateful
 protocol.
 
+## Forwarding remote server requests
+
+A remote MCP server can itself send an id-bearing request back to the client
+during an exchange (for example `elicitation/create`, asked while a tool call is
+in flight). When this engine aggregates remotes behind `StdioMcpServer`, it
+forwards such a request out to the outer client and relays the answer, scoped
+to the exact outer session whose call is in flight: a `tools/call` or
+`prompts/get` binds that one session's sender and advertised capabilities for
+the duration of the forwarded exchange, so a shared `McpEngine` serving several
+outer connections (or an engine with both a stdio and an HTTP transport bound)
+never routes one session's server request, or its answer, through another's.
+Forwarding is further gated two ways before it ever reaches that session:
+
+- Only a capability the outer session actually advertised during its own
+  `initialize` call is honored (`elicitation/create` requires `elicitation`,
+  and so on); stdio advertises what its client sent, a one-shot HTTP
+  request/response never advertises anything, since it cannot deliver an
+  unsolicited request back to that client at all.
+- Only a remote whose transport can actually relay a server-initiated request
+  is ever told the outer session's capabilities in the first place.
+  `HttpMcpClient` parses one out of its SSE stream and can; `StdioMcpClient`
+  has no such mechanism and is never advertised elicitation, sampling, or
+  roots, since the subprocess would have no way to honor a request it would
+  then send.
+
+A request for an unadvertised or unrelayable capability fails closed with a
+JSON-RPC error instead of hanging. The outer client's answer is posted back to
+the remote over the same Streamable HTTP endpoint, MCP session, protocol
+version, and signer or auth scheme captured when that exchange's SSE stream
+opened, not whatever the client's session happens to be when the answer
+arrives: a concurrent exchange that recovers or renegotiates the shared
+client's session while this one is still waiting cannot redirect its response
+POST. `StdioMcpServerBuilder.serverRequestTimeout` bounds how long a forwarded
+request waits for that answer (default 5 minutes); an outer client that never
+responds, disconnects, or shuts down fails the pending request closed instead
+of leaving the remote waiting indefinitely.
+
 ## HTTP parameter headers
 
 Annotate a Smithy input member with `smithy.ai#mcpHeader` to mirror that value in
