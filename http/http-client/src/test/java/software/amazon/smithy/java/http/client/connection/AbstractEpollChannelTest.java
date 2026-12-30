@@ -8,6 +8,7 @@ package software.amazon.smithy.java.http.client.connection;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -85,6 +86,11 @@ abstract class AbstractEpollChannelTest {
 
     /** Keep the handshake pending. Skip the test if the host cannot supply a stalled connection. */
     abstract Stalled stalledRemote() throws IOException;
+
+    /**
+     * Keep the socket open after {@code channel} closes. Run the returned action once to release the reference.
+     */
+    abstract Runnable holdOpen(EpollChannel channel) throws IOException;
 
     interface Stalled extends AutoCloseable {
         InetSocketAddress remote();
@@ -1287,6 +1293,172 @@ abstract class AbstractEpollChannelTest {
         assertArrayEquals(HELLO, read(ch, HELLO.length, 5_000));
         assertTrue(ch.readKernelWaits() > kernelWaits, "the platform read still waits in the kernel");
         peer.get(10, TimeUnit.SECONDS);
+    }
+
+    // ---------------------------------------------------------------------
+    // A socket that outlives its descriptor
+    // ---------------------------------------------------------------------
+
+    /**
+     * Leave a writable socket in the waiter's epoll set after its descriptor closes.
+     * Run the returned action once to release the reference and unblock the peer.
+     */
+    Runnable strand(EpollKernelWaiter waiter) throws Exception {
+        CountDownLatch accepted = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        serve(socket -> {
+            accepted.countDown();
+            release.await();
+            return null;
+        });
+        EpollChannel a = connect(null);
+        assertTrue(accepted.await(10, TimeUnit.SECONDS)); // Keep a later handler from accepting A.
+        Runnable copy = holdOpen(a);
+        try {
+            int fd = a.fd();
+            waiter.add(fd, EpollKernel.EPOLLOUT);
+            a.close();
+            waiter.remove(fd);
+        } catch (Throwable t) {
+            copy.run();
+            release.countDown();
+            throw t;
+        }
+        return () -> {
+            copy.run();
+            release.countDown();
+        };
+    }
+
+    @Test
+    void aWaiterDropsASocketThatItCouldNotRemove() throws Exception {
+        for (boolean pooled : new boolean[] {false, true}) {
+            EpollKernelWaiter waiter =
+                    pooled ? runtime().sharedWaiters().acquire() : EpollKernelWaiter.current(kernel());
+            assertNotNull(waiter);
+            // The kick lets the assertion fail if the pooled waiter misses its timerfd event.
+            io.netty.util.Timeout rescue = timer.newTimeout(t -> waiter.kick(), 5, TimeUnit.SECONDS);
+            CountDownLatch done = new CountDownLatch(1);
+            Runnable release = strand(waiter);
+            try {
+                serve(socket -> {
+                    done.await();
+                    return null;
+                });
+                EpollChannel b = connect(null);
+                waiter.add(b.fd(), EpollKernel.EPOLLIN);
+                try {
+                    int kind = pooled ? waiter.awaitNanos(TimeUnit.MILLISECONDS.toNanos(20)) : waiter.await(20);
+                    assertEquals(EpollKernelWaiter.TIMEOUT,
+                            kind,
+                            "a wait on a silent socket, " + (pooled ? "pooled" : "thread-local") + " waiter");
+                } finally {
+                    waiter.remove(b.fd());
+                }
+            } finally {
+                rescue.cancel();
+                done.countDown();
+                release.run();
+                if (pooled) {
+                    waiter.releaseShared();
+                }
+            }
+        }
+    }
+
+    @Test
+    void aSocketThatOutlivesItsDescriptorDoesNotCompleteAConnect() throws Exception {
+        try (Stalled stalled = stalledRemote()) {
+            Runnable release = strand(EpollKernelWaiter.current(kernel()));
+            try {
+                assertThrows(SocketTimeoutException.class,
+                        () -> EpollChannel.connect(runtime(), stalled.remote(), 300, OPTIONS, null).close());
+            } finally {
+                release.run();
+            }
+        }
+    }
+
+    @Test
+    void aSocketThatOutlivesItsDescriptorDoesNotEndWaitsOnAnotherSocket() throws Exception {
+        // Both reads must use the same thread-local waiter.
+        // Repeat the race because the reader can remove A before close releases its descriptor.
+        ExecutorService reader = Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "epoll-test-reader");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            for (int round = 0; round < 20; round++) {
+                CountDownLatch acceptedA = new CountDownLatch(1);
+                CountDownLatch sendA = new CountDownLatch(1);
+                CountDownLatch sendB = new CountDownLatch(1);
+                CountDownLatch done = new CountDownLatch(1);
+                Future<?> peerA = serve(socket -> {
+                    acceptedA.countDown();
+                    sendA.await();
+                    socket.getOutputStream().write(WORLD); // Unread bytes keep A readable.
+                    socket.getOutputStream().flush();
+                    done.await();
+                    return null;
+                });
+                EpollChannel a = connect(null);
+                Runnable copy = null;
+                Future<Integer> fromB = null;
+                try {
+                    copy = holdOpen(a);
+                    assertTrue(acceptedA.await(10, TimeUnit.SECONDS)); // Keep B's handler from accepting A.
+                    Future<?> peerB = serve(socket -> {
+                        sendB.await();
+                        socket.getOutputStream().write(WORLD, 0, 1);
+                        socket.getOutputStream().flush();
+                        done.await();
+                        return null;
+                    });
+                    EpollChannel b = connect(null);
+                    b.kernelWaitSliceMs(30_000); // A slice timeout must not add a kernel wait on B.
+                    AtomicLong waitsOnB = new AtomicLong(-1);
+                    long waitsOnA = a.readKernelWaits();
+                    fromB = reader.submit(() -> {
+                        read1(a, 0);
+                        waitsOnB.set(b.readKernelWaits());
+                        return read1(b, 0);
+                    });
+                    awaitCondition(() -> a.readKernelWaits() > waitsOnA, "the reader waits on a");
+                    a.close();
+                    awaitCondition(() -> waitsOnB.get() >= 0 && b.readKernelWaits() > waitsOnB.get(),
+                            "the reader waits on b");
+                    sendA.countDown();
+                    Thread.sleep(20); // Give a stale event from A time to wake the reader on B.
+                    sendB.countDown();
+                    assertEquals(1, fromB.get(10, TimeUnit.SECONDS));
+                    assertEquals(1,
+                            b.readKernelWaits() - waitsOnB.get(),
+                            "kernel waits for one byte from b in round " + round
+                                    + ": a socket that is not b ended waits on b");
+                    done.countDown();
+                    peerA.get(10, TimeUnit.SECONDS);
+                    peerB.get(10, TimeUnit.SECONDS);
+                } finally {
+                    sendA.countDown();
+                    sendB.countDown();
+                    done.countDown();
+                    a.close();
+                    if (fromB != null) {
+                        try {
+                            fromB.get(10, TimeUnit.SECONDS);
+                        } catch (ExecutionException | TimeoutException e) {
+                            // Keep cleanup from hiding the original test failure.
+                        }
+                    }
+                    if (copy != null) {
+                        copy.run();
+                    }
+                }
+            }
+        } finally {
+            reader.shutdownNow();
+        }
     }
 
     // ---------------------------------------------------------------------

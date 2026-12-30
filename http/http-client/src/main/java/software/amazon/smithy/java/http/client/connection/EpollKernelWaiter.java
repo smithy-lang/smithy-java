@@ -39,14 +39,13 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  *       caller that finds none free gets {@code null} and parks for the reactor instead.</li>
  * </ul>
  *
- * <p>A wait is {@code epoll_ctl(ADD)}, {@code epoll_wait}, {@code epoll_ctl(DEL)}: the socket is registered
- * only for the duration of one wait so a waiter can serve many connections without stale registrations
- * producing spurious readiness. The eventfd is permanently registered so that {@link EpollChannel#close()}
- * can {@link #kick()} a waiter out of the kernel: closing a socket fd silently removes it from every epoll
- * set without waking anyone blocked on that set. A kick can arrive late, after the wait it was meant for has
- * ended, so {@link #await} and {@link #awaitNanos} report a kick separately from socket readiness and the
- * caller decides whether it applies. The timerfd gives {@link #awaitNanos} sub-millisecond bounds, which
- * {@code epoll_wait}'s millisecond timeout cannot.
+ * <p>Each wait needs an epoll set with only one socket. If {@link #remove} fails, the old socket can still
+ * report events. The next {@link #add} replaces the set.
+ *
+ * <p>Closing a socket descriptor does not wake a blocked waiter. {@link EpollChannel#close()} wakes the waiter
+ * through its eventfd. A kick can arrive after its wait ends. A wait that receives a kick without a socket event
+ * returns {@link #KICKED} so the caller can check its channel. The timerfd gives {@link #awaitNanos}
+ * sub-millisecond timeouts.
  *
  * <p>A thread blocked here is not woken by {@link Thread#interrupt()}. {@link EpollChannel} therefore waits
  * in bounded slices and checks the interrupt flag between them.
@@ -73,6 +72,9 @@ final class EpollKernelWaiter {
     private final Resources resources;
     private final int evfd;
     private final int tfd; // -1 when this waiter has no timerfd
+    // True from before add() registers a socket until remove() succeeds. Only the thread that uses the
+    // waiter accesses this flag.
+    private boolean mayHoldSocket;
     private SharedWaiters pool; // Set once before the first borrower receives this waiter.
 
     private EpollKernelWaiter(EpollKernel kernel, Resources resources) {
@@ -194,21 +196,63 @@ final class EpollKernelWaiter {
      *
      * @param fd the socket fd
      * @param interest level-triggered interest flags ({@code EPOLLIN | EPOLLRDHUP} or {@code EPOLLOUT})
+     * @throws IOException if the waiter cannot replace the previous set or register {@code fd}
      */
     void add(int fd, int interest) throws IOException {
+        if (mayHoldSocket) {
+            rebuild();
+        }
+        // Mark the set before registration. If the call throws, the next add() must assume the set holds the socket.
+        mayHoldSocket = true;
         resources.poller.add(fd, interest);
     }
 
     /**
-     * Remove {@code fd} after a wait. Failures are ignored: a concurrently closed socket has already been
-     * dropped from the set by the kernel, which is exactly the state this call wants to reach.
+     * Remove the socket from the epoll set after a wait.
+     *
+     * <p>Between {@code fork} and {@code exec}, a child can hold a copy of the socket descriptor.
+     * If the parent closes its descriptor, the copy keeps the socket and its epoll entry alive.
+     * {@code EPOLL_CTL_DEL} cannot remove that entry using the parent's old descriptor number.
+     * Each event identifies the socket only by descriptor number. The waiter could mistake a stale event
+     * for readiness on its next socket.
      */
     void remove(int fd) {
         try {
             resources.poller.remove(fd);
-        } catch (IOException ignore) {
-            // fd already closed (and thus removed) or never added because the channel closed first.
+            mayHoldSocket = false;
+        } catch (IOException e) {
+            // The next add() replaces the set after any removal failure.
         }
+    }
+
+    /**
+     * Replace the set because the old descriptor number may no longer identify its socket.
+     * Close the old set first to free a descriptor for its replacement.
+     * Reuse the eventfd so the new set sees kicks that arrive before or during the rebuild.
+     * If replacement fails, the next {@link #add} tries again.
+     */
+    private void rebuild() throws IOException {
+        resources.poller.close(); // A retry closes this set again. Poller.close() permits that.
+        EpollKernel.Poller fresh;
+        try {
+            fresh = kernel.newPoller(tfd == -1 ? 2 : 3);
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to replace the epoll set of a kernel waiter", e);
+        }
+        boolean adopted = false;
+        try {
+            fresh.add(evfd, EpollKernel.EPOLLIN);
+            if (tfd != -1) {
+                fresh.add(tfd, EpollKernel.EPOLLIN | EpollKernel.EPOLLET);
+            }
+            resources.poller = fresh;
+            adopted = true;
+        } finally {
+            if (!adopted) {
+                fresh.close();
+            }
+        }
+        mayHoldSocket = false;
     }
 
     /**
@@ -285,7 +329,8 @@ final class EpollKernelWaiter {
 
     /** Native resources, released by the cleaner. Must not reference the owning waiter. */
     private static final class Resources implements Runnable {
-        final EpollKernel.Poller poller;
+        // The cleaner must see the last poller the waiter installed.
+        volatile EpollKernel.Poller poller;
         final EpollKernel.Descriptor eventFd;
         final EpollKernel.Descriptor timerFd; // null for thread-local waiters
 
