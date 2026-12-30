@@ -99,6 +99,17 @@ public class MetricsNamesBenchmark {
         return record(otherOrders[next++ & VARIANTS - 1]);
     }
 
+    /** Each time with strings that are equal to those the record has and not the same. */
+    @Benchmark
+    public MetricsRecord threeTimesOtherStrings() {
+        var record = MetricsRecord.open(NO_OP);
+        write(record, otherStrings[next++ & VARIANTS - 1]);
+        write(record, otherStrings[next++ & VARIANTS - 1]);
+        write(record, otherStrings[next++ & VARIANTS - 1]);
+        record.close();
+        return record;
+    }
+
     @Benchmark
     public MetricsRecord threeTimes() {
         var record = MetricsRecord.open(NO_OP);

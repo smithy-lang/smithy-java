@@ -733,9 +733,9 @@ class MetricsDetailTest {
         for (int round = 0; round < 60; round++) {
             for (int size : sizes) {
                 // As if many such records had been closed.
-                LearnedSizes.learn(UnitRecord.key("LearnedFirst".hashCode(), MetricKey.COUNT),
+                UnitRecord.SIZES.learn(LearnedSizesTest.entry("LearnedFirst"),
                         sizes[random.nextInt(sizes.length)],
-                        0);
+                        LearnedSizesTest.CHOSEN);
                 var record = MetricsRecord.open(new Sink(Set.of()));
                 var expected = new ArrayList<Metric>();
                 record.addCount("LearnedFirst", 1);

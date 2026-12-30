@@ -15,7 +15,7 @@ import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.State;
 
 /**
- * A request as libraries write one that know a record only through an adapter: 77 calls of 45 names, all by name.
+ * A request as libraries write one that know a record only through an adapter: 78 calls of 45 names, all by name.
  *
  * <pre>
  * ./gradlew :metrics:jmh -Pjmh.includes=MetricsLibraryBenchmark -Pjmh.profilers=gc -Pjmh.fork=3
@@ -124,6 +124,21 @@ public class MetricsLibraryBenchmark {
         record.close();
         record = MetricsRecord.open(MIXED);
         for (int i = 0; i < 5; i++) {
+            record.addCount(COUNTS[i], 1);
+        }
+        record.close();
+        return record;
+    }
+
+    /** The same if both begin with the same name, so that nothing tells them apart. */
+    @Benchmark
+    public MetricsRecord largeAndSmallAlike() {
+        var record = MetricsRecord.open(MIXED);
+        write(record);
+        record.close();
+        record = MetricsRecord.open(MIXED);
+        record.addProperty(PROPERTIES[0], "shop.example.com");
+        for (int i = 0; i < 4; i++) {
             record.addCount(COUNTS[i], 1);
         }
         record.close();

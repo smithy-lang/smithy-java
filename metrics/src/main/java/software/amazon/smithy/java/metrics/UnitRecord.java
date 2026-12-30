@@ -28,6 +28,9 @@ final class UnitRecord extends MetricsRecord {
     /** The key of the object that keeps a group's entries: nobody else has it and nothing closes it. */
     private static final Object STORAGE = new Object();
 
+    /** Made with this class, so that no write can be the first to need it. */
+    static final LearnedSizes SIZES = new LearnedSizes();
+
     /** The owner's writer accepts writes. */
     private static final byte OPEN = 0;
     /** The owner has closed the record and children are still open: they write, the owner's writer does not. */
@@ -1917,13 +1920,13 @@ final class UnitRecord extends MetricsRecord {
     /** Remembers for later records how many entries this one had outside the layout. */
     private void learn(long chance) {
         if (size != 0) {
-            LearnedSizes.learn(cells[0], size, chance);
+            SIZES.learn(cells[0], size, chance);
         }
     }
 
     private void makeRoomForEntry(long entry) {
         if (ids == null) {
-            int capacity = LearnedSizes.of(entry);
+            int capacity = SIZES.of(entry);
             Object[] ids = new Object[capacity];
             long[] cells = new long[2 * capacity];
             names = capacity > NameIndex.SCANNED ? NameIndex.of(cells, 0, capacity) : null;

@@ -7,77 +7,131 @@ package software.amazon.smithy.java.metrics;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
 
 class LearnedSizesTest {
-    /** A chance that changes the guess, and one that does not. */
-    private static final long CHOSEN = 0;
+    /** A chance that raises a guess, and one that does not. */
+    static final long CHOSEN = 0;
     private static final long NOT_CHOSEN = 1;
+    private static final long A = entry("Sizes.A");
 
-    private static long entry(String name) {
+    private final LearnedSizes sizes = new LearnedSizes();
+
+    static long entry(String name) {
         return UnitRecord.key(name.hashCode(), MetricKey.COUNT);
     }
 
-    private static int learned(String name, int size) {
-        LearnedSizes.learn(entry(name), size, CHOSEN);
-        return LearnedSizes.of(entry(name));
+    private int learned(int size) {
+        sizes.learn(A, size, CHOSEN);
+        return sizes.of(A);
     }
 
     @Test
     void aGuessIsRaisedToWhatWasNeededAndLoweredWhenLessThanHalfWas() {
-        assertThat(learned("Sizes.A", 5)).isEqualTo(8);
-        assertThat(learned("Sizes.A", 9)).isEqualTo(16);
+        assertThat(sizes.of(A)).isEqualTo(8);
+        assertThat(learned(1)).isEqualTo(8);
+        assertThat(learned(9)).isEqualTo(16);
         // Exactly what a record that grew by itself has room for: learned all the same.
-        assertThat(learned("Sizes.A", 32)).isEqualTo(32);
-        assertThat(learned("Sizes.A", 45)).isEqualTo(48);
-        assertThat(learned("Sizes.A", 24)).isEqualTo(48);
-        assertThat(learned("Sizes.A", 23)).isEqualTo(24);
-        assertThat(learned("Sizes.A", 1)).isEqualTo(8);
+        assertThat(learned(32)).isEqualTo(32);
+        assertThat(learned(45)).isEqualTo(48);
+        assertThat(learned(24)).isEqualTo(48);
+        assertThat(learned(23)).isEqualTo(24);
+        assertThat(learned(1)).isEqualTo(8);
     }
 
     @Test
     void aGuessHasALimit() {
-        assertThat(learned("Sizes.B", 100_000)).isEqualTo(LearnedSizes.MAX);
-        assertThat(learned("Sizes.B", LearnedSizes.MAX)).isEqualTo(LearnedSizes.MAX);
-        assertThat(learned("Sizes.B", 1)).isEqualTo(LearnedSizes.DEFAULT);
+        assertThat(learned(100_000)).isEqualTo(LearnedSizes.MAX);
+        assertThat(learned(LearnedSizes.MAX)).isEqualTo(LearnedSizes.MAX);
+        assertThat(learned(1)).isEqualTo(LearnedSizes.DEFAULT);
     }
 
     @Test
-    void mostRecordsWriteNothing() {
-        assertThat(learned("Sizes.C", 16)).isEqualTo(16);
-        LearnedSizes.learn(entry("Sizes.C"), 45, NOT_CHOSEN);
-        assertThat(LearnedSizes.of(entry("Sizes.C"))).isEqualTo(16);
+    void fewRecordsRaiseAGuessAndAnyLowersIt() {
         long now = System.nanoTime();
-        int chosen = 0;
-        for (int i = 0; i < 64_000; i++) {
-            LearnedSizes.learn(entry("Sizes.C"), 16, CHOSEN);
-            LearnedSizes.learn(entry("Sizes.C"), 45, now + i * 1000L);
-            if (LearnedSizes.of(entry("Sizes.C")) == 48) {
-                chosen++;
-                LearnedSizes.learn(entry("Sizes.C"), 16, CHOSEN);
-                LearnedSizes.learn(entry("Sizes.C"), 1, CHOSEN);
-                LearnedSizes.learn(entry("Sizes.C"), 16, CHOSEN);
+        int raised = 0;
+        for (int i = 0; i < 32_000; i++) {
+            sizes.learn(A, 45, now + i * 1000L);
+            if (sizes.of(A) == 48) {
+                raised++;
             }
+            sizes.learn(A, 5, NOT_CHOSEN);
+            assertThat(sizes.of(A)).isEqualTo(8);
         }
-        assertThat(chosen).isBetween(500, 2000);
+        assertThat(raised).isBetween(500, 2000);
     }
 
     @Test
-    @Timeout(value = 60, unit = TimeUnit.SECONDS)
     void recordsAndGroupsTeachTheNextOnes() {
-        while (LearnedSizes.of(entry("Sizes.Record")) != 40 || LearnedSizes.of(entry("Sizes.Group")) != 24) {
-            var record = MetricsRecord.open(r -> {});
-            var child = record.newChild(MetricsGroup.of("Sizes"));
-            for (int i = 0; i < 40; i++) {
-                record.addCount(i == 0 ? "Sizes.Record" : "R" + i, 1);
-                if (i < 20) {
-                    child.addCount(i == 0 ? "Sizes.Group" : "G" + i, 1);
-                }
+        long own = entry("Sizes.Record");
+        long group = entry("Sizes.Group");
+        UnitRecord.SIZES.learn(own, 1, NOT_CHOSEN);
+        UnitRecord.SIZES.learn(group, 1, NOT_CHOSEN);
+        for (int i = 0; i < 100_000 && !(UnitRecord.SIZES.of(own) == 40 && UnitRecord.SIZES.of(group) == 24); i++) {
+            deliver(40, 20);
+        }
+        assertThat(UnitRecord.SIZES.of(own)).isEqualTo(40);
+        assertThat(UnitRecord.SIZES.of(group)).isEqualTo(24);
+        deliver(3, 2);
+        assertThat(UnitRecord.SIZES.of(own)).isEqualTo(8);
+        assertThat(UnitRecord.SIZES.of(group)).isEqualTo(8);
+    }
+
+    private static void deliver(int own, int group) {
+        var record = MetricsRecord.open(r -> {});
+        var child = record.newChild(MetricsGroup.of("Sizes"));
+        for (int i = 0; i < own; i++) {
+            record.addCount(i == 0 ? "Sizes.Record" : "R" + i, 1);
+        }
+        for (int i = 0; i < group; i++) {
+            child.addCount(i == 0 ? "Sizes.Group" : "G" + i, 1);
+        }
+        child.close();
+        record.close();
+    }
+
+    @Test
+    void anIndexMadeWithTheFirstEntryFindsItBeforeAndAfterItGrows() {
+        String first = "Sizes.Indexed";
+        var key = CountKey.of(first);
+        UnitRecord.SIZES.learn(entry(first), 1, NOT_CHOSEN);
+        UnitRecord.SIZES.learn(entry(first), 48, CHOSEN);
+        assertThat(UnitRecord.SIZES.of(entry(first))).isEqualTo(48);
+        var record = MetricsRecord.open(r -> {});
+        record.addCount(first, 1);
+        record.addCount(new String(first.toCharArray()), 1);
+        assertThat(record.count(key)).isEqualTo(2);
+        record.addCount(key, 1);
+        for (int i = 1; i < 120; i++) {
+            record.addCount("I" + i, i);
+            // On both sides of the growth, by an equal string.
+            record.addCount(new String(first.toCharArray()), 1);
+            record.addCount("I" + i, i);
+            assertThat(record.count(first)).isEqualTo(3 + i);
+            assertThat(record.count("I" + i)).isEqualTo(2 * i);
+        }
+        record.close();
+        assertThat(record.metrics()).hasSize(120);
+        assertThat(record.metrics().get(0)).isEqualTo(new Metric.Count(first, 122, 122, MetricUnit.ONE));
+        assertThat(record.count(key)).isEqualTo(122);
+        assertThat(record.count("I119")).isEqualTo(238);
+    }
+
+    @Test
+    void anIndexTakesAsManyEntriesAsFitAChar() {
+        int most = NameIndex.MAX_ENTRIES;
+        var cells = new long[2 * most];
+        for (int i = 0; i < most; i++) {
+            cells[2 * i] = entry("Many" + i);
+        }
+        assertThat(NameIndex.of(cells, 0, most + 1)).isNull();
+        char[] index = NameIndex.of(cells, most, most);
+        for (int position : new int[] {0, 1, most / 2, most - 1}) {
+            int cell = NameIndex.cell(index, cells[2 * position]);
+            while (index[cell] != 0 && index[cell] != position + 1) {
+                cell = NameIndex.next(index, cell);
             }
-            child.close();
-            record.close();
+            assertThat((int) index[cell]).isEqualTo(position + 1);
         }
     }
 }
