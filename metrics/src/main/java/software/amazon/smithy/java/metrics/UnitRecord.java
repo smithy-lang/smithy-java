@@ -405,10 +405,10 @@ final class UnitRecord extends MetricsRecord {
             long key = key(hash, PROPERTY);
             int index = indexOf(key, name);
             if (index < 0) {
-                makeRoomForValues();
-                index = append(name, key, 0);
+                appendProperty(name, key, value);
+            } else {
+                values[index] = value;
             }
-            values[index] = value;
         }
     }
 
@@ -430,10 +430,10 @@ final class UnitRecord extends MetricsRecord {
             long key = key(hash, PROPERTY);
             int index = indexOf(key, name);
             if (index < 0) {
-                makeRoomForValues();
-                index = append(name, key, 0);
+                appendProperty(name, key, value);
+            } else {
+                values[index] = value;
             }
-            values[index] = value;
         }
     }
 
@@ -455,10 +455,10 @@ final class UnitRecord extends MetricsRecord {
             }
             int index = indexOf(key);
             if (index < 0) {
-                makeRoomForValues();
-                index = append(key, key.entry, 0);
+                appendProperty(key, key.entry, value);
+            } else {
+                values[index] = value;
             }
-            values[index] = value;
         }
     }
 
@@ -475,10 +475,10 @@ final class UnitRecord extends MetricsRecord {
             }
             int index = indexOf(key);
             if (index < 0) {
-                makeRoomForValues();
-                index = append(key, key.entry, 0);
+                appendProperty(key, key.entry, value);
+            } else {
+                values[index] = value;
             }
-            values[index] = value;
         }
     }
 
@@ -1675,22 +1675,19 @@ final class UnitRecord extends MetricsRecord {
         if (total >= MANY_SAMPLES) {
             makeRoomForSamples();
         }
-        boolean keep = (layout.calls >>> kind & 1) != 0;
         if (before == 0) {
             if (unit != key.unit) {
                 Extra extra = extra();
                 if (extra.units == null) {
                     extra.units = new byte[fixedSamples.length];
                 }
+                if (kind != TIME && (layout.calls >>> kind & 1) != 0) {
+                    // The sum is not this value but a conversion of it, which may be rounded.
+                    keep(slot, 0, 0, value, samples);
+                }
+                extra.units[slot] = (byte) (unit.ordinal() + 1);
             }
-            if (keep && unit != key.unit && kind != TIME) {
-                // The sum is not this value but a conversion of it, which may be rounded.
-                keep(slot, 0, 0, value, samples);
-            }
-            if (unit != key.unit) {
-                ((Extra) extra).units[slot] = (byte) (unit.ordinal() + 1);
-            }
-        } else if (keep) {
+        } else if ((layout.calls >>> kind & 1) != 0) {
             MetricUnit first = firstUnit(slot, key, extra);
             // If the units differ the first call is in the list already, and the sum is not looked at.
             keep(slot, fixedSums[slot], before, convert(kind, key.name, value, unit, first), samples);
@@ -1777,15 +1774,15 @@ final class UnitRecord extends MetricsRecord {
 
     /** The same where the number of samples does not fit a byte. */
     private void addMany(int slot, MetricKey key, long value, int samples, int count) {
-        makeRoomForSamples();
-        int[] more = moreSamples(extra);
-        long total = (count == MANY_SAMPLES ? (long) more[slot] : count) + samples;
+        long total = (count == MANY_SAMPLES ? (long) moreSamples(extra)[slot] : count) + samples;
         if (total > Integer.MAX_VALUE) {
             throw new ArithmeticException(key.name + " has too many samples");
         }
-        fixedSums[slot] = sum(key.kind, fixedSums[slot], value);
-        more[slot] = (int) total;
-        fixedSamples[slot] = (byte) MANY_SAMPLES;
+        long sum = sum(key.kind, fixedSums[slot], value);
+        // Only now that nothing refuses the write.
+        makeRoomForSamples();
+        fixedSums[slot] = sum;
+        setSamples(slot, (int) total);
     }
 
     private static long sum(int kind, long sum, long value) {
@@ -1886,22 +1883,13 @@ final class UnitRecord extends MetricsRecord {
 
     /**
      * @param id the name or the key the entry is written with
-     * @param entry what goes to {@link #info}: with the samples of the first write, unless it is a property
+     * @param entry what goes to {@link #info}: with the samples of the first write; a property has none
      * @param sum the sum after the first write
      */
     private int append(Object id, long entry, long sum) {
         int index = size;
-        if (ids == null) {
-            Object[] ids = new Object[INITIAL_CAPACITY];
-            long[] sums = new long[INITIAL_CAPACITY];
-            info = new long[INITIAL_CAPACITY];
-            this.sums = sums;
-            this.ids = ids;
-        } else if (index == ids.length) {
-            // From 8 straight to 32: a record that outgrows the first is likely one that holds a whole unit of
-            // work by name, and should not be copied three times on the way.
-            int capacity = Math.max(index * 2, 32);
-            grow(capacity);
+        if (ids == null || index == ids.length) {
+            makeRoomForEntry();
         }
         ids[index] = id;
         sums[index] = sum;
@@ -1913,10 +1901,28 @@ final class UnitRecord extends MetricsRecord {
         return index;
     }
 
-    /** Makes the array of the properties' values, before there is an entry that needs it. {@link #grow} keeps it as long as the others. */
-    private void makeRoomForValues() {
+    /** Appends a property. Everything it needs is there before the entry is: a property always has a value. */
+    private void appendProperty(Object id, long entry, Object value) {
+        if (ids == null || size == ids.length) {
+            makeRoomForEntry();
+        }
         if (values == null) {
-            values = new Object[ids == null ? INITIAL_CAPACITY : ids.length];
+            values = new Object[ids.length];
+        }
+        values[append(id, entry, 0L)] = value;
+    }
+
+    private void makeRoomForEntry() {
+        if (ids == null) {
+            Object[] ids = new Object[INITIAL_CAPACITY];
+            long[] sums = new long[INITIAL_CAPACITY];
+            info = new long[INITIAL_CAPACITY];
+            this.sums = sums;
+            this.ids = ids;
+        } else {
+            // From 8 straight to 32: a record that outgrows the first is likely one that holds a whole unit of
+            // work by name, and should not be copied three times on the way.
+            grow(Math.max(size * 2, 32));
         }
     }
 
