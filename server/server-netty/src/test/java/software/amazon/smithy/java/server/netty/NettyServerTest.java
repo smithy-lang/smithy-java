@@ -325,14 +325,18 @@ class NettyServerTest {
     @Test
     void terminateWaitsForTheWriteAndReportsIt() throws Exception {
         List<Boolean> results = Collections.synchronizedList(new ArrayList<>());
+        var both = new CountDownLatch(2);
         start(exchange -> {
             exchange.respond(200, TEXT, ByteBuffer.wrap("ok".getBytes(StandardCharsets.UTF_8)));
             results.add(exchange.terminate(true));
+            both.countDown();
         });
         send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
         assertThat(read().body()).isEqualTo("ok");
         send("GET / HTTP/1.1\r\nHost: h\r\n\r\n");
         assertThat(read().body()).isEqualTo("ok");
+        // The client can have the response before the handler has noted its result.
+        assertThat(both.await(10, TimeUnit.SECONDS)).isTrue();
         assertThat(results).containsExactly(true, true);
     }
 
