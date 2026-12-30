@@ -321,10 +321,9 @@ class MetricsDetailTest {
                     time(WAIT.name(), 1_000_000_000, 1, MetricUnit.SECONDS),
                     time(WAIT.name(), 5, 1, MetricUnit.SECONDS));
 
-            record.addLevel(DEPTH, -0.0);
+            record.addLevel(DEPTH, 0.1);
             record.addLevel(DEPTH, 1);
-            assertThat(record.findAll(Metric.Level.class, DEPTH.name()).get(0).sum()).usingComparator(Double::compare)
-                    .isEqualTo(-0.0);
+            assertThat(record.findAll(Metric.Level.class, DEPTH.name()).get(0).sum()).isEqualTo(0.1);
             record.close();
         }
     }

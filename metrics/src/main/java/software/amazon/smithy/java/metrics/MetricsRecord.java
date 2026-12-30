@@ -45,8 +45,9 @@ import java.util.Objects;
  * <h2>Disabled and closed records</h2>
  * {@link #disabled()} is the record to use when nobody listens. Every method of it that writes returns at once:
  * nothing is stored, allocated or timed, and arguments are not looked at; its children and units of work are
- * itself. A record that has been closed ignores writes in the same way, so a thread that outlives the unit of work may keep its reference and is not failed for using it. (A
- * write that is under way when the record is closed either lands before the close or is dropped.)
+ * itself. A record that has been closed ignores writes in the same way, so a thread that outlives the unit of work may keep its reference and is not failed for using it. A write
+ * that is under way when a handle is closed is dropped or still lands, up to the delivery: from then on nothing
+ * changes.
  *
  * <h2>Names and keys</h2>
  * Every write and read takes a name or a {@link MetricKey}, a constant that carries the name. The two reach the

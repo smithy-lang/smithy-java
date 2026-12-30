@@ -391,14 +391,11 @@ final class UnitRecord extends MetricsRecord {
             return;
         }
         value = storable(value);
-        if (state != OPEN) {
-            // Closed while the text was made.
-            return;
-        }
         int hash = name.hashCode();
         int position = layout.find(PROPERTY, hash, name);
         synchronized (this) {
-            if (state == DELIVERED) {
+            // Not only delivered: it may have been closed while the text was made.
+            if (state != OPEN) {
                 return;
             }
             if (position >= 0) {
@@ -408,7 +405,8 @@ final class UnitRecord extends MetricsRecord {
             long key = key(hash, PROPERTY);
             int index = indexOf(key, name);
             if (index < 0) {
-                index = append(name, key);
+                makeRoomForValues();
+                index = append(name, key, 0);
             }
             values[index] = value;
         }
@@ -432,7 +430,8 @@ final class UnitRecord extends MetricsRecord {
             long key = key(hash, PROPERTY);
             int index = indexOf(key, name);
             if (index < 0) {
-                index = append(name, key);
+                makeRoomForValues();
+                index = append(name, key, 0);
             }
             values[index] = value;
         }
@@ -444,12 +443,10 @@ final class UnitRecord extends MetricsRecord {
             return;
         }
         value = storable(value);
-        if (state != OPEN) {
-            return;
-        }
         int slot = layout.slot(key);
         synchronized (this) {
-            if (state == DELIVERED) {
+            // Not only delivered: it may have been closed while the text was made.
+            if (state != OPEN) {
                 return;
             }
             if (slot >= 0) {
@@ -458,7 +455,8 @@ final class UnitRecord extends MetricsRecord {
             }
             int index = indexOf(key);
             if (index < 0) {
-                index = append(key, key.entry);
+                makeRoomForValues();
+                index = append(key, key.entry, 0);
             }
             values[index] = value;
         }
@@ -477,7 +475,8 @@ final class UnitRecord extends MetricsRecord {
             }
             int index = indexOf(key);
             if (index < 0) {
-                index = append(key, key.entry);
+                makeRoomForValues();
+                index = append(key, key.entry, 0);
             }
             values[index] = value;
         }
@@ -1540,7 +1539,7 @@ final class UnitRecord extends MetricsRecord {
             }
             if (position >= 0) {
                 MetricKey fixed = layout.keys[position];
-                if (fixed.unit == unit && layout.calls == 0) {
+                if (fixed.unit == unit) {
                     addFixed(layout.slots[position], fixed, value, samples);
                 } else {
                     addFixed(layout.slots[position], fixed, value, unit, samples);
@@ -1552,13 +1551,8 @@ final class UnitRecord extends MetricsRecord {
                 if (unit == MetricUnit.RATIO) {
                     throw ratio(name);
                 }
-                // A new slot holds 0, which is also the bits of 0.0.
-                index = append(name, key | unitOrdinal);
-            } else if ((info[index] & UNIT_MASK) != unitOrdinal) {
-                accumulate(index, kind, name, value, unit, samples);
-                return;
-            }
-            if (layout.calls == 0) {
+                append(name, key | (long) samples << SAMPLES_SHIFT | unitOrdinal, sum(kind, 0, value));
+            } else if ((info[index] & UNIT_MASK) == unitOrdinal && layout.calls == 0) {
                 accumulate(index, kind, name, value, samples);
             } else {
                 accumulate(index, kind, name, value, unit, samples);
@@ -1577,24 +1571,16 @@ final class UnitRecord extends MetricsRecord {
                 return;
             }
             if (slot >= 0) {
-                if (layout.calls == 0) {
-                    addFixed(slot, key, value, samples);
-                } else {
-                    addFixed(slot, key, value, key.unit, samples);
-                }
+                addFixed(slot, key, value, samples);
                 return;
             }
             int index = indexOf(key);
             if (index < 0) {
-                index = append(key, key.entry);
-            } else if ((info[index] & UNIT_MASK) != (key.entry & UNIT_MASK)) {
-                // The entry was made by name, in another unit.
-                accumulate(index, key.kind, key.name, value, key.unit, samples);
-                return;
-            }
-            if (layout.calls == 0) {
+                append(key, key.entry | (long) samples << SAMPLES_SHIFT, sum(key.kind, 0, value));
+            } else if ((info[index] & UNIT_MASK) == (key.entry & UNIT_MASK) && layout.calls == 0) {
                 accumulate(index, key.kind, key.name, value, samples);
             } else {
+                // Its calls are kept, or it was made by name in another unit.
                 accumulate(index, key.kind, key.name, value, key.unit, samples);
             }
         }
@@ -1616,9 +1602,10 @@ final class UnitRecord extends MetricsRecord {
             }
             int index = indexOf(key);
             if (index < 0) {
-                index = append(key, (key.entry & ~UNIT_MASK) | unit.ordinal());
+                append(key, (key.entry & ~UNIT_MASK) | (long) samples << SAMPLES_SHIFT | unit.ordinal(), nanos);
+            } else {
+                accumulate(index, TIME, key.name, nanos, unit, samples);
             }
-            accumulate(index, TIME, key.name, nanos, unit, samples);
         }
     }
 
@@ -1652,7 +1639,7 @@ final class UnitRecord extends MetricsRecord {
         info[index] = (e & ~SAMPLES_MASK) | (total << SAMPLES_SHIFT);
     }
 
-    /** Adds to an entry outside the layout in whatever unit, and keeps the call if it is to be kept. */
+    /** Adds to an entry outside the layout that has a call already, in whatever unit, and keeps the call if it is to be kept. */
     private void accumulate(int index, int kind, String name, long value, MetricUnit unit, int samples) {
         long e = info[index];
         value = convert(kind, name, value, unit, unit(e));
@@ -1662,7 +1649,7 @@ final class UnitRecord extends MetricsRecord {
             throw new ArithmeticException(name + " has too many samples");
         }
         long sum = sum(kind, sums[index], value);
-        if ((layout.calls >>> kind & 1) != 0 && (before != 0 || sum != value)) {
+        if ((layout.calls >>> kind & 1) != 0) {
             keep(layout.measures + index, sums[index], before, value, samples);
         }
         sums[index] = sum;
@@ -1696,8 +1683,8 @@ final class UnitRecord extends MetricsRecord {
                     extra.units = new byte[fixedSamples.length];
                 }
             }
-            if (keep && sum != value) {
-                // The sum is not this value but a conversion of it, which may be rounded; or this is -0.0.
+            if (keep && unit != key.unit && kind != TIME) {
+                // The sum is not this value but a conversion of it, which may be rounded.
                 keep(slot, 0, 0, value, samples);
             }
             if (unit != key.unit) {
@@ -1776,19 +1763,29 @@ final class UnitRecord extends MetricsRecord {
     /** Adds to an entry of the layout, in the unit of its key. Changes only that entry's own elements. */
     private void addFixed(int slot, MetricKey key, long value, int samples) {
         int count = fixedSamples[slot] & 0xFF;
-        long total = (count == MANY_SAMPLES ? (long) moreSamples(extra)[slot] : count) + samples;
+        long total = (long) count + samples;
+        // A first write has nothing to keep beside the sum, so it does not ask.
+        if (count != 0 && layout.calls != 0) {
+            addFixed(slot, key, value, key.unit, samples);
+        } else if (total >= MANY_SAMPLES) {
+            addMany(slot, key, value, samples, count);
+        } else {
+            fixedSums[slot] = sum(key.kind, fixedSums[slot], value);
+            fixedSamples[slot] = (byte) total;
+        }
+    }
+
+    /** The same where the number of samples does not fit a byte. */
+    private void addMany(int slot, MetricKey key, long value, int samples, int count) {
+        makeRoomForSamples();
+        int[] more = moreSamples(extra);
+        long total = (count == MANY_SAMPLES ? (long) more[slot] : count) + samples;
         if (total > Integer.MAX_VALUE) {
             throw new ArithmeticException(key.name + " has too many samples");
         }
-        long sum = sum(key.kind, fixedSums[slot], value);
-        if (total < MANY_SAMPLES) {
-            fixedSums[slot] = sum;
-            fixedSamples[slot] = (byte) total;
-        } else {
-            makeRoomForSamples();
-            fixedSums[slot] = sum;
-            setSamples(slot, (int) total);
-        }
+        fixedSums[slot] = sum(key.kind, fixedSums[slot], value);
+        more[slot] = (int) total;
+        fixedSamples[slot] = (byte) MANY_SAMPLES;
     }
 
     private static long sum(int kind, long sum, long value) {
@@ -1803,9 +1800,16 @@ final class UnitRecord extends MetricsRecord {
 
     /** The entry of this kind and name outside the layout, or -1. */
     private int indexOf(long key, String name) {
-        if (size > NameIndex.SCANNED && ((Extra) extra).names != null) {
-            return indexed(((Extra) extra).names, key, name, null);
-        }
+        return size > NameIndex.SCANNED ? indexOfMany(key, name) : scan(key, name);
+    }
+
+    /** The same for a record with many entries. */
+    private int indexOfMany(long key, String name) {
+        char[] names = ((Extra) extra).names;
+        return names != null ? indexed(names, key, name, null) : scan(key, name);
+    }
+
+    private int scan(long key, String name) {
         long[] info = this.info;
         Object[] ids = this.ids;
         for (int i = 0, n = size; i < n; i++) {
@@ -1882,8 +1886,10 @@ final class UnitRecord extends MetricsRecord {
 
     /**
      * @param id the name or the key the entry is written with
+     * @param entry what goes to {@link #info}: with the samples of the first write, unless it is a property
+     * @param sum the sum after the first write
      */
-    private int append(Object id, long entry) {
+    private int append(Object id, long entry, long sum) {
         int index = size;
         if (ids == null) {
             Object[] ids = new Object[INITIAL_CAPACITY];
@@ -1897,20 +1903,28 @@ final class UnitRecord extends MetricsRecord {
             int capacity = Math.max(index * 2, 32);
             grow(capacity);
         }
-        if (values == null && kind(entry) == PROPERTY) {
-            // Before the entry is there: a property always has a value.
-            values = new Object[ids.length];
-        }
         ids[index] = id;
+        sums[index] = sum;
         info[index] = entry;
         if (index >= NameIndex.SCANNED) {
-            char[] names = ((Extra) extra).names;
-            if (names != null) {
-                NameIndex.add(names, entry, index);
-            }
+            addName(entry, index);
         }
         size = index + 1;
         return index;
+    }
+
+    /** Makes the array of the properties' values, before there is an entry that needs it. {@link #grow} keeps it as long as the others. */
+    private void makeRoomForValues() {
+        if (values == null) {
+            values = new Object[ids == null ? INITIAL_CAPACITY : ids.length];
+        }
+    }
+
+    private void addName(long entry, int index) {
+        char[] names = ((Extra) extra).names;
+        if (names != null) {
+            NameIndex.add(names, entry, index);
+        }
     }
 
     /** Gives the entries outside the layout longer arrays: all of them, or none if there is no memory. */
