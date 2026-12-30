@@ -11,6 +11,7 @@ import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Mode;
 import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.State;
 
@@ -130,15 +131,22 @@ public class MetricsLibraryBenchmark {
         return record;
     }
 
+    /** How many names the small record has. */
+    @State(Scope.Thread)
+    public static class Small {
+        @Param({"5", "15"})
+        public int names;
+    }
+
     /** The same if both begin with the same name, so that nothing tells them apart. */
     @Benchmark
-    public MetricsRecord largeAndSmallAlike() {
+    public MetricsRecord largeAndSmallAlike(Small small) {
         var record = MetricsRecord.open(MIXED);
         write(record);
         record.close();
         record = MetricsRecord.open(MIXED);
         record.addProperty(PROPERTIES[0], "shop.example.com");
-        for (int i = 0; i < 4; i++) {
+        for (int i = 1; i < small.names; i++) {
             record.addCount(COUNTS[i], 1);
         }
         record.close();

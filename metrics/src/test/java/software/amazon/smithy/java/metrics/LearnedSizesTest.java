@@ -47,6 +47,14 @@ class LearnedSizesTest {
     }
 
     @Test
+    void aRecordGrowsInFewStepsFromAnyGuess() {
+        int[][] steps = {{8, 32}, {16, 64}, {24, 64}, {32, 64}, {40, 64}, {64, 128}, {72, 128}, {248, 256}, {256, 512}};
+        for (int[] step : steps) {
+            assertThat(LearnedSizes.after(step[0])).isEqualTo(step[1]);
+        }
+    }
+
+    @Test
     void fewRecordsRaiseAGuessAndAnyLowersIt() {
         long now = System.nanoTime();
         int raised = 0;

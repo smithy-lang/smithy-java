@@ -1933,9 +1933,7 @@ final class UnitRecord extends MetricsRecord {
             this.cells = cells;
             this.ids = ids;
         } else {
-            // From 8 straight to 32: a record that outgrows the first is likely one that holds a whole unit of
-            // work by name, and should not be copied three times on the way. The next one starts larger.
-            grow(Math.max(size * 2, 32));
+            grow(LearnedSizes.after(size));
         }
     }
 

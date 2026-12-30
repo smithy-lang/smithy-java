@@ -44,6 +44,9 @@ public class MetricsNamesBenchmark {
     private String[][] otherStrings;
     /** The same objects, each time in another order. */
     private String[][] otherOrders;
+    /** Which of the names are of times; the others are of counts. */
+    private boolean[] times;
+    private boolean[][] timesInOtherOrders;
     private int next;
 
     @Setup
@@ -52,6 +55,8 @@ public class MetricsNamesBenchmark {
         for (int i = 0; i < names; i++) {
             written[i] = "Dependency" + i + (i % 3 == 0 ? "Calls" : i % 3 == 1 ? "Time" : "QueueDepth");
         }
+        times = times(written);
+        timesInOtherOrders = new boolean[VARIANTS][];
         otherStrings = new String[VARIANTS][];
         otherOrders = new String[VARIANTS][];
         var random = new Random(1);
@@ -63,12 +68,21 @@ public class MetricsNamesBenchmark {
             var order = Arrays.asList(written.clone());
             Collections.shuffle(order, random);
             otherOrders[v] = order.toArray(String[]::new);
+            timesInOtherOrders[v] = times(otherOrders[v]);
         }
     }
 
-    private static void write(MetricsRecord record, String[] written) {
+    private static boolean[] times(String[] names) {
+        var times = new boolean[names.length];
+        for (int i = 0; i < names.length; i++) {
+            times[i] = names[i].endsWith("Time");
+        }
+        return times;
+    }
+
+    private static void write(MetricsRecord record, String[] written, boolean[] times) {
         for (int i = 0; i < written.length; i++) {
-            if (i % 3 == 1) {
+            if (times[i]) {
                 record.addTimeNanos(written[i], 1500);
             } else {
                 record.addCount(written[i], 1);
@@ -76,36 +90,36 @@ public class MetricsNamesBenchmark {
         }
     }
 
-    private static MetricsRecord record(String[] written) {
+    private static MetricsRecord record(String[] written, boolean[] times) {
         var record = MetricsRecord.open(NO_OP);
-        write(record, written);
+        write(record, written, times);
         record.close();
         return record;
     }
 
     @Benchmark
     public MetricsRecord once() {
-        return record(written);
+        return record(written, times);
     }
 
     @Benchmark
     public MetricsRecord onceOtherStrings() {
-        return record(otherStrings[next++ & VARIANTS - 1]);
+        return record(otherStrings[next++ & VARIANTS - 1], times);
     }
 
-    /** The kinds of the names change with the order too. */
     @Benchmark
     public MetricsRecord onceOtherOrder() {
-        return record(otherOrders[next++ & VARIANTS - 1]);
+        int v = next++ & VARIANTS - 1;
+        return record(otherOrders[v], timesInOtherOrders[v]);
     }
 
     /** Each time with strings that are equal to those the record has and not the same. */
     @Benchmark
     public MetricsRecord threeTimesOtherStrings() {
         var record = MetricsRecord.open(NO_OP);
-        write(record, otherStrings[next++ & VARIANTS - 1]);
-        write(record, otherStrings[next++ & VARIANTS - 1]);
-        write(record, otherStrings[next++ & VARIANTS - 1]);
+        write(record, otherStrings[next++ & VARIANTS - 1], times);
+        write(record, otherStrings[next++ & VARIANTS - 1], times);
+        write(record, otherStrings[next++ & VARIANTS - 1], times);
         record.close();
         return record;
     }
@@ -113,9 +127,9 @@ public class MetricsNamesBenchmark {
     @Benchmark
     public MetricsRecord threeTimes() {
         var record = MetricsRecord.open(NO_OP);
-        write(record, written);
-        write(record, written);
-        write(record, written);
+        write(record, written, times);
+        write(record, written, times);
+        write(record, written, times);
         record.close();
         return record;
     }
