@@ -8,9 +8,6 @@ package software.amazon.smithy.java.metrics;
 /**
  * Receives each {@link MetricsRecord} when it is delivered: whole, or as it is when a child was left open. Access logs, metrics and tracing are built on this.
  *
- * <p>A sink sees a unit of work whole, once it is over. To have each entry written to another metrics library
- * as it is made, and that library's own object as the unit of work, see {@link MetricsWriterFactory}.
- *
  * <p>A sink is called once per record, when the record and every child of it have been closed, on the thread
  * that made the last of those closes. If the record's owner has closed it and a child stays open, the record is
  * delivered when its grace period is over ({@link MetricsLayout#childGrace}), with

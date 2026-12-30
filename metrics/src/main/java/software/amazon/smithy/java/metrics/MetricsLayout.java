@@ -135,7 +135,7 @@ public final class MetricsLayout {
      * {@link #close(MetricsRecord)}. Reads the clocks.
      */
     public MetricsRecord open(MetricsSink sink) {
-        return MetricsRecord.open(Objects.requireNonNull(sink, "sink"), this);
+        return UnitRecord.open(Objects.requireNonNull(sink, "sink"), this);
     }
 
     /**
@@ -148,10 +148,12 @@ public final class MetricsLayout {
      * closing a record.
      */
     public void close(MetricsRecord record) {
-        record.close(this);
+        if (record instanceof UnitRecord unit) {
+            unit.close(this);
+        }
     }
 
-    // ---- lookups, for MetricsRecord
+    // ---- lookups, for UnitRecord
 
     /** The slot of a key among those of its kind, or -1 if the layout does not have it. */
     int slot(MetricKey key) {

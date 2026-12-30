@@ -22,10 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.cbor.Rpcv2CborCodec;
-import software.amazon.smithy.java.metrics.MetricUnit;
-import software.amazon.smithy.java.metrics.MetricsGroup;
-import software.amazon.smithy.java.metrics.MetricsWriter;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
+import software.amazon.smithy.java.metrics.MetricsSink;
 import software.amazon.smithy.java.server.Server;
 import software.amazon.smithy.java.server.core.InProcessExchange;
 import software.amazon.smithy.java.server.core.InProcessServer;
@@ -193,7 +190,7 @@ class ServerLifecycleTest {
         try (var client = HttpClient.newHttpClient()) {
             client.sendAsync(call(server), HttpResponse.BodyHandlers.discarding());
             assertThat(entered.await(30, TimeUnit.SECONDS)).isTrue();
-            // The engine waits for the grace period and then closes what is left. The handler is still running.
+            // The engine waits for the grace period and then deliveries what is left. The handler is still running.
             server.shutdown().get(30, TimeUnit.SECONDS);
             assertThat(events).containsExactly("resource started", "resource stopped");
             release.countDown();
@@ -210,7 +207,7 @@ class ServerLifecycleTest {
         var inHook = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var hookDone = new CountDownLatch(1);
-        var closes = new AtomicInteger();
+        var deliveries = new AtomicInteger();
         var afterResponse = new ServerInterceptor() {
             @Override
             public void readAfterExecution(CompletionHook hook) {
@@ -224,57 +221,16 @@ class ServerLifecycleTest {
                 hookDone.countDown();
             }
         };
-        // The request's unit of work is open across the stop, and is closed once by the server all the same.
-        MetricsWriterFactory factory =
-                () -> new MetricsWriter() {
-                    @Override
-                    public void addCount(
-                            String name,
-                            double sum,
-                            MetricUnit unit,
-                            int samples
-                    ) {}
-
-                    @Override
-                    public void addTimeNanos(String name, long totalNanos, int samples) {}
-
-                    @Override
-                    public void addLevel(
-                            String name,
-                            double sum,
-                            MetricUnit unit,
-                            int samples
-                    ) {}
-
-                    @Override
-                    public void addProperty(String name, Object value) {}
-
-                    @Override
-                    public MetricsWriter newChild() {
-                        return this;
-                    }
-
-                    @Override
-                    public MetricsWriter newChild(MetricsGroup group) {
-                        return this;
-                    }
-
-                    @Override
-                    public MetricsWriter newUnitOfWork() {
-                        return this;
-                    }
-
-                    @Override
-                    public void close() {
-                        closes.incrementAndGet();
-                        events.add("unit of work closed");
-                    }
-                };
+        // The request's record is open across the stop, and is delivered once by the server all the same.
+        MetricsSink sink = record -> {
+            deliveries.incrementAndGet();
+            events.add("record delivered");
+        };
         Server server = Server.builder()
                 .addService(ServerPipelineTest.service())
                 .addPlugin(plugin)
                 .addInterceptor(afterResponse)
-                .metricsFactory(factory)
+                .addMetricsSink(sink)
                 .shutdownGracePeriod(Duration.ofMillis(200))
                 .listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
                 .build();
@@ -286,17 +242,17 @@ class ServerLifecycleTest {
             assertThat(inHook.await(30, TimeUnit.SECONDS)).isTrue();
             server.shutdown().get(30, TimeUnit.SECONDS);
             assertThat(events).containsExactly("resource started", "resource stopped");
-            assertThat(closes).hasValue(0);
+            assertThat(deliveries).hasValue(0);
             release.countDown();
             assertThat(hookDone.await(30, TimeUnit.SECONDS)).isTrue();
         }
-        for (int i = 0; i < 300 && closes.get() == 0; i++) {
+        for (int i = 0; i < 300 && deliveries.get() == 0; i++) {
             Thread.sleep(10);
         }
         assertThat(events).containsExactly("resource started",
                 "resource stopped",
                 "completion hook found the resource stopped",
-                "unit of work closed");
-        assertThat(closes).hasValue(1);
+                "record delivered");
+        assertThat(deliveries).hasValue(1);
     }
 }

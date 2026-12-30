@@ -58,7 +58,6 @@ import software.amazon.smithy.java.metrics.MetricUnit;
 import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
 import software.amazon.smithy.java.server.ConnectionInfo;
@@ -408,7 +407,7 @@ class ServerMetricsTest {
 
     @Test
     void theHandlerAndTheInterceptorsWriteToTheRequestsRecord() {
-        var seen = new CopyOnWriteArrayList<MetricsWriter>();
+        var seen = new CopyOnWriteArrayList<MetricsRecord>();
         var interceptor = new ServerInterceptor() {
             @Override
             public void readBeforeExecution(RequestHook<?> hook) {
@@ -424,10 +423,8 @@ class ServerMetricsTest {
                 hook.context()
                         .metrics()
                         .addProperty("SeenOperation",
-                                // A writer cannot be read; what is underneath it here is a record, which can.
                                 hook.context()
                                         .metrics()
-                                        .unwrap(MetricsRecord.class)
                                         .property(ServerMetrics.OPERATION));
             }
 
@@ -436,7 +433,7 @@ class ServerMetricsTest {
                 seen.add(hook.context().metrics());
                 // Still open here, and the context is the snapshot, not the live call.
                 assertThat(hook.context()).isNotInstanceOf(ServerCall.class);
-                assertThat(hook.context().metrics().unwrap(MetricsRecord.class).isOpen()).isTrue();
+                assertThat(hook.context().metrics().isOpen()).isTrue();
                 hook.context().metrics().addCount("Completed", 1);
                 hook.context().metrics().addProperty(ServerMetrics.OUTCOME, "mine");
             }
@@ -455,7 +452,7 @@ class ServerMetricsTest {
             try (var lent = context.metrics()) {
                 lent.addProperty(ServerMetrics.STATUS_CODE, "999");
             }
-            assertThat(metrics.unwrap(MetricsRecord.class).isOpen()).isTrue();
+            assertThat(metrics.isOpen()).isTrue();
             assertThat(records).isEmpty();
             return SimpleScalarPropertiesOutput.builder().build();
         }, (input, context) -> GreetingWithErrorsOutput.builder().build()),
@@ -480,7 +477,7 @@ class ServerMetricsTest {
 
     @Test
     void withoutASinkTheRecordIsTheDisabledOneEverywhere() {
-        var seen = new ArrayList<MetricsWriter>();
+        var seen = new ArrayList<MetricsRecord>();
         var interceptor = new ServerInterceptor() {
             @Override
             public void readBeforeExecution(RequestHook<?> hook) {
@@ -520,7 +517,7 @@ class ServerMetricsTest {
             var operation = record.root().property(ServerMetrics.OPERATION);
             operationAtDelivery.put(record, operation == null ? "" : operation);
         };
-        var late = new AtomicReference<MetricsWriter>();
+        var late = new AtomicReference<MetricsRecord>();
         var interceptor = new ServerInterceptor() {
             @Override
             public void readBeforeExecution(RequestHook<?> hook) {
@@ -570,13 +567,13 @@ class ServerMetricsTest {
     @Test
     void whatAChildWritesIsInTheRequestsRecordWhichWaitsForTheChild() throws Exception {
         var group = MetricsGroup.of("Dependency", Map.of("Name", "Payments"));
-        var late = new AtomicReference<MetricsWriter>();
+        var late = new AtomicReference<MetricsRecord>();
         var atCompletion = new ArrayList<String>();
         var interceptor = new ServerInterceptor() {
             @Override
             public void readAfterExecution(CompletionHook hook) {
                 // Before the server closes the record: what the children have written so far is in it.
-                var record = hook.context().metrics().unwrap(MetricsRecord.class);
+                var record = hook.context().metrics();
                 atCompletion.add("Calls=" + record.count("Calls") + " groups=" + record.groups() + " open="
                         + record.isOpen());
             }
@@ -628,7 +625,7 @@ class ServerMetricsTest {
 
     @Test
     void aChildThatIsNeverClosedDoesNotKeepTheRequestsRecordPastTheGracePeriod() throws Exception {
-        var left = new AtomicReference<MetricsWriter>();
+        var left = new AtomicReference<MetricsRecord>();
         var deliveredOn = new AtomicReference<Thread>();
         MetricsSink sink = record -> {
             deliveredOn.set(Thread.currentThread());
@@ -1426,7 +1423,7 @@ class ServerMetricsTest {
         assertThat(respondEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
         // The handler returned long ago; the response is still being written, and so the record is open.
-        var metrics = context.get().metrics().unwrap(MetricsRecord.class);
+        var metrics = context.get().metrics();
         for (int event = 0; event < 3; event++) {
             assertThat(metrics.isOpen()).isTrue();
             assertThat(records).isEmpty();

@@ -48,7 +48,7 @@ public abstract sealed class MetricKey permits CountKey, TimeKey, LevelKey, Prop
     final int hash;
     /** The unit of a count or a level; nanoseconds for a time; unused for a property. */
     final MetricUnit unit;
-    /** The key as {@link MetricsRecord} keeps an entry: the name's hash, the kind and the unit, with no samples. */
+    /** The key as {@link UnitRecord} keeps an entry: the name's hash, the kind and the unit, with no samples. */
     final long entry;
 
     MetricKey(int kind, String name, MetricUnit unit) {
@@ -57,7 +57,7 @@ public abstract sealed class MetricKey permits CountKey, TimeKey, LevelKey, Prop
         this.name = name;
         this.hash = name.hashCode();
         this.unit = unit;
-        this.entry = MetricsRecord.key(hash, kind) | unit.ordinal();
+        this.entry = UnitRecord.key(hash, kind) | unit.ordinal();
     }
 
     /** The name of the metric. */

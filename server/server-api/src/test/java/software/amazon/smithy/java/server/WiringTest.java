@@ -17,7 +17,6 @@ import org.junit.jupiter.api.Test;
 import software.amazon.smithy.java.auth.api.identity.Identity;
 import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.server.AssemblerTest.AfterAuthentication;
 import software.amazon.smithy.java.server.AssemblerTest.Edges;
@@ -235,19 +234,6 @@ class WiringTest {
         assertThat(resolved.config().additionalProtocols()).containsExactly(ShapeId.from("example#protocol"));
         assertThat(builder().addMetricsSink(first).addMetricsSink(third).resolve().config().metricsSinks())
                 .containsExactly(first, third);
-
-        MetricsWriterFactory factory = () -> null;
-        assertThatThrownBy(() -> builder()
-                .addPlugin(plugin("example.metrics", (context, out) -> out.metricsFactory("unit", factory)))
-                .addMetricsSink(third)
-                .resolve()).isInstanceOf(ServerAssemblyException.class)
-                .hasMessage(
-                        """
-                                Cannot build server: a metrics sink cannot be combined with a metrics factory
-                                  sink:     app/metrics-sink-3   ServerBuilder.addMetricsSink (declaration 3)
-                                  factory:  example.metrics/unit   offered by plugin example.metrics (ServerBuilder.addPlugin (declaration 2)); must own   (the only offer)
-                                  With a factory the server makes no MetricsRecord for a sink to receive. Write the access log from an
-                                  interceptor, or use a writer that feeds both.""");
     }
 
     @Test

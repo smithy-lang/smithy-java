@@ -15,7 +15,6 @@ import java.util.Set;
 import java.util.function.Consumer;
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.Assembler.Instance;
 import software.amazon.smithy.java.server.Assembler.Offer;
 import software.amazon.smithy.java.server.Assembler.TieKey;
@@ -81,7 +80,6 @@ final class Slots {
 
     private final Policy policy;
     Authorizer authorizer;
-    MetricsWriterFactory metricsFactory;
     final List<Authenticator> authenticators = new ArrayList<>();
     final List<MetricsSink> sinks = new ArrayList<>();
     final List<MetricKey> metricKeys = new ArrayList<>();
@@ -108,16 +106,6 @@ final class Slots {
             selected.computeIfAbsent(select.slot(), slot -> new ArrayList<>()).add(select);
         }
 
-        String factoryWhy = owner(Slot.METRICS_FACTORY,
-                "metrics-factory",
-                "metrics factory",
-                "metrics factories",
-                "",
-                "A server",
-                declarations.metricsFactories,
-                offered,
-                selected,
-                value -> metricsFactory = (MetricsWriterFactory) value);
         owner(Slot.AUTHORIZER,
                 "authorizer",
                 "authorizer",
@@ -170,7 +158,7 @@ final class Slots {
                     value -> authenticators.add((Authenticator) value));
         }
         for (var slot : selected.keySet()) {
-            if (slot.scheme() == null && !slot.equals(Slot.AUTHORIZER) && !slot.equals(Slot.METRICS_FACTORY)) {
+            if (slot.scheme() == null && !slot.equals(Slot.AUTHORIZER)) {
                 throw new IllegalStateException(slot.toString());
             }
         }
@@ -186,18 +174,6 @@ final class Slots {
             allSinks.addAll(instance.sinks);
         }
         allSinks.sort(Comparator.comparing(Sink::key));
-        if (metricsFactory != null && !allSinks.isEmpty()) {
-            var message = new StringBuilder("Cannot build server: a metrics sink cannot be combined with a metrics "
-                    + "factory");
-            for (var sink : allSinks) {
-                message.append("\n  sink:     ").append(sink.id()).append("   ").append(sink.origin());
-            }
-            message.append("\n  factory:  ")
-                    .append(factoryWhy)
-                    .append("\n  With a factory the server makes no MetricsRecord for a sink to receive. Write "
-                            + "the access log from an\n  interceptor, or use a writer that feeds both.");
-            throw new ServerAssemblyException(message.toString());
-        }
         for (var sink : allSinks) {
             sinks.add(sink.sink());
             sinkLines.add(sink.id() + "   " + sink.origin());

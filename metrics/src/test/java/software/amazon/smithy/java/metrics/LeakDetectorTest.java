@@ -60,7 +60,7 @@ class LeakDetectorTest {
         // What other tests dropped is not to be counted here.
         LeakDetector.rate(0);
         LeakDetector.live().forEach(LeakDetector.Tracker::cancel);
-        MetricsRecord.timer(timer);
+        UnitRecord.timer(timer);
         LeakDetector.forgetSites();
         LeakDetector.starter = Runnable::run;
         LeakDetector.rate(LeakDetector.ALL);
@@ -71,7 +71,7 @@ class LeakDetectorTest {
         LeakDetector.rate(LeakDetector.DEFAULT_RATE);
         LeakDetector.starter = LeakDetector::startReport;
         LeakDetector.forgetSites();
-        MetricsRecord.timer(null);
+        UnitRecord.timer(null);
         timer.shutdownNow();
     }
 
@@ -99,7 +99,7 @@ class LeakDetectorTest {
     @Test
     void aChildThatWasDroppedIsReportedWithThePlaceItWasMade() {
         var record = MetricsRecord.open(sink);
-        MetricsWriter child = record.newChild();
+        MetricsRecord child = record.newChild();
         long found = MetricsLeak.found();
         collect(child, 0);
 
@@ -134,7 +134,7 @@ class LeakDetectorTest {
     void aRecordOfALayoutIsNotWatchedButItsChildrenAre() {
         var layout = MetricsLayout.of();
         var record = layout.open(sink);
-        MetricsWriter child = record.newChild(MetricsGroup.of("Group"));
+        MetricsRecord child = record.newChild(MetricsGroup.of("Group"));
         assertThat(trackerOf(record)).isNull();
         assertThat(trackerOf(child)).isNotNull();
         assertThat(MetricsRecord.disabled().newChild()).isSameAs(MetricsRecord.disabled());
@@ -147,7 +147,7 @@ class LeakDetectorTest {
     void oneReportAnHourForAStackTraceAndACountOfTheRest() {
         var record = MetricsRecord.open(sink);
         long found = MetricsLeak.found();
-        List<MetricsWriter> children = new ArrayList<>();
+        List<MetricsRecord> children = new ArrayList<>();
         for (int i = 0; i < 5; i++) {
             children.add(record.newChild());
         }
@@ -170,11 +170,11 @@ class LeakDetectorTest {
         record.close();
     }
 
-    private static MetricsWriter deep(MetricsRecord record, int depth) {
+    private static MetricsRecord deep(MetricsRecord record, int depth) {
         return depth == 0 ? record.newChild() : deep(record, depth - 1);
     }
 
-    private static MetricsWriter siteNumber(MetricsRecord record, int number) {
+    private static MetricsRecord siteNumber(MetricsRecord record, int number) {
         // Two places on two lines and a depth: more different stack traces than are told apart.
         return number % 2 == 0
                 ? deep(record, number / 2)
@@ -202,7 +202,7 @@ class LeakDetectorTest {
     @Test
     void aHandleThatWasClosedIsNotReportedWhateverTheCollectorSaysLater() {
         var record = MetricsRecord.open(sink);
-        MetricsWriter child = record.newChild();
+        MetricsRecord child = record.newChild();
         LeakDetector.Tracker ofRecord = trackerOf(record);
         LeakDetector.Tracker ofChild = trackerOf(child);
         long found = MetricsLeak.found();
@@ -222,7 +222,7 @@ class LeakDetectorTest {
     void aChildClosedAfterTheRecordWasDeliveredWithoutItIsNotReported() {
         var layout = MetricsLayout.of().childGrace(Duration.ZERO);
         var record = layout.open(sink);
-        MetricsWriter child = record.newChild();
+        MetricsRecord child = record.newChild();
         LeakDetector.Tracker tracker = trackerOf(child);
         layout.close(record);
         assertThat(record.unclosedChildSites()).hasSize(1);
@@ -242,7 +242,7 @@ class LeakDetectorTest {
     @Test
     void aCloseThatDoesNotCloseLeavesTheHandleWatched() {
         var record = MetricsRecord.open(sink, "key");
-        MetricsWriter child = record.newChild();
+        MetricsRecord child = record.newChild();
         record.close();
         record.close("another");
         synchronized (record) {
@@ -275,7 +275,7 @@ class LeakDetectorTest {
     void aLeakIsReportedWhileTheRecordIsOpenAndTheDeadlineStillDeliversItOnce() throws Exception {
         var layout = MetricsLayout.of().childGrace(Duration.ofMillis(5));
         var record = layout.open(sink);
-        MetricsWriter dropped = record.newChild();
+        MetricsRecord dropped = record.newChild();
         collect(dropped, 0);
         assertThat(leaks).hasSize(1);
         assertThat(record.isOpen()).isTrue();
@@ -351,7 +351,7 @@ class LeakDetectorTest {
         }
         assertThat(blocked).hasSize(LeakDetector.MAX_REPORTS);
         // No more at once. It is counted, and the next one from there is reported when there is room.
-        MetricsWriter[] late = new MetricsWriter[3];
+        MetricsRecord[] late = new MetricsRecord[3];
         for (int i = 0; i < late.length; i++) {
             late[i] = record.newChild();
         }
@@ -379,7 +379,7 @@ class LeakDetectorTest {
         var record = MetricsLayout.of().open(sink);
         LeakDetector.rate(0);
         assertThat(LeakDetector.sample()).isFalse();
-        MetricsWriter child = record.newChild();
+        MetricsRecord child = record.newChild();
         assertThat(trackerOf(child)).isNull();
         child.close();
 
@@ -397,7 +397,7 @@ class LeakDetectorTest {
     @Test
     void noPermitsAreGivenWhileVeryManyHandlesAreWatched() {
         var record = MetricsLayout.of().open(sink);
-        List<MetricsWriter> open = new ArrayList<>();
+        List<MetricsRecord> open = new ArrayList<>();
         while (LeakDetector.live().size() <= LeakDetector.MAX_LIVE) {
             for (int i = 0; i < 1_000; i++) {
                 open.add(record.newChild());
@@ -405,7 +405,7 @@ class LeakDetectorTest {
         }
         LeakDetector.rate(10);
         assertThat(LeakDetector.permits()).isZero();
-        open.reversed().forEach(MetricsWriter::close);
+        open.reversed().forEach(MetricsRecord::close);
         LeakDetector.refill();
         assertThat(LeakDetector.permits()).isBetween(1, 10);
     }
@@ -495,7 +495,7 @@ class LeakDetectorTest {
 
     /** A sink made for one record, which holds what holds the record's child. */
     private static WeakReference<Object> dropWithASinkThatHoldsTheChild() {
-        var holder = new AtomicReference<MetricsWriter>();
+        var holder = new AtomicReference<MetricsRecord>();
         var record = MetricsRecord.open(delivery -> holder.set(null));
         holder.set(record.newChild());
         return new WeakReference<>(holder);

@@ -25,7 +25,6 @@ import java.util.TreeMap;
 import java.util.regex.Pattern;
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.PolicySelection.Policy;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
@@ -627,11 +626,6 @@ final class Assembler {
         @Override
         public SlotOffer authorizer(String localId, Authorizer authorizer) {
             return offer(Slot.AUTHORIZER, localId, authorizer, "authorizer");
-        }
-
-        @Override
-        public SlotOffer metricsFactory(String localId, MetricsWriterFactory factory) {
-            return offer(Slot.METRICS_FACTORY, localId, factory, "metrics factory");
         }
 
         @Override

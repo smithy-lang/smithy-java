@@ -184,7 +184,8 @@ final class LeakDetector {
         int nested = name.indexOf('$');
         String outer = nested < 0 ? name : name.substring(0, nested);
         return outer.equals(MetricsRecord.class.getName())
-                || outer.equals(MetricsChild.class.getName())
+                || outer.equals(UnitRecord.class.getName())
+                || outer.equals(ChildRecord.class.getName())
                 || outer.equals(LeakDetector.class.getName());
     }
 

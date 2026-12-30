@@ -17,7 +17,6 @@ import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.InterceptorScope;
@@ -283,7 +282,7 @@ public final class ServerBuilder {
      * {@code newChild()} has been closed (see {@link #metricsChildGrace}). Records the application starts with
      * {@code newUnitOfWork()} go to the same sinks. Access logs, metrics and tracing are built on this.
      *
-     * <p>Without a sink, and without a {@link #metricsFactory metrics factory}, nothing is measured or recorded.
+     * <p>Without a sink nothing is measured or recorded.
      */
     public ServerBuilder addMetricsSink(MetricsSink sink) {
         Objects.requireNonNull(sink, "sink");
@@ -315,51 +314,13 @@ public final class ServerBuilder {
     }
 
     /**
-     * Makes each request's metrics go where the factory sends them, in place of a
-     * {@link software.amazon.smithy.java.metrics.MetricsRecord} handed to sinks: the server opens a unit of work
-     * with the factory when a request starts, the application writes to it through
-     * {@link RequestContext#metrics()} as the request runs, the server adds its own entries when the request is
-     * over, and then closes it (once every child the application made of it has been closed, or the grace period
-     * of {@link #metricsChildGrace} is over). This is how a service whose metrics are another library's makes the request's
-     * unit of work that library's own object, with nothing kept in between.
-     *
-     * <pre>{@code
-     * Server.builder()
-     *         .addService(service)
-     *         .metricsFactory(() -> new LibraryWriter(library.newUnitOfWork()))
-     *         .build();
-     * }</pre>
-     *
-     * <p>The server stands between the application and the factory's writer. Whatever the writer is, the
-     * application may write from any thread, cannot end the request's unit of work, and has late writes dropped;
-     * the writer is never called from two threads at once or after its {@code close()}, which the server calls
-     * exactly once whatever happens to the request; and a factory or a writer that fails is logged and costs
-     * the request nothing but its metrics. See
-     * {@link software.amazon.smithy.java.metrics.MetricsWriterFactory}. What the server writes is in
-     * {@link ServerMetrics}.
-     *
-     * <p>A server has sinks or a factory: {@link #addMetricsSink} together with this is refused when the server
-     * is built. Keys named with {@link #addMetricKeys} mean nothing to a factory.
-     *
-     * <p>A server has one metrics factory. Giving the same one again changes nothing; a second, different one
-     * fails when the server is built.
-     */
-    public ServerBuilder metricsFactory(MetricsWriterFactory factory) {
-        Objects.requireNonNull(factory, "factory");
-        declared.metricsFactories.add(new Assembler.Offer<>(++declared.count, "metricsFactory", factory));
-        return this;
-    }
-
-    /**
      * How long a request's metrics wait for a child that the application made with
-     * {@link software.amazon.smithy.java.metrics.MetricsWriter#newChild()} and has not closed, once the request
-     * has ended. A request's metrics are reported when the request has ended and every child has been closed. If
-     * a child is open when the server closes the request's unit, a deadline is set this long from then. If
-     * the deadline comes before the last child is closed, they are reported anyway, and say that they are
-     * incomplete:
-     * a record with {@link software.amazon.smithy.java.metrics.MetricsRecord#isComplete()} false, a factory's
-     * unit of work with the property {@link ServerMetrics#INCOMPLETE}. The default is five seconds; zero is not
-     * to wait.
+     * {@link software.amazon.smithy.java.metrics.MetricsRecord#newChild()} and has not closed, once the request
+     * has ended. A request's record goes to the sinks when the request has ended and every child has been closed.
+     * If a child is open when the server closes the record, a deadline is set this long from then. If the deadline
+     * comes before the last child is closed, the record is delivered anyway, with
+     * {@link software.amazon.smithy.java.metrics.MetricsRecord#isComplete()} false. The default is five seconds;
+     * zero is not to wait.
      *
      * @throws IllegalArgumentException if the duration is negative
      */
@@ -547,7 +508,6 @@ public final class ServerBuilder {
                 assembly.order(),
                 slots.sinks,
                 slots.metricKeys,
-                slots.metricsFactory,
                 settings.get(ServerSetting.METRICS_CHILD_GRACE),
                 slots.authenticators,
                 settings.get(ServerSetting.AUTHENTICATION_DISABLED),

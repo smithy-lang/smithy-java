@@ -42,8 +42,8 @@ public class MetricsCallSiteBenchmark {
     @Param({"record", "child", "both"})
     public String given;
 
-    private MetricsWriter first;
-    private MetricsWriter second;
+    private MetricsRecord first;
+    private MetricsRecord second;
     private int writes;
 
     @Setup
@@ -52,7 +52,7 @@ public class MetricsCallSiteBenchmark {
         second = make(given.equals("record"));
     }
 
-    private static MetricsWriter make(boolean record) {
+    private static MetricsRecord make(boolean record) {
         var made = MetricsRecord.open(NO_OP);
         return record ? made : made.newChild();
     }
@@ -65,21 +65,21 @@ public class MetricsCallSiteBenchmark {
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
-    private static void keys(MetricsWriter metrics) {
+    private static void keys(MetricsRecord metrics) {
         metrics.addCount(ITEMS, 3);
         metrics.addTimeNanos(INVENTORY, 1500);
         metrics.addProperty(TIER, "Gold");
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
-    private static void names(MetricsWriter metrics) {
+    private static void names(MetricsRecord metrics) {
         metrics.addCount("ItemsOrdered", 3);
         metrics.addTimeNanos("InventoryTime", 1500);
         metrics.addProperty("CustomerTier", "Gold");
     }
 
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
-    private static void timer(MetricsWriter metrics) {
+    private static void timer(MetricsRecord metrics) {
         try (var timer = metrics.startTimer(INVENTORY)) {
             // Nothing is timed: this measures the timer.
         }

@@ -20,14 +20,11 @@ import software.amazon.smithy.java.metrics.TimeKey;
  * <p>The names are reserved for the server.
  *
  * <p>In a record, a property an application writes under one of them is overwritten when the request ends, a
- * count or a time adds to the server's, and a count in another unit than the server's is refused with an
+ * count or a time adds to the server's, and a count in a unit that cannot be converted to the server's is refused with an
  * {@code IllegalArgumentException}. {@link #REQUEST_ID} is written when the request starts and {@link #SERVICE},
  * {@link #OPERATION} and {@link #PROTOCOL} once it is routed, so that a record the application started with
- * {@code newUnitOfWork()}, delivered while the request runs, can be matched to it through {@code record.root()}. Everything else is written when the exchange has
- * ended.
- *
- * <p>To a factory's writer the server writes each of them once, all when the request is over, after whatever the
- * application wrote; what becomes of a name written twice is then the rule of where the writer writes to.
+ * {@code newUnitOfWork()}, delivered while the request runs, can be matched to it through
+ * {@code record.root()}. Everything else is written when the exchange has ended.
  */
 public final class ServerMetrics {
 
@@ -89,21 +86,6 @@ public final class ServerMetrics {
      * protocol if the request was routed.
      */
     public static final PropertyKey ABANDONED = PropertyKey.of("Abandoned");
-
-    /**
-     * With a metrics factory: the server tries to write this, with the value {@code true}, to a request's unit
-     * of work if a child that the application made of it with {@code newChild} had not finished closing when
-     * the server gave up waiting for it: when the request had ended and the grace period was over
-     * ({@link ServerBuilder#metricsChildGrace}), or at once if there is no grace period or no deadline can be
-     * set. The server then ends
-     * the children that are still open, one after the other, and closes the request's unit. This is not one
-     * moment for all of them: a child takes writes until the server ends it, a call that is under way
-     * finishes, and a child's own close may finish after the request's unit has been closed.
-     *
-     * <p>With metrics sinks the server does not write this property: the request's record says the same with
-     * {@link software.amazon.smithy.java.metrics.MetricsRecord#isComplete()}.
-     */
-    public static final PropertyKey INCOMPLETE = PropertyKey.of("Incomplete");
 
     // ---- counts, each 0 or 1 and always present
 

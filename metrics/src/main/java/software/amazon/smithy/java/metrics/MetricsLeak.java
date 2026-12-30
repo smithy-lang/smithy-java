@@ -13,7 +13,7 @@ package software.amazon.smithy.java.metrics;
  * {@code -Dsmithy.java.metrics.leakSampling} says otherwise. So the numbers say that there is a leak, not how
  * large it is.
  *
- * @param child true for a child ({@link MetricsWriter#newChild()}); false for a record that was opened with
+ * @param child true for a child ({@link MetricsRecord#newChild()}); false for a record that was opened with
  *        {@link MetricsRecord#open} or started with {@link MetricsRecord#newUnitOfWork()}
  * @param site where the handle was made, as a stack trace. It is not an error that was thrown.
  * @param sameSite how many leaks with this stack trace have been counted since it was last reported, this one

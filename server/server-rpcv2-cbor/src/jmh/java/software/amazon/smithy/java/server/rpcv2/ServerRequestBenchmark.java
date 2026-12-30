@@ -38,11 +38,8 @@ import software.amazon.smithy.java.metrics.CountKey;
 import software.amazon.smithy.java.metrics.MetricsGroup;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriter;
 import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
-import software.amazon.smithy.java.metrics.acmeshaped.AcmeWriter;
-import software.amazon.smithy.java.metrics.acmeshaped.SummingAcmeMetrics;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.Server;
@@ -71,10 +68,9 @@ public class ServerRequestBenchmark {
 
     /**
      * {@code none}: no metrics sink. {@code noop}: a sink that does nothing. {@code accessLog}: a sink that reads
-     * what an access log line is made of. {@code factory}: no sink, and a metrics factory whose writer writes
-     * straight through to a Acme-shaped object that adds up what it is given.
+     * what an access log line is made of.
      */
-    @Param({"none", "noop", "accessLog", "factory"})
+    @Param({"none", "noop", "accessLog"})
     public String sink;
 
     HttpRequest request;
@@ -108,14 +104,11 @@ public class ServerRequestBenchmark {
     /** The handler gives a method of its own the request's metrics, and then a child of them. */
     private ServerPipeline writesToBoth;
 
-    private final SummingAcmeMetrics.Factory acme = new SummingAcmeMetrics.Factory();
-    OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer;
-
     @Setup
     public void setup() throws UnknownHostException {
         var output = SimpleScalarPropertiesOutput.builder().stringValue("x").build();
         OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> plain = (input, context) -> output;
-        writer = (input, context) -> {
+        OperationHandler<SimpleScalarPropertiesInput, SimpleScalarPropertiesOutput> writer = (input, context) -> {
             var metrics = context.metrics();
             metrics.addCount(ITEMS, 3);
             metrics.addTimeNanos(INVENTORY, 1500);
@@ -197,7 +190,7 @@ public class ServerRequestBenchmark {
         };
     }
 
-    private static void writeKeys(MetricsWriter metrics) {
+    private static void writeKeys(MetricsRecord metrics) {
         metrics.addCount(ITEMS, 3);
         metrics.addTimeNanos(INVENTORY, 1500);
         metrics.addProperty(TIER, "Gold");
@@ -232,7 +225,6 @@ public class ServerRequestBenchmark {
             }
             case "noop" -> builder.addMetricsSink(record -> {});
             case "accessLog" -> builder.addMetricsSink(accessLog);
-            case "factory" -> builder.metricsFactory(AcmeWriter.factory(acme));
             default -> throw new IllegalArgumentException(sink);
         }
         if (registerKeys) {
@@ -309,38 +301,6 @@ public class ServerRequestBenchmark {
     @Benchmark
     public HttpResponse handlerStartsAUnitOfWork() {
         return InProcessExchange.call(startsAUnitOfWork, request);
-    }
-
-    /**
-     * A second server in the same JVM that keeps its metrics the other way, and that has served many requests
-     * with the very handler {@link #handlerWritesKeysBesideAnotherKindOfServer} is measured with: a factory if
-     * the measured server has a sink or nothing, a sink if it has a factory. The handler's calls on
-     * {@code context.metrics()} have then seen both of the classes a server hands out.
-     */
-    @State(Scope.Thread)
-    public static class Mixed {
-        ServerPipeline measured;
-
-        @Setup
-        public void setup(ServerRequestBenchmark benchmark) {
-            measured = benchmark.pipeline(benchmark.writer, false);
-            String other = benchmark.sink.equals("factory") ? "noop" : "factory";
-            ServerPipeline otherKind = benchmark.pipeline(benchmark.writer, false, other);
-            for (int i = 0; i < 300_000; i++) {
-                InProcessExchange.call(otherKind, benchmark.request);
-                InProcessExchange.call(measured, benchmark.request);
-            }
-        }
-    }
-
-    /**
-     * {@link #handlerWritesKeys}, in a JVM where the same handler has also served a server of the other kind,
-     * which is then idle. For the two kinds serving turn about while they are measured, see
-     * {@link ServerRequestMixBenchmark}.
-     */
-    @Benchmark
-    public HttpResponse handlerWritesKeysBesideAnotherKindOfServer(Mixed mixed) {
-        return InProcessExchange.call(mixed.measured, request);
     }
 
     /** Reads what an access log line needs and keeps it from being optimized away, without formatting a line. */

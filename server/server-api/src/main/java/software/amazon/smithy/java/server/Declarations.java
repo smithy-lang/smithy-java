@@ -13,7 +13,6 @@ import java.util.Map;
 import java.util.Set;
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.Assembler.Hand;
 import software.amazon.smithy.java.server.Assembler.Offer;
 import software.amazon.smithy.java.server.Assembler.PluginDecl;
@@ -101,7 +100,6 @@ final class Declarations {
     final List<Waiver> waivers = new ArrayList<>();
     final List<Select> selects = new ArrayList<>();
     final List<Offer<Authorizer>> authorizers = new ArrayList<>();
-    final List<Offer<MetricsWriterFactory>> metricsFactories = new ArrayList<>();
     final List<Offer<Authenticator>> authenticators = new ArrayList<>();
     final List<Offer<MetricsSink>> metricsSinks = new ArrayList<>();
     final List<MetricKey> metricKeys = new ArrayList<>();
@@ -126,7 +124,6 @@ final class Declarations {
         copy.waivers.addAll(waivers);
         copy.selects.addAll(selects);
         copy.authorizers.addAll(authorizers);
-        copy.metricsFactories.addAll(metricsFactories);
         copy.authenticators.addAll(authenticators);
         copy.metricsSinks.addAll(metricsSinks);
         copy.metricKeys.addAll(metricKeys);

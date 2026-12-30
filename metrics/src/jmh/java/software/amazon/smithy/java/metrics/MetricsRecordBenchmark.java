@@ -388,14 +388,14 @@ public class MetricsRecordBenchmark {
 
     /** A child of a record that stays open: made and closed. */
     @Benchmark
-    public MetricsWriter child() {
+    public MetricsRecord child() {
         var child = open.newChild();
         child.close();
         return child;
     }
 
     @Benchmark
-    public MetricsWriter childWithOneCount() {
+    public MetricsRecord childWithOneCount() {
         var child = open.newChild();
         child.addCount(APP_COUNT, 1);
         child.close();
@@ -404,7 +404,7 @@ public class MetricsRecordBenchmark {
 
     /** A child of a group that the record already has. */
     @Benchmark
-    public MetricsWriter groupChildWithOneCount() {
+    public MetricsRecord groupChildWithOneCount() {
         var child = open.newChild(GROUP);
         child.addCount(APP_COUNT, 1);
         child.close();

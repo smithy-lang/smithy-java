@@ -20,7 +20,6 @@ import software.amazon.smithy.model.shapes.ShapeId;
 public final class Slot {
 
     public static final Slot AUTHORIZER = new Slot("AUTHORIZER", null);
-    public static final Slot METRICS_FACTORY = new Slot("METRICS_FACTORY", null);
 
     private final String name;
     private final ShapeId scheme;

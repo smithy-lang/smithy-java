@@ -21,8 +21,6 @@ dependencies {
     // The response lease tests look for the response's buffer in the codecs' pool.
     itImplementation(project(":codecs:codec-commons"))
     itImplementation(project(":codecs:cbor-codec"))
-    // A copy of the shape of Acme's metrics types, for a server whose metrics are written through to one.
-    itImplementation(testFixtures(project(":metrics")))
 
     // The benchmarks use the service generated for the protocol tests.
     jmh(sourceSets["it"].output)
@@ -31,7 +29,6 @@ dependencies {
     jmh(project(":codecs:cbor-codec"))
     // BodyBufferBenchmark uses the codecs' array pool.
     jmh(project(":codecs:codec-commons"))
-    jmh(testFixtures(project(":metrics")))
 
     // Protocol test dependencies
     testImplementation(libs.smithy.aws.protocol.tests)

@@ -463,7 +463,6 @@ class InterceptorArraysTest {
                 order,
                 base.metricsSinks(),
                 base.metricKeys(),
-                base.metricsFactory(),
                 base.metricsChildGrace(),
                 base.authenticators(),
                 base.authenticationDisabled(),

@@ -234,13 +234,6 @@
          under the monitor, and every such read tests it first. Until then, reads and writes hold the monitor. -->
     <Match>
         <Bug pattern="IS2_INCONSISTENT_SYNC"/>
-        <Class name="software.amazon.smithy.java.metrics.MetricsRecord"/>
-    </Match>
-
-    <!-- The benchmark holds a guard's monitor around a batch exactly as the pipeline does; the guard's monitor is
-         its own on purpose, as a record's is. -->
-    <Match>
-        <Bug code="USO"/>
-        <Class name="software.amazon.smithy.java.server.core.GuardedWriterBenchmark"/>
+        <Class name="software.amazon.smithy.java.metrics.UnitRecord"/>
     </Match>
 </FindBugsFilter>

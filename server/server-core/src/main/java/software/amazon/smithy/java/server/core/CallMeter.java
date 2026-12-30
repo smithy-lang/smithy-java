@@ -16,32 +16,22 @@ import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsLayout;
 import software.amazon.smithy.java.metrics.MetricsRecord;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriter;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
-import software.amazon.smithy.java.metrics.PropertyKey;
 import software.amazon.smithy.java.metrics.TimeKey;
 import software.amazon.smithy.java.server.ServerMetrics;
 
 /**
- * What the pipeline keeps for one request's metrics: the unit of work they are written to, where the time has gone
- * so far, and what had to be read from the exchange before it ended. One exists per request only when the server
- * has a metrics sink or a metrics factory, so a request without either carries a null reference and nothing else.
+ * What the pipeline keeps for one request's metrics: the record they are written to, where the time has gone so far,
+ * and what had to be read from the exchange before it ended. One exists per request only when the server has a
+ * metrics sink, so a request without one carries a null reference and nothing else.
  *
- * <p>The unit of work is one of two things, decided when the pipeline is built:
- * <ul>
- * <li>With a sink, a {@link MetricsRecord} opened by the pipeline's layout. The server writes to it as the final
- *     class it is, into the places the layout gives its keys, holding the record's monitor around each batch:
- *     the request id when the request starts, the operation when it is routed, and everything at the end.
- * <li>With a {@link MetricsWriterFactory}, whatever the factory opened, behind a {@link GuardedWriter}. The
- *     server writes the same entries to it through {@link MetricsWriter}, each once, in one batch at the end,
- *     and ends it through the guard.
- * </ul>
- * The entries are therefore listed twice below. {@code ServerMetricsFactoryTest} holds both lists to one table.
+ * <p>The record is opened by the pipeline's layout. The server writes into the places the layout gives its keys,
+ * holding the record's monitor around each batch: the request id when the request starts, the operation when it is
+ * routed, and everything at the end.
  *
- * <p>Nothing here may disturb the request. The phase marks are arithmetic. Everything that touches the unit of
- * work, the exchange, a sink or a factory catches what it throws and logs it.
+ * <p>Nothing here may disturb the request. The phase marks are arithmetic. Everything that touches the record, the
+ * exchange or a sink catches what it throws and logs it.
  *
- * <p>Confined to the request's thread, except for {@link #writer}, which the application may use from any thread.
+ * <p>Confined to the request's thread, except for {@link #record}, which the application may use from any thread.
  */
 final class CallMeter {
 
@@ -106,13 +96,8 @@ final class CallMeter {
         }
     }
 
-    /**
-     * The request's record, opened by the pipeline's layout so that only the pipeline can close it; null if the
-     * unit of work came from a factory.
-     */
-    private final MetricsRecord record;
-    /** What the application writes to: the record, or the {@link GuardedWriter} of the factory's unit of work. */
-    final MetricsWriter writer;
+    /** What the server and the application write to. Only the pipeline can close it: its layout opened it. */
+    final MetricsRecord record;
 
     /** The phase in progress, when it began being timed, which phases were entered and the time each has taken. */
     private int phase = ROUTING;
@@ -132,63 +117,10 @@ final class CallMeter {
 
     CallMeter(MetricsSink sink, MetricsLayout layout) {
         this.record = layout.open(sink);
-        this.writer = record;
         this.last = record.startNanos();
     }
 
-    private CallMeter(GuardedWriter guard, long startNanos) {
-        this.record = null;
-        this.writer = guard;
-        this.last = startNanos;
-    }
-
-    /**
-     * Opens a request's unit of work with a factory. Whatever the factory hands over is closed exactly once: here
-     * and now if the request is to run without metrics, otherwise by {@link #close} or {@link #abandonIfOpen}.
-     *
-     * @param startNanos {@link System#nanoTime()} at the start of the request, read before this call
-     * @return the meter, or null if the request is to run without metrics: the factory failed, or it returned a
-     *         writer that records nothing
-     */
-    static CallMeter open(GuardedWriter.Settings settings, long startNanos) {
-        MetricsWriterFactory factory = settings.factory;
-        MetricsWriter unit;
-        try {
-            unit = factory.open();
-        } catch (Throwable t) {
-            // Nothing was handed over.
-            warn("Could not open the request's metrics with {}", factory, t);
-            return null;
-        }
-        if (unit == null) {
-            warn("{}.open() returned null: the request has no metrics", factory, null);
-            return null;
-        }
-        // From here the unit is ours to close. A writer that records nothing is the factory's way to leave a
-        // request out; it is closed like any other.
-        GuardedWriter guard = GuardedWriter.adopt(unit, false, settings);
-        if (guard == null) {
-            return null;
-        }
-        try {
-            return new CallMeter(guard, startNanos);
-        } catch (Throwable t) {
-            guard.end();
-            warn("Could not set up the request's metrics from {}", factory, t);
-            return null;
-        }
-    }
-
-    /** Best effort, like everything the guard says: a request must not fail because a warning could not be given. */
-    private static void warn(String message, MetricsWriterFactory factory, Throwable failure) {
-        try {
-            GuardedWriter.reporter.warn(message, factory.getClass().getName(), failure);
-        } catch (Throwable ignored) {
-            // The request runs without metrics either way.
-        }
-    }
-
-    /** {@link System#nanoTime()} at the start of the request, for a request whose unit of work is a record. */
+    /** {@link System#nanoTime()} at the start of the request. */
     long recordStartNanos() {
         return record.startNanos();
     }
@@ -240,11 +172,7 @@ final class CallMeter {
 
     void started(ServerCall call) {
         try {
-            // A unit of work from a factory is written once, at the end.
-            var record = this.record;
-            if (record != null) {
-                record.addProperty(ServerMetrics.REQUEST_ID, call.requestId());
-            }
+            record.addProperty(ServerMetrics.REQUEST_ID, call.requestId());
         } catch (Throwable t) {
             LOGGER.warn("Could not record the request id", t);
         }
@@ -254,12 +182,10 @@ final class CallMeter {
         next(AUTHENTICATION);
         try {
             var record = this.record;
-            if (record != null) {
-                synchronized (record) {
-                    record.addProperty(ServerMetrics.SERVICE, plan.serviceName);
-                    record.addProperty(ServerMetrics.OPERATION, plan.operationName);
-                    record.addProperty(ServerMetrics.PROTOCOL, plan.protocolName);
-                }
+            synchronized (record) {
+                record.addProperty(ServerMetrics.SERVICE, plan.serviceName);
+                record.addProperty(ServerMetrics.OPERATION, plan.operationName);
+                record.addProperty(ServerMetrics.PROTOCOL, plan.protocolName);
             }
         } catch (Throwable t) {
             LOGGER.warn("Could not record the operation", t);
@@ -327,38 +253,6 @@ final class CallMeter {
             boolean fault = failed || ServerMetrics.OUTCOME_SERVER_FAULT.equals(outcome);
             boolean clientError = ServerMetrics.OUTCOME_CLIENT_ERROR.equals(outcome);
             var record = this.record;
-            if (record == null) {
-                var guard = (GuardedWriter) writer;
-                Throwable thrown = null;
-                int after = 0;
-                // One acquisition of the guard's monitor for the whole batch, admitted as one call on the unit,
-                // which is then written to directly.
-                synchronized (guard) {
-                    if (guard.begin()) {
-                        try {
-                            publish(guard.unit,
-                                    call,
-                                    plan,
-                                    protocol,
-                                    statusText,
-                                    outcome,
-                                    errorType,
-                                    fault,
-                                    clientError,
-                                    failed,
-                                    responseComplete);
-                        } catch (Throwable t) {
-                            // The rest of the batch is lost; the unit is still closed.
-                            thrown = guard.fail(t);
-                        }
-                        after = guard.finish();
-                    }
-                }
-                if (thrown != null || after != 0) {
-                    guard.after(thrown, after);
-                }
-                return;
-            }
             // One acquisition of the record's monitor for the whole batch. Every key has its place in the record,
             // so each line is a store; a null value is one that is skipped. What was written while the request
             // ran is written again: the server has the last word on its own properties.
@@ -407,102 +301,27 @@ final class CallMeter {
     }
 
     /**
-     * The end of a request, for a unit of work from a factory: every entry {@link #publish} and the earlier
-     * batches write to a record, through the interface, each once. Called with the guard's monitor held.
-     */
-    private void publish(
-            MetricsWriter unit,
-            ServerCall call,
-            OperationPlan<?, ?> plan,
-            String protocol,
-            String statusText,
-            String outcome,
-            String errorType,
-            boolean fault,
-            boolean clientError,
-            boolean failed,
-            boolean responseComplete
-    ) {
-        unit.addProperty(ServerMetrics.REQUEST_ID, call.requestId());
-        if (plan != null) {
-            unit.addProperty(ServerMetrics.SERVICE, plan.serviceName);
-            unit.addProperty(ServerMetrics.OPERATION, plan.operationName);
-        }
-        // What is absent is not written: a writer need not ignore a null as a record does.
-        property(unit, ServerMetrics.PROTOCOL, protocol);
-        unit.addProperty(ServerMetrics.HTTP_METHOD, call.method());
-        unit.addProperty(ServerMetrics.PATH, call.path());
-        property(unit, ServerMetrics.REMOTE_ADDRESS, remoteAddress);
-        property(unit, ServerMetrics.STATUS_CODE, statusText);
-        unit.addProperty(ServerMetrics.OUTCOME, outcome);
-        property(unit, ServerMetrics.ERROR_TYPE, errorType);
-        unit.addCount(ServerMetrics.FAULT, fault ? 1 : 0);
-        unit.addCount(ServerMetrics.ERROR, clientError ? 1 : 0);
-        unit.addCount(ServerMetrics.FAILURE, failed ? 1 : 0);
-        unit.addCount(ServerMetrics.TRANSMIT_FAILURE, responseComplete ? 0 : 1);
-        if (requestBodyBytes >= 0) {
-            unit.addCount(ServerMetrics.REQUEST_BODY_BYTES, requestBodyBytes);
-        }
-        if (responseBodyBytes >= 0) {
-            unit.addCount(ServerMetrics.RESPONSE_BODY_BYTES, responseBodyBytes);
-        }
-        unit.addTimeNanos(ServerMetrics.TIME, last - call.startNanos);
-        int entered = this.entered;
-        time(unit, entered, ROUTING, ServerMetrics.ROUTING_TIME, routingNanos);
-        time(unit, entered, AUTHENTICATION, ServerMetrics.AUTHENTICATION_TIME, authenticationNanos);
-        time(unit, entered, DESERIALIZATION, ServerMetrics.DESERIALIZATION_TIME, deserializationNanos);
-        time(unit, entered, HANDLER, ServerMetrics.HANDLER_TIME, handlerNanos);
-        time(unit, entered, SERIALIZATION, ServerMetrics.SERIALIZATION_TIME, serializationNanos);
-        time(unit, entered, TRANSMIT, ServerMetrics.TRANSMIT_TIME, transmitNanos);
-    }
-
-    private static void property(MetricsWriter unit, PropertyKey key, String value) {
-        if (value != null) {
-            unit.addProperty(key, value);
-        }
-    }
-
-    private static void time(MetricsWriter writer, int entered, int phase, TimeKey key, long nanos) {
-        if ((entered & (1 << phase)) != 0) {
-            writer.addTimeNanos(key, nanos);
-        }
-    }
-
-    /**
-     * Ends the unit of work for the server. With no child open, that hands the record to the sinks, or closes
-     * the factory's writer, here. With a child open, the record or the writer waits for the child's close, and
-     * for no longer than the grace period. Never called with a monitor held. A factory's writer is closed once,
-     * whatever it does with the call.
+     * Ends the record for the server. With no child open, that hands it to the sinks, here. With a child open, it
+     * waits for the child's close, and for no longer than the grace period. Never called with a monitor held.
      */
     void close(MetricsLayout layout) {
         try {
-            var record = this.record;
-            if (record != null) {
-                layout.close(record);
-            } else {
-                ((GuardedWriter) writer).end();
-            }
+            layout.close(record);
         } catch (Throwable t) {
             LOGGER.warn("Could not deliver the request's metrics", t);
         }
     }
 
     /**
-     * The last resort, for a request that left the pipeline without being finished. The unit of work is marked
-     * and ended so that there is one for every request, but it does not say how the exchange ended.
+     * The last resort, for a request that left the pipeline without being finished. The record is marked and ended
+     * so that there is one for every request, but it does not say how the exchange ended.
      */
     void abandonIfOpen(MetricsLayout layout) {
-        var record = this.record;
-        if (record != null ? !record.isOpen() : ((GuardedWriter) writer).isEnded()) {
+        if (!record.isOpen()) {
             return;
         }
         try {
-            if (record != null) {
-                record.addProperty(ServerMetrics.ABANDONED, "true");
-            } else {
-                // Through the guard: what a factory's writer throws stays there.
-                writer.addProperty(ServerMetrics.ABANDONED, "true");
-            }
+            record.addProperty(ServerMetrics.ABANDONED, "true");
         } catch (Throwable t) {
             LOGGER.warn("Could not mark an abandoned request's metrics", t);
         } finally {

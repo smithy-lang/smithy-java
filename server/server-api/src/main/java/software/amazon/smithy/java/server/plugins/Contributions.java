@@ -7,7 +7,6 @@ package software.amazon.smithy.java.server.plugins;
 
 import software.amazon.smithy.java.metrics.MetricKey;
 import software.amazon.smithy.java.metrics.MetricsSink;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.auth.Authenticator;
 import software.amazon.smithy.java.server.auth.Authorizer;
 import software.amazon.smithy.java.server.interceptors.ServerInterceptor;
@@ -34,12 +33,6 @@ public interface Contributions {
 
     /** Offers the server's authorizer. A server has one. */
     SlotOffer authorizer(String localId, Authorizer authorizer);
-
-    /**
-     * Offers what opens each request's unit of work. A server has one, and then no metrics sinks: a factory
-     * together with any sink fails the build.
-     */
-    SlotOffer metricsFactory(String localId, MetricsWriterFactory factory);
 
     /** Adds a sink for each request's metrics record. Sinks add up. */
     void metricsSink(String localId, MetricsSink sink);

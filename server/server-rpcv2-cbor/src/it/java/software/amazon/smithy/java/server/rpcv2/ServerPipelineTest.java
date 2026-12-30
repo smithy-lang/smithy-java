@@ -49,7 +49,6 @@ import software.amazon.smithy.java.http.api.HttpVersion;
 import software.amazon.smithy.java.io.datastream.DataStream;
 import software.amazon.smithy.java.io.uri.SmithyUri;
 import software.amazon.smithy.java.metrics.MetricsRecord;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.ConnectionInfo;
 import software.amazon.smithy.java.server.OperationHandler;
 import software.amazon.smithy.java.server.RequestContext;
@@ -659,27 +658,6 @@ class ServerPipelineTest {
                                   ServerBuilder.authorizer(null) (declaration 3)
                                   A second call does not replace the first, and null does not take a value back. Remove one of the calls."""
                                 .formatted(LAMBDA));
-    }
-
-    @Test
-    void aSecondDifferentMetricsFactoryIsRefused() {
-        MetricsWriterFactory first = () -> null;
-        MetricsWriterFactory second = () -> null;
-        assertThat(Server.builder()
-                .addService(service())
-                .metricsFactory(first)
-                .metricsFactory(first)
-                .toConfig()
-                .metricsFactory()).isSameAs(first);
-        assertThatThrownBy(() -> pipeline(service(), b -> b.metricsFactory(first).metricsFactory(second)))
-                .isInstanceOf(ServerAssemblyException.class)
-                .hasMessage(
-                        """
-                                Cannot build server: 2 different metrics factories were given
-                                  app/metrics-factory-2   ServerBuilder.metricsFactory (declaration 2), %s
-                                  app/metrics-factory-3   ServerBuilder.metricsFactory (declaration 3), %s
-                                  A server has one metrics factory, and a second call does not replace the first. Remove one of the calls."""
-                                .formatted(LAMBDA, LAMBDA));
     }
 
     @Test

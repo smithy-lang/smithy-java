@@ -13,7 +13,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
-import software.amazon.smithy.java.metrics.MetricsWriterFactory;
 import software.amazon.smithy.java.server.AssemblerTest.AfterExecution;
 import software.amazon.smithy.java.server.AssemblerTest.Edges;
 import software.amazon.smithy.java.server.AssemblerTest.Transmit;
@@ -259,11 +258,11 @@ class PolicyTest {
                 .bindIfAvailable("example.leak")
                 .require("example.metrics")
                 .bindIfAvailable("example.absent"));
-        MetricsWriterFactory factory = () -> null;
         var trace = edges("example.trace", "scope");
         var leak = edges("example.leak", "scope");
-        var metrics =
-                WiringTest.plugin("example.metrics", d -> d, (context, out) -> out.metricsFactory("unit", factory));
+        var metrics = WiringTest.plugin("example.metrics",
+                d -> d,
+                (context, out) -> out.metricsSink("unit", record -> {}));
         var report = builder().addInterceptor(new Edges()).resolve(environment(policy, leak, metrics, trace)).report();
         // The application's first, then the policy's in the policy's order.
         assertThat(AssemblerTest.ids(report, Point.READ_BEFORE_EXECUTION))
@@ -541,30 +540,28 @@ class PolicyTest {
 
     @Test
     void thePolicyNamesTheOwnerOfASlot() {
-        MetricsWriterFactory factory = () -> null;
-        var metrics =
-                WiringTest.plugin("example.metrics", d -> d, (context, out) -> out.metricsFactory("unit", factory));
+        var owner = new WiringTest.Allow("owner");
+        var access = WiringTest.plugin("example.access", d -> d, (context, out) -> out.authorizer("access", owner));
         var other = WiringTest.plugin("example.other",
                 d -> d,
-                (context, out) -> out.metricsFactory("unit", () -> null).optional());
-        var policy = standard(p -> p.require("example.metrics").slot(Slot.METRICS_FACTORY, "example.metrics/unit"));
-        var resolved = builder().addPlugin(other).resolve(environment(policy, metrics));
-        assertThat(resolved.config().metricsFactory()).isSameAs(factory);
-        var slot = WiringTest.slot(resolved.report(), Slot.METRICS_FACTORY);
+                (context, out) -> out.authorizer("access", new WiringTest.Allow("other")).optional());
+        var policy = standard(p -> p.require("example.access").slot(Slot.AUTHORIZER, "example.access/access"));
+        var resolved = builder().addPlugin(other).resolve(environment(policy, access));
+        assertThat(resolved.config().authorizer()).isSameAs(owner);
+        var slot = WiringTest.slot(resolved.report(), Slot.AUTHORIZER);
         assertThat(slot.why())
-                .isEqualTo("pinned by policy example.standard: slot(Slot.METRICS_FACTORY, example.metrics/unit)");
-        assertThat(slot.dropped()).containsExactly("example.other/unit");
-        assertThatThrownBy(() -> builder().metricsFactory(() -> null).resolve(environment(policy, metrics)))
+                .isEqualTo("pinned by policy example.standard: slot(Slot.AUTHORIZER, example.access/access)");
+        assertThat(slot.dropped()).containsExactly("example.other/access");
+        assertThatThrownBy(() -> builder().authorizer(new WiringTest.Allow("application"))
+                .resolve(environment(policy, access)))
                 .isInstanceOf(ServerAssemblyException.class)
-                .hasMessageStartingWith("Cannot build server: the policy chooses the metrics factory, and the "
-                        + "application chose another\n  policy example.standard: slot(Slot.METRICS_FACTORY, "
-                        + "example.metrics/unit)\n");
-        // The sink the owner of the service adds cannot be combined with the factory the policy pins.
-        assertThatThrownBy(() -> builder().addMetricsSink(record -> {}).resolve(environment(policy, metrics)))
-                .isInstanceOf(ServerAssemblyException.class)
-                .hasMessageContaining("a metrics sink cannot be combined with a metrics factory")
-                .hasMessageContaining(
-                        "(pinned by policy example.standard: slot(Slot.METRICS_FACTORY, example.metrics/unit))");
+                .hasMessageStartingWith("Cannot build server: the policy chooses the authorizer, and the "
+                        + "application chose another\n  policy example.standard: slot(Slot.AUTHORIZER, "
+                        + "example.access/access)\n");
+        // A sink is not an offer for any slot.
+        var metrics = WiringTest.plugin("example.metrics",
+                d -> d,
+                (context, out) -> out.metricsSink("unit", record -> {}));
         var wrong = standard(p -> p.slot(Slot.AUTHORIZER, "example.metrics/unit"));
         assertThatThrownBy(() -> builder().addPlugin(metrics).resolve(environment(wrong)))
                 .isInstanceOf(ServerAssemblyException.class)

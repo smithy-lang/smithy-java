@@ -6,25 +6,28 @@
 package software.amazon.smithy.java.metrics;
 
 import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
 
 /**
- * A child of a {@link MetricsRecord}: another writer for the same record, with a close of its own. What it writes
- * goes to the record's entries, or to those of its group. It keeps nothing itself.
+ * A child of a record: another handle on the same record, with a close of its own. What it writes goes to the
+ * record's entries, or to those of its group, and those are what it reads. It keeps nothing itself.
  *
  * <p>The record's monitor guards {@link #closed}. A write is dropped once the child has been closed or the
  * record has been delivered.
  */
-final class MetricsChild implements MetricsWriter {
+final class ChildRecord extends MetricsRecord {
 
-    private final MetricsRecord record;
+    private final UnitRecord record;
     /** Where the entries are kept: the record, or the storage of this child's group. */
-    private final MetricsRecord target;
+    private final UnitRecord target;
     /** Written once, by the record, under its monitor. */
     volatile boolean closed;
     /** Whether the record has a tracker for this child. Written before anybody else has the child. */
     boolean tracked;
 
-    MetricsChild(MetricsRecord record, MetricsRecord target) {
+    ChildRecord(UnitRecord record, UnitRecord target) {
         this.record = record;
         this.target = target;
     }
@@ -118,12 +121,16 @@ final class MetricsChild implements MetricsWriter {
     /** The timer adds through this child, so it adds nothing once the child has been closed. */
     @Override
     public MetricsTimer startTimer(String name) {
-        return live() ? MetricsTimer.start(this, name) : MetricsTimer.none();
+        return live()
+                ? new MetricsTimer(this, Objects.requireNonNull(name, "name"), System.nanoTime())
+                : MetricsTimer.NONE;
     }
 
     @Override
     public MetricsTimer startTimer(TimeKey key) {
-        return live() ? MetricsTimer.start(this, key) : MetricsTimer.none();
+        return live()
+                ? new MetricsTimer(this, Objects.requireNonNull(key, "key"), System.nanoTime())
+                : MetricsTimer.NONE;
     }
 
     // ---- levels
@@ -187,12 +194,12 @@ final class MetricsChild implements MetricsWriter {
 
     /** Another child of the same record, in the default group. */
     @Override
-    public MetricsWriter newChild() {
+    public MetricsRecord newChild() {
         return record.child(MetricsGroup.DEFAULT, this);
     }
 
     @Override
-    public MetricsWriter newChild(MetricsGroup group) {
+    public MetricsRecord newChild(MetricsGroup group) {
         return record.child(group, this);
     }
 
@@ -214,17 +221,157 @@ final class MetricsChild implements MetricsWriter {
         }
     }
 
-    /** The record this child writes to, or this writer. */
+    /** A child is not opened with a key. */
     @Override
-    public <T> T unwrap(Class<T> type) {
-        if (type.isInstance(record)) {
-            return type.cast(record);
-        }
-        return type.isInstance(this) ? type.cast(this) : null;
+    public void close(Object key) {}
+
+    @Override
+    public boolean isEnabled() {
+        return true;
+    }
+
+    @Override
+    public boolean isOpen() {
+        return live();
+    }
+
+    // ---- reading: the entries this child writes to
+
+    @Override
+    public String property(String name) {
+        return target.property(name);
+    }
+
+    @Override
+    public String property(PropertyKey key) {
+        return target.property(key);
+    }
+
+    @Override
+    public Duration time(String name) {
+        return target.time(name);
+    }
+
+    @Override
+    public Duration time(TimeKey key) {
+        return target.time(key);
+    }
+
+    @Override
+    public long timeNanos(String name) {
+        return target.timeNanos(name);
+    }
+
+    @Override
+    public long timeNanos(TimeKey key) {
+        return target.timeNanos(key);
+    }
+
+    @Override
+    public double count(String name) {
+        return target.count(name);
+    }
+
+    @Override
+    public double count(CountKey key) {
+        return target.count(key);
+    }
+
+    @Override
+    public <M extends Metric> M find(Class<M> kind, String name) {
+        return target.find(kind, name);
+    }
+
+    @Override
+    public Metric.Count find(CountKey key) {
+        return target.find(key);
+    }
+
+    @Override
+    public Metric.Time find(TimeKey key) {
+        return target.find(key);
+    }
+
+    @Override
+    public Metric.Level find(LevelKey key) {
+        return target.find(key);
+    }
+
+    @Override
+    public Metric.Property find(PropertyKey key) {
+        return target.find(key);
+    }
+
+    /** By the record's rule: never with the record's monitor held, whichever group is visited. */
+    @Override
+    public void forEach(MetricsVisitor visitor) {
+        record.visit(target, visitor);
+    }
+
+    @Override
+    public List<Metric> metrics() {
+        return target.metrics();
+    }
+
+    // ---- reading: the record
+
+    @Override
+    public MetricsRecord parent() {
+        return record.parent();
+    }
+
+    @Override
+    public MetricsRecord root() {
+        return record.root();
+    }
+
+    @Override
+    public List<MetricsGroup> groups() {
+        return record.groups();
+    }
+
+    @Override
+    public void forEach(MetricsGroup group, MetricsVisitor visitor) {
+        record.forEach(group, visitor);
+    }
+
+    @Override
+    public List<Metric> metrics(MetricsGroup group) {
+        return record.metrics(group);
+    }
+
+    @Override
+    public boolean isComplete() {
+        return record.isComplete();
+    }
+
+    @Override
+    public int unclosedChildren() {
+        return record.unclosedChildren();
+    }
+
+    @Override
+    public List<Throwable> unclosedChildSites() {
+        return record.unclosedChildSites();
+    }
+
+    @Override
+    public Instant startTime() {
+        return record.startTime();
+    }
+
+    @Override
+    public long startNanos() {
+        return record.startNanos();
+    }
+
+    @Override
+    public Duration duration() {
+        return record.duration();
     }
 
     @Override
     public String toString() {
-        return "MetricsChild[" + (closed ? "closed" : "open") + "]";
+        return target.toString("child, " + (live() ? "open" : "closed"));
     }
 }

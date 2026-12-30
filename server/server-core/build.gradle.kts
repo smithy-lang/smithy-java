@@ -17,7 +17,4 @@ dependencies {
     implementation(libs.smithy.model)
     implementation(project(":io"))
     implementation(project(":logging"))
-
-    // The benchmark of the guard writes through the bridge the tests use.
-    jmh(testFixtures(project(":metrics")))
 }

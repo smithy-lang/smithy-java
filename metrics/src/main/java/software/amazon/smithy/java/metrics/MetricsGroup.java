@@ -12,13 +12,13 @@ import java.util.TreeMap;
 
 /**
  * A named part of a unit of work whose entries are kept apart from the rest: a count written to a group does not
- * add to the count of the same name outside it. A child made with {@link MetricsWriter#newChild(MetricsGroup)}
+ * add to the count of the same name outside it. A child made with {@link MetricsRecord#newChild(MetricsGroup)}
  * writes to its group.
  *
  * <pre>{@code
  * static final MetricsGroup PAYMENTS = MetricsGroup.of("Dependency", Map.of("Name", "Payments"));
  *
- * try (MetricsWriter call = metrics.newChild(PAYMENTS)) {
+ * try (MetricsRecord call = metrics.newChild(PAYMENTS)) {
  *     call.addCount(CALLS, 1);
  * }
  * }</pre>
