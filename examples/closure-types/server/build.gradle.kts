@@ -27,7 +27,7 @@ dependencies {
     implementation("software.amazon.smithy.java:cbor-codec:$smithyJavaVersion")
 
     // Publishes events to an SNS topic.
-    implementation("software.amazon.awssdk:sns:2.61.1")
+    implementation("software.amazon.awssdk:sns:2.61.6")
 }
 
 // Compile the generated sources and package the generated resources, which hold the
