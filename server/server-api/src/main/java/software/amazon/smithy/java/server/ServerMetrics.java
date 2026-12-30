@@ -12,10 +12,10 @@ import software.amazon.smithy.java.metrics.TimeKey;
 
 /**
  * The keys of what the server writes for each request, to the request's
- * {@link software.amazon.smithy.java.metrics.MetricsRecord} or to the writer of the server's metrics factory. A
+ * {@link software.amazon.smithy.java.metrics.MetricsRecord}. A
  * sink reads a record with them ({@code record.property(ServerMetrics.OPERATION)},
- * {@code record.timeNanos(ServerMetrics.TIME)}); the name of each, for a sink that works with names and for a
- * factory's writer, is its {@code name()}.
+ * {@code record.timeNanos(ServerMetrics.TIME)}); the name of each, for a sink that works with
+ * names, is its {@code name()}.
  *
  * <p>The names are reserved for the server.
  *

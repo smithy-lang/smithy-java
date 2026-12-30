@@ -391,6 +391,10 @@ final class UnitRecord extends MetricsRecord {
             return;
         }
         value = storable(value);
+        if (state != OPEN) {
+            // Closed while the text was made.
+            return;
+        }
         int hash = name.hashCode();
         int position = layout.find(PROPERTY, hash, name);
         synchronized (this) {
@@ -406,7 +410,7 @@ final class UnitRecord extends MetricsRecord {
             if (index < 0) {
                 index = append(name, key);
             }
-            setValue(index, value);
+            values[index] = value;
         }
     }
 
@@ -430,7 +434,7 @@ final class UnitRecord extends MetricsRecord {
             if (index < 0) {
                 index = append(name, key);
             }
-            setValue(index, value);
+            values[index] = value;
         }
     }
 
@@ -440,6 +444,9 @@ final class UnitRecord extends MetricsRecord {
             return;
         }
         value = storable(value);
+        if (state != OPEN) {
+            return;
+        }
         int slot = layout.slot(key);
         synchronized (this) {
             if (state == DELIVERED) {
@@ -453,7 +460,7 @@ final class UnitRecord extends MetricsRecord {
             if (index < 0) {
                 index = append(key, key.entry);
             }
-            setValue(index, value);
+            values[index] = value;
         }
     }
 
@@ -472,7 +479,7 @@ final class UnitRecord extends MetricsRecord {
             if (index < 0) {
                 index = append(key, key.entry);
             }
-            setValue(index, value);
+            values[index] = value;
         }
     }
 
@@ -644,12 +651,11 @@ final class UnitRecord extends MetricsRecord {
         // From here this thread owns the delivery. The sink is application code and may block, so it runs
         // on a thread of its own; if there cannot be one, it runs here, and the record is not lost.
         parts.freeze();
-        Runnable delivery = () -> sink.accept(this);
         try {
-            starter.accept(delivery);
+            starter.accept(() -> sink.accept(this));
         } catch (Throwable t) {
             try {
-                delivery.run();
+                sink.accept(this);
             } catch (Throwable failure) {
                 Thread thread = Thread.currentThread();
                 thread.getUncaughtExceptionHandler().uncaughtException(thread, failure);
@@ -774,8 +780,10 @@ final class UnitRecord extends MetricsRecord {
             grown.add(group);
             UnitRecord[] storage = Arrays.copyOf(this.storage, this.storage.length + 1);
             storage[storage.length - 1] = made;
+            List<MetricsGroup> groups = List.copyOf(grown);
+            // Both or neither, if there is no memory: a group and its storage are found by the same index.
             this.storage = storage;
-            this.groups = List.copyOf(grown);
+            this.groups = groups;
             return made;
         }
 
@@ -930,7 +938,8 @@ final class UnitRecord extends MetricsRecord {
 
     /** Visits what this record or one of its groups holds. */
     void visit(UnitRecord entries, MetricsVisitor visitor) {
-        if (entries != this && state != DELIVERED) {
+        // By the state of what is visited: a group can still be open for a moment after the record is delivered.
+        if (entries != this && entries.state != DELIVERED) {
             requireMonitorNotHeld("visit a group of it");
         }
         entries.forEach(visitor);
@@ -1135,7 +1144,8 @@ final class UnitRecord extends MetricsRecord {
         if (position >= 0) {
             // A slot that was never written holds 0.
             int slot = layout.slots[position];
-            return inFirstUnit(slot, layout.keys[position], fixedSums[slot], extra);
+            long sum = fixedSums[slot];
+            return kind == TIME ? sum : inFirstUnit(slot, layout.keys[position], sum, extra);
         }
         int index = indexOf(key(hash, kind), name);
         return index < 0 ? 0 : sums[index];
@@ -1159,6 +1169,9 @@ final class UnitRecord extends MetricsRecord {
         int index = lookup(key);
         if (index < 0) {
             return 0;
+        }
+        if (key.kind == TIME) {
+            return sums[index];
         }
         MetricUnit unit = unit(info[index]);
         return unit == key.unit ? sums[index] : convert(key.kind, key.name, sums[index], unit, key.unit);
@@ -1648,12 +1661,9 @@ final class UnitRecord extends MetricsRecord {
         if (total > Integer.MAX_VALUE) {
             throw new ArithmeticException(name + " has too many samples");
         }
-        long sum = value;
-        if (before != 0) {
-            sum = sum(kind, sums[index], value);
-            if ((layout.calls >>> kind & 1) != 0) {
-                keep(layout.measures + index, sums[index], before, value, samples);
-            }
+        long sum = sum(kind, sums[index], value);
+        if ((layout.calls >>> kind & 1) != 0 && (before != 0 || sum != value)) {
+            keep(layout.measures + index, sums[index], before, value, samples);
         }
         sums[index] = sum;
         info[index] = (e & ~SAMPLES_MASK) | (total << SAMPLES_SHIFT);
@@ -1674,7 +1684,7 @@ final class UnitRecord extends MetricsRecord {
         if (total > Integer.MAX_VALUE) {
             throw new ArithmeticException(key.name + " has too many samples");
         }
-        long sum = before == 0 ? inKeyUnit : sum(kind, fixedSums[slot], inKeyUnit);
+        long sum = sum(kind, fixedSums[slot], inKeyUnit);
         if (total >= MANY_SAMPLES) {
             makeRoomForSamples();
         }
@@ -1685,11 +1695,13 @@ final class UnitRecord extends MetricsRecord {
                 if (extra.units == null) {
                     extra.units = new byte[fixedSamples.length];
                 }
-                if (keep && kind != TIME) {
-                    // The sum is not this value but a conversion of it, which may be rounded.
-                    keep(slot, 0, 0, value, samples);
-                }
-                extra.units[slot] = (byte) (unit.ordinal() + 1);
+            }
+            if (keep && sum != value) {
+                // The sum is not this value but a conversion of it, which may be rounded; or this is -0.0.
+                keep(slot, 0, 0, value, samples);
+            }
+            if (unit != key.unit) {
+                ((Extra) extra).units[slot] = (byte) (unit.ordinal() + 1);
             }
         } else if (keep) {
             MetricUnit first = firstUnit(slot, key, extra);
@@ -1874,14 +1886,20 @@ final class UnitRecord extends MetricsRecord {
     private int append(Object id, long entry) {
         int index = size;
         if (ids == null) {
-            ids = new Object[INITIAL_CAPACITY];
-            sums = new long[INITIAL_CAPACITY];
+            Object[] ids = new Object[INITIAL_CAPACITY];
+            long[] sums = new long[INITIAL_CAPACITY];
             info = new long[INITIAL_CAPACITY];
+            this.sums = sums;
+            this.ids = ids;
         } else if (index == ids.length) {
             // From 8 straight to 32: a record that outgrows the first is likely one that holds a whole unit of
             // work by name, and should not be copied three times on the way.
             int capacity = Math.max(index * 2, 32);
             grow(capacity);
+        }
+        if (values == null && kind(entry) == PROPERTY) {
+            // Before the entry is there: a property always has a value.
+            values = new Object[ids.length];
         }
         ids[index] = id;
         info[index] = entry;
@@ -1909,13 +1927,6 @@ final class UnitRecord extends MetricsRecord {
         this.sums = sums;
         this.info = info;
         this.values = values;
-    }
-
-    private void setValue(int index, Object value) {
-        if (values == null) {
-            values = new Object[ids.length];
-        }
-        values[index] = value;
     }
 
     static int kind(long entry) {

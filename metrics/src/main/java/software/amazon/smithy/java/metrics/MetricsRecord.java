@@ -28,8 +28,9 @@ import java.util.Objects;
  * unless a child was made with another). Adding a count, a time or a level to an entry that exists adds to its
  * sum and to its number of samples. Adding a property replaces its value.
  *
- * <p>An entry is in the unit of its first write. A later value in another unit is converted to it, so kilobytes can
- * be added to bytes. Sums of counts and levels are doubles. Totals of times are kept in nanoseconds, exactly unless
+ * <p>An entry is reported in the unit of its first write. A later value in another unit is converted, so kilobytes
+ * can be added to bytes. The sum is kept in that unit too, or, if the record's layout has a key for the entry, in
+ * the unit of the key. Sums of counts and levels are doubles. Totals of times are kept in nanoseconds, exactly unless
  * a time was given as a {@code double}. An addition that an entry cannot hold is refused with an exception and
  * leaves the entry as it was: a unit that cannot be converted to the entry's or to that of its key in the record's
  * layout ({@code IllegalArgumentException}), more than {@code Integer.MAX_VALUE} samples, or a total time beyond
@@ -141,8 +142,8 @@ public abstract sealed class MetricsRecord implements AutoCloseable permits Unit
     /**
      * Adds to a count, in a unit.
      *
-     * @throws IllegalArgumentException if the entry's unit is not compatible with this one, or this is
-     *         {@link MetricUnit#RATIO}
+     * @throws IllegalArgumentException if the unit cannot be converted to the entry's, or to that of its key in the
+     *         record's layout, or is {@link MetricUnit#RATIO}
      */
     public abstract void addCount(String name, double value, MetricUnit unit);
 

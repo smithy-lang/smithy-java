@@ -302,7 +302,8 @@ public final class ServerBuilder {
      * Server.builder().addMetricsSink(sink).addMetricKeys(ITEMS, INVENTORY)
      * }</pre>
      *
-     * <p>This is only for speed: a key that is not named here works the same way. Each key named costs a few bytes
+     * <p>This is for speed: a key that is not named here works too. It also fixes the unit: a value written by name in
+     * a unit that cannot be converted to the key's is refused, the first one too. Each key named costs a few bytes
      * in every request's record, whether the request writes it or not, so name the ones that are usually written.
      * Naming a key twice, or one of the server's own, changes nothing. Without a metrics sink this does nothing.
      */

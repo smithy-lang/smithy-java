@@ -9,8 +9,8 @@ import java.util.Objects;
 import software.amazon.smithy.model.shapes.ShapeId;
 
 /**
- * Something a server has at most one of, and that plugins and the application can offer: the authorizer, the
- * metrics factory, and the authenticator of each auth scheme.
+ * Something a server has at most one of, and that plugins and the application can offer: the authorizer,
+ * and the authenticator of each auth scheme.
  *
  * <p>The owner is chosen like this: the policy's choice; else the application's own value, or the offer it
  * selected with {@code ServerBuilder.select}; else the only offer. Several offers with nothing to choose between

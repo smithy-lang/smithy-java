@@ -669,13 +669,15 @@ attributes: a visitor is not told the group, so the bridge gives each group a vi
 
 A sink that needs each call and not only the sum, for a percentile say, names the kinds in
 `MetricsSink.wantsCalls()`. The server asks its sinks once, when it is built, and every request's record then keeps
-the calls that any of them wants; the other sinks still see sums. Values with dimensions and ratios are recorded
+the calls that any of them wants. The sink reads them with `record.findAll(Metric.Time.class, name)`, or with a
+visitor that names the kinds in its own `wantsCalls()`; a visitor that does not is given sums. Values with dimensions and ratios are recorded
 with `addObservation`. The [metrics module](../metrics/README.md) describes both, and units.
 
-`addMetricKeys` is only for speed. Every request's record has a place set aside for each of the server's own
+`addMetricKeys` is for speed. Every request's record has a place set aside for each of the server's own
 metrics; a registered key gets one too, so writing it is a store and the record does not have to grow to hold
 it (a request that writes three metrics of its own allocates about 230 bytes less). A key that is not
-registered works the same way. Each registered key costs 4 to 9 bytes in every request's record, written or
+registered works too. Registering also fixes the unit: a value written by name in a unit that cannot be converted to
+the key's is refused, also when it is the first one. Each registered key costs 4 to 9 bytes in every request's record, written or
 not, so register the ones most requests write.
 
 What the server writes. `ServerMetrics` has a key for each (`ServerMetrics.OPERATION.name()` is `"Operation"`),

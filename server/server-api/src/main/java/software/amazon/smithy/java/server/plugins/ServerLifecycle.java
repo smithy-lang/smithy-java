@@ -27,8 +27,7 @@ package software.amazon.smithy.java.server.plugins;
  * <li>Everything a plugin contributes must be safe against {@code stop()} at any moment: for a call already
  * inside it when {@code stop()} runs, for a call that begins while it runs, and for a call made after it. Safe
  * means the call completes or fails with an exception, and corrupts nothing.
- * <li>A metrics factory may be asked to open a unit of work during or after {@code stop()}, and a writer it
- * returned earlier is still written to and still closed exactly once by the server.
+ * <li>A metrics sink may be given a record during or after {@code stop()}.
  * </ul>
  *
  * <p>A lifecycle object is started by one server at a time: contributing the same object to two servers is

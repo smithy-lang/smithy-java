@@ -323,7 +323,8 @@ class MetricsDetailTest {
 
             record.addLevel(DEPTH, -0.0);
             record.addLevel(DEPTH, 1);
-            assertThat(record.findAll(Metric.Level.class, DEPTH.name()).get(0).sum()).isEqualTo(-0.0);
+            assertThat(record.findAll(Metric.Level.class, DEPTH.name()).get(0).sum()).usingComparator(Double::compare)
+                    .isEqualTo(-0.0);
             record.close();
         }
     }
@@ -397,6 +398,58 @@ class MetricsDetailTest {
         assertThat(LAYOUT.childGrace(Duration.ofSeconds(1)).open(plain).keepsCalls(MetricKind.TIME)).isTrue();
         assertThat(LAYOUT.open(r -> {}).keepsCalls(MetricKind.COUNT)).isFalse();
         assertThat(MetricsRecord.disabled().keepsCalls(MetricKind.COUNT)).isFalse();
+    }
+
+    @Test
+    void preparingALayoutTwiceKeepsWhatBothSinksWant() {
+        var layout = LAYOUT.keepCallsFor(new Sink(Set.of(MetricKind.COUNT)))
+                .keepCallsFor(new Sink(Set.of(MetricKind.TIME)));
+        var record = layout.open(r -> {});
+        assertThat(record.keepsCalls(MetricKind.COUNT)).isTrue();
+        assertThat(record.keepsCalls(MetricKind.TIME)).isTrue();
+        assertThat(record.keepsCalls(MetricKind.LEVEL)).isFalse();
+        layout.close(record);
+    }
+
+    @Test
+    void whatASinkWantsDoesNotChangeASum() {
+        for (var wanted : List.of(ALL, Set.<MetricKind>of(), Set.of(MetricKind.TIME))) {
+            for (var record : both(new Sink(wanted))) {
+                record.addLevel(DEPTH, -0.0);
+                assertThat(Double.doubleToRawLongBits(record.find(DEPTH).sum()))
+                        .isEqualTo(Double.doubleToRawLongBits(0.0));
+                record.close();
+            }
+        }
+    }
+
+    @Test
+    void aPropertyWhoseTextIsMadeWhileItsHandleClosesIsDropped() {
+        var record = MetricsRecord.open(new Sink(Set.of()));
+        var other = record.newChild();
+        var child = record.newChild();
+        for (var handle : List.of(child, record)) {
+            var closing = new Object() {
+                @Override
+                public String toString() {
+                    handle.close();
+                    return "late";
+                }
+            };
+            handle.addProperty("ByName", closing);
+            assertThat(other.metrics()).isEmpty();
+        }
+        var keyed = other.newChild();
+        keyed.addProperty(USER, new Object() {
+            @Override
+            public String toString() {
+                keyed.close();
+                return "late";
+            }
+        });
+        assertThat(other.metrics()).isEmpty();
+        other.close();
+        assertThat(record.metrics()).isEmpty();
     }
 
     @Test

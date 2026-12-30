@@ -16,6 +16,7 @@ import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
 
 /**
  * A call site of an application that is given a record, a child of one, or now the one and now the other. The
@@ -42,24 +43,32 @@ public class MetricsCallSiteBenchmark {
     @Param({"record", "child", "both"})
     public String given;
 
+    private MetricsRecord firstOwner;
+    private MetricsRecord secondOwner;
     private MetricsRecord first;
     private MetricsRecord second;
     private int writes;
 
     @Setup
     public void setup() {
-        first = make(!given.equals("child"));
-        second = make(given.equals("record"));
+        firstOwner = MetricsRecord.open(NO_OP);
+        secondOwner = MetricsRecord.open(NO_OP);
+        first = given.equals("child") ? firstOwner.newChild() : firstOwner;
+        second = given.equals("record") ? secondOwner : secondOwner.newChild();
     }
 
-    private static MetricsRecord make(boolean record) {
-        var made = MetricsRecord.open(NO_OP);
-        return record ? made : made.newChild();
+    @TearDown
+    public void close() {
+        first.close();
+        second.close();
+        firstOwner.close();
+        secondOwner.close();
     }
 
     private void replace() {
         if (++writes == REPLACE_EVERY) {
             writes = 0;
+            close();
             setup();
         }
     }

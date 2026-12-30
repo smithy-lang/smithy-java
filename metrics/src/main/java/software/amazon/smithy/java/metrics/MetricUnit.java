@@ -67,7 +67,12 @@ public enum MetricUnit {
             throw new IllegalArgumentException("Cannot convert " + this + " to " + to);
         }
         // Always by the whole number between the two: a factor below one, such as 0.001, is not exact in a double.
-        return scale > to.scale ? value * (scale / to.scale) : value / (to.scale / scale);
+        if (scale > to.scale) {
+            long times = scale / to.scale;
+            return value * times;
+        }
+        long parts = to.scale / scale;
+        return value / parts;
     }
 
     /** Whether this is a unit of time. */

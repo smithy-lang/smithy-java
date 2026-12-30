@@ -166,14 +166,14 @@ public final class MetricsLayout {
 
     /**
      * A layout with the same keys whose records keep the individual calls that any of these sinks wants
-     * ({@link MetricsSink#wantsCalls()}). The sinks are asked here, once, and {@link #open} on the new layout asks
+     * ({@link MetricsSink#wantsCalls()}), and those that this one's keep if it was made with this method. The sinks are asked here, once, and {@link #open} on the new layout asks
      * nobody. For an owner that knows its sinks from the start, and for one whose sink hands each record on to
      * several others. Without this, each {@code open} asks the sink it is given.
      *
      * <p>The new layout is another owner: it does not close the records of this one.
      */
     public MetricsLayout keepCallsFor(MetricsSink... sinks) {
-        int calls = 0;
+        int calls = this.calls;
         for (MetricsSink sink : sinks) {
             calls |= MetricKind.mask(sink.wantsCalls());
         }

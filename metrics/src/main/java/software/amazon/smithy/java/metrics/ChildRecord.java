@@ -229,14 +229,21 @@ final class ChildRecord extends MetricsRecord {
     @Override
     public void addProperty(String name, Object value) {
         if (live() && value != null) {
-            target.put(name, record.storable(value));
+            value = record.storable(value);
+            // The child may have been closed while the text was made.
+            if (live()) {
+                target.put(name, value);
+            }
         }
     }
 
     @Override
     public void addProperty(PropertyKey key, Object value) {
         if (live() && value != null) {
-            target.put(key, record.storable(value));
+            value = record.storable(value);
+            if (live()) {
+                target.put(key, value);
+            }
         }
     }
 

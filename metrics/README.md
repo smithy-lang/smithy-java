@@ -40,7 +40,7 @@ void order(MetricsRecord metrics, Order order) {
 
 The kind and the name identify an entry in a group. Entries that you do not write through a child with a
 group are in the default group. See [Groups](#groups). Two entries of different kinds can have the same name.
-There are four kinds:
+There are five kinds:
 
 | Kind | Use | A second write to the same entry |
 |---|---|---|
@@ -48,6 +48,7 @@ There are four kinds:
 | Time | A duration. The record keeps it in nanoseconds | Adds to the total |
 | Level | A sample of a value that goes up and down, for example a queue depth | Adds to the sum |
 | Property | Text that identifies the work, for example an operation name | Replaces the value |
+| Observation | A ratio, or a value with dimensions. See [Observations](#observations) | Makes one more entry |
 
 A count, a time and a level also keep the number of samples. Thus a reader can calculate a mean from the sum
 and the samples. A property with a `null` value has no effect. It does not remove a value that is there.
@@ -67,7 +68,7 @@ Use each `MetricsTimer` from one thread only.
 
 #### Units
 
-The first write sets the unit of a count or a level. The record converts a later value to that unit:
+The first write sets the unit in which a sink gets a count or a level. The record converts later values:
 
 ```java
 metrics.addCount("Sent", 500, MetricUnit.BYTES);
@@ -85,8 +86,13 @@ The record converts between units of one family only:
 
 A write in a unit of a different family causes an `IllegalArgumentException`. The entry does not change.
 
-A key always reads a count in its own unit: `count(KEY)` converts the sum if the first write had a different unit.
-`count("Sent")` returns the sum in the unit of the first write. `find` returns the sum together with its unit.
+`count(KEY)` returns the sum in the unit of the key. `count("Sent")` returns the sum in the unit of the first write.
+`find` returns the sum together with that unit.
+
+If the [layout](#many-records-with-the-same-metrics) of the record has a key for the entry, the record keeps the sum
+in the unit of the key. Then it refuses each unit that it cannot convert to the unit of the key, also in the first
+write. When you read the entry by name, the record converts the sum, and the result can have a small rounding
+error.
 
 The record keeps a time in nanoseconds. It rounds a time that you give as a `double`. A sink can see the unit of the
 first write of a time: see `firstUnit` in `MetricsVisitor.time` and in `Metric.Time`.
@@ -237,7 +243,8 @@ final class HistogramSink implements MetricsSink, MetricsVisitor {
 
 The calls of an entry have the unit of its first write, and are in the sequence of the writes. The record does
 not keep the sequence between different entries. The number of calls has no limit, and each call uses memory.
-The first call of an entry uses no more memory.
+The first call usually uses no
+more memory.
 
 ### Children of a unit of work
 

@@ -32,8 +32,8 @@ public interface MetricsSink {
      * The kinds of metric whose individual calls this sink needs, and not only their sum: for a percentile, or a
      * histogram. The default is none, and then nothing is kept beyond the sums.
      *
-     * <p>A record keeps the calls of these kinds from the second call of an entry on; the first is what the sum
-     * says. They cost memory for each call, without a bound, so ask only for what is used. A sink reads them by
+     * <p>A record keeps the calls of these kinds from the second call of an entry on; until then the sum
+     * says it, unless the entry is a key of the layout and its first value was given in another unit. They cost memory for each call, without a bound, so ask only for what is used. A sink reads them by
      * naming the same kinds in {@link MetricsVisitor#wantsCalls()}, or with {@link MetricsRecord#findAll}.
      *
      * <p>Asked when a record is opened, or once by an owner that knows its sinks

@@ -609,7 +609,7 @@ class ServerPipelineTest {
                 .hasMessageContaining("2 contributions have the id app/interceptor-3");
     }
 
-    // ---- one authorizer, one metrics factory, one authenticator per scheme
+    // ---- one authorizer, one authenticator per scheme
 
     /**
      * How a message names the class of a lambda written in this class: without the number and the address the
